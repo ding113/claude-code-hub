@@ -292,7 +292,7 @@ jobs:
         if: always()
         run: |
           if [ -f server.pid ]; then
-            kill $(cat server.pid) || true
+            kill "$(cat server.pid)" || true
           fi
 
   # ==================== 测试结果汇总 ====================
@@ -326,11 +326,12 @@ jobs:
             | 测试类型 | 状态 |
             |---------|------|
             | 代码质量 | ${{ needs.quality.result == 'success' && '✅' || '❌' }} |
+            | Go 路由网关 | ${{ needs.routing.result }} |
             | 单元测试 | ${{ needs.unit-tests.result == 'success' && '✅' || '❌' }} |
             | 集成测试 | ${{ needs.integration-tests.result == 'success' && '✅' || '❌' }} |
             | API 测试 | ${{ needs.api-tests.result == 'success' && '✅' || '❌' }} |
 
-            **总体结果**: ${{ (needs.quality.result == 'success' && needs.unit-tests.result == 'success' && needs.integration-tests.result == 'success' && needs.api-tests.result == 'success') && '✅ 所有测试通过' || '❌ 部分测试失败' }}
+            **总体结果**: ${{ (needs.quality.result == 'success' && needs.routing.result == 'success' && needs.unit-tests.result == 'success' && needs.integration-tests.result == 'success' && needs.api-tests.result == 'success') && '✅ 所有测试通过' || '❌ 部分测试失败' }}
             `;
 
             github.rest.issues.createComment({
