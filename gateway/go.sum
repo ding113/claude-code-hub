@@ -1,5 +1,5 @@
-github.com/CCH-HQ/llm-routing-core v0.1.1 h1:680/nOSAU7qBTHkw+ZuwdlPJLFtgL0a/V3gZPctUA5o=
-github.com/CCH-HQ/llm-routing-core v0.1.1/go.mod h1:vkzfJO77j2gaWkp5xK07C4gcO/qtgH/CEczkcNp6sWw=
+github.com/CCH-HQ/llm-routing-core v0.2.0 h1:3iB4Ip5NXMcU41o3eMkY/pR6Fs7Cm3AnZLJ8w8mIMQ0=
+github.com/CCH-HQ/llm-routing-core v0.2.0/go.mod h1:vkzfJO77j2gaWkp5xK07C4gcO/qtgH/CEczkcNp6sWw=
 github.com/andybalholm/brotli v1.3.0 h1:IdkhjSe/+34U+fP7FSR2Q6Poj1hnHUa2GoWmzXJd6qY=
 github.com/andybalholm/brotli v1.3.0/go.mod h1:rzTDkvFWvIrjDXZHkuS16NPggd91W3kUSvPlQ1pLaKY=
 github.com/buger/jsonparser v1.6.1 h1:I0phFv0PlbLHnM7TZAVjZ2MJ2/eWRTDyuO7GLR98IEs=
