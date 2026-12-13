@@ -33,7 +33,6 @@ type upgradeState struct {
 	KeyID            int               `json:"keyId"`
 	Key              string            `json:"key"`
 	QuotaKeyID       int               `json:"quotaKeyId"`
-	QuotaRefreshAt   time.Time         `json:"quotaRefreshAt"`
 	QuotaKey         string            `json:"quotaKey"`
 	Session          string            `json:"session"`
 	StickyTag        string            `json:"stickyTag"`
@@ -145,9 +144,7 @@ func upgradePre(t *testing.T) {
 	saveState(t, st, 3)
 }
 
-// Each spend exceeds the default 5% Redis lease slice. Until the lease
-// refreshes, a 402 alone does not tell us whether the 5h limit was reached.
-// Verify the persisted spend and let the next image read a fresh snapshot.
+// Verify the amount persisted on both sides of the upgrade.
 func recordQuotaSpend(t *testing.T, st *upgradeState, count int) {
 	t.Helper()
 	rows := requireUsage(t, st.QuotaKeyID, count, 15*time.Second)
@@ -166,6 +163,13 @@ func recordQuotaSpend(t *testing.T, st *upgradeState, count int) {
 		t.Fatalf("unexpected spend $%.6f across %d rows", total, len(rows))
 	}
 	observe(t, "spentOnQuotaKey", total)
+}
+
+// Each spend exceeds the default 5% lease slice, and even a rejected
+// request can cache a zero balance. Let the entire lease expire before
+// testing each new decision, including the one after rollback.
+func waitForQuotaRefresh(t *testing.T) {
+	t.Helper()
 	settings, err := api.SystemSettings(ctxT(t))
 	if err != nil {
 		t.Fatal(err)
@@ -174,7 +178,7 @@ func recordQuotaSpend(t *testing.T, st *upgradeState, count int) {
 	if seconds <= 0 {
 		seconds = 10
 	}
-	st.QuotaRefreshAt = time.Now().Add(time.Duration(seconds+1) * time.Second)
+	time.Sleep(time.Duration(seconds+1) * time.Second)
 }
 
 func saveState(t *testing.T, st *upgradeState, count int) {
@@ -235,8 +239,8 @@ func upgradePost(t *testing.T, phase string) {
 	})
 
 	t.Run("quota counters continue", func(t *testing.T) {
+		waitForQuotaRefresh(t)
 		if phase == "post" {
-			time.Sleep(time.Until(st.QuotaRefreshAt))
 			// One request crosses the limit after the 0.9.8 spend. A reset
 			// counter would allow another request.
 			first := messages(t, st.QuotaKey, anthropicBody("claude-sonnet-4-5", "spend after upgrade"+directive(expensive), false, ""))
@@ -245,10 +249,8 @@ func upgradePost(t *testing.T, phase string) {
 				t.Fatalf("could not spend remaining quota: %s", first)
 			}
 			recordQuotaSpend(t, &st, 2)
+			waitForQuotaRefresh(t)
 		}
-		// A depleted short-lived lease would also reject a request if the
-		// database had forgotten the old spend. Require a fresh decision.
-		time.Sleep(time.Until(st.QuotaRefreshAt))
 		blocked := messages(t, st.QuotaKey, anthropicBody("claude-sonnet-4-5", "should be blocked", false, ""))
 		if blocked.Status != http.StatusPaymentRequired && blocked.Status != http.StatusTooManyRequests {
 			t.Errorf("5h quota not enforced across %s: %s", phase, blocked)

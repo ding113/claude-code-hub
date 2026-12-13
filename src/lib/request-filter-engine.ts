@@ -277,8 +277,8 @@ interface FilterSnapshot {
 
 // Streaming attempts clone the request's property descriptors. Keep the
 // pinned rules with the payload across those copies and out of JSON/logs.
-const filterSnapshot = Symbol("requestFilters");
-type FilterRequest = ProxySession["request"] & { [filterSnapshot]?: FilterSnapshot };
+const filterState = Symbol("requestFilters");
+type FilterRequest = ProxySession["request"] & { [filterState]?: { snapshot?: FilterSnapshot } };
 
 export class RequestFilterEngine {
   private current: FilterSnapshot = {
@@ -488,24 +488,24 @@ export class RequestFilterEngine {
   // A projected body can omit fields that a new rule edits. Pin the rules
   // before deciding whether to fetch those fields, through the last retry.
   async needsFullBody(request: FilterRequest): Promise<boolean> {
-    if (request[filterSnapshot]) return request[filterSnapshot].needsBody;
+    if (!request[filterState]) Object.defineProperty(request, filterState, { value: {} });
     if (!this.isInitialized) await this.ensureInitialized();
     // If the first load failed, the guard will retry. It must have the
     // full body available if that retry discovers a body rule.
-    if (!this.isInitialized) return true;
-    const snapshot = request[filterSnapshot] ?? this.current;
-    if (!request[filterSnapshot])
-      Object.defineProperty(request, filterSnapshot, { value: snapshot });
-    return snapshot.needsBody;
+    return !this.isInitialized || this.filtersFor(request).needsBody;
   }
 
-  private filtersFor(session: ProxySession): FilterSnapshot {
-    return (session.request as FilterRequest)?.[filterSnapshot] ?? this.current;
+  private filtersFor(request: FilterRequest): FilterSnapshot {
+    const state = request?.[filterState];
+    if (!state || !this.isInitialized) return this.current;
+    // The first successful load may be in a guard after body expansion.
+    // All attempts share the same state, even if they were cloned earlier.
+    return (state.snapshot ??= this.current);
   }
 
   async applyGlobal(session: ProxySession): Promise<void> {
     if (!this.isInitialized) await this.ensureInitialized();
-    for (const filter of this.filtersFor(session).globalGuard) {
+    for (const filter of this.filtersFor(session.request).globalGuard) {
       try {
         if (filter.scope === "header") {
           this.applyHeaderFilter(session, filter);
@@ -525,7 +525,7 @@ export class RequestFilterEngine {
 
   async applyForProvider(session: ProxySession): Promise<void> {
     if (!this.isInitialized) await this.ensureInitialized();
-    const { providerGuard, hasGroupGuard } = this.filtersFor(session);
+    const { providerGuard, hasGroupGuard } = this.filtersFor(session.request);
     if (providerGuard.length === 0 || !session.provider) return;
 
     const providerId = session.provider.id;
@@ -615,7 +615,7 @@ export class RequestFilterEngine {
 
   /** Collect and sort final-phase filters matching the current provider */
   private collectFinalFilters(session: ProxySession): CachedRequestFilter[] {
-    const { globalFinal, providerFinal, hasGroupFinal } = this.filtersFor(session);
+    const { globalFinal, providerFinal, hasGroupFinal } = this.filtersFor(session.request);
     const result = [...globalFinal];
 
     if (providerFinal.length > 0 && session.provider) {
