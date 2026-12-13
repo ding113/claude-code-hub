@@ -27,19 +27,30 @@ BIN_DIR="$E2E_HOME/bin"
 
 die() { echo "run.sh: $*" >&2; exit 1; }
 
-stack_dir() { echo "$E2E_HOME/$1"; }
+stack_dir() {
+  [[ "$1" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "invalid stack name: $1"
+  echo "$E2E_HOME/$1"
+}
 
 compose() {
   local name="$1"; shift
   local dir; dir="$(stack_dir "$name")"
   [[ -f "$dir/stack.env" ]] || die "stack $name not initialised ($dir)"
+  set -a
   # shellcheck disable=SC1091
-  set -a; . "$dir/stack.env"; set +a
+  . "$dir/stack.env"
+  set +a
   local files=(-f "$dir/docker-compose.yaml" -f "$HERE/stack/override.yaml")
   if [[ "${CCH_E2E_LOAD_LIMITS:-0}" == "1" ]]; then
     files+=(-f "$HERE/stack/override.load.yaml")
   fi
   docker compose --project-directory "$dir" -p "cch-re-$name" "${files[@]}" "$@"
+}
+
+# Write the private world file as the user who owns the bind mount.
+run_loadgen() {
+  local name="$1"; shift
+  compose "$name" --profile load run --rm --user "$(id -u):$(id -g)" "$@"
 }
 
 build_bins() {
@@ -54,6 +65,7 @@ init_stack() {
   local name="$1" image="$2" app_port="$3" mock_port="$4"
   local dir; dir="$(stack_dir "$name")"
   mkdir -p "$dir/results"
+  chmod 700 "$dir" "$dir/results"
   cp "$REPO_ROOT/docker-compose.yaml" "$dir/docker-compose.yaml"
   if [[ ! -f "$dir/.env" ]]; then
     umask 077
@@ -160,7 +172,7 @@ case "$cmd" in
     [[ $# -ge 1 ]] || die "usage: load <name> [loadgen args]"
     name="$1"; shift
     build_bins
-    compose "$name" --profile load run --rm loadgen "$@"
+    run_loadgen "$name" loadgen "$@"
     ;;
   upgrade)
     # Upgrade continuity on one stack: seed on <from>, swap the app image to
@@ -182,34 +194,40 @@ case "$cmd" in
     # loadgen summary with cgroup memory/CPU of the app container.
     [[ $# -ge 2 ]] || die "usage: bench <name> <scenario> [loadgen run args]"
     name="$1"; scenario="$2"; shift 2
+    [[ "$scenario" =~ ^[a-zA-Z0-9._-]+$ ]] || die "invalid scenario name: $scenario"
     dir="$(stack_dir "$name")"
     build_bins
     set_stack_var "$dir/stack.env" CCH_E2E_LOAD_LIMITS 1
     set_stack_var "$dir/stack.env" CCH_E2E_MOCK_RECORD false
     compose "$name" up -d --wait --wait-timeout 300
-    token="$(grep '^ADMIN_TOKEN=' "$dir/.env" | cut -d= -f2-)"
-    if [[ ! -f "$dir/results/load-world.json" ]]; then
-      compose "$name" --profile load run --rm -e CCH_E2E_ADMIN_TOKEN="$token" loadgen seed
+    world="$dir/results/load-world.json"
+    # Replace previous root-owned or shared seed files, too.
+    if [[ ! -O "$world" || "$(stat -c %a "$world")" != 600 ]]; then
+      token="$(grep '^ADMIN_TOKEN=' "$dir/.env" | cut -d= -f2-)"
+      CCH_E2E_ADMIN_TOKEN="$token" run_loadgen "$name" -e CCH_E2E_ADMIN_TOKEN loadgen seed
     fi
     compose "$name" up -d --force-recreate --wait --wait-timeout 300 app
-    compose "$name" --profile load run --rm loadgen run -name warmup -c 16 -d 20s >/dev/null
+    run_loadgen "$name" loadgen run -name warmup -c 16 -d 20s >/dev/null
     ts="$(date +%Y%m%dT%H%M%S)"
     prefix="$dir/results/bench-$scenario-$ts"
     "$BIN_DIR/cgsample" -container "cch-re-$name-app-1" -interval 1s \
       -out "$prefix-cgroup.jsonl" -summary "$prefix-cgroup.json" >/dev/null &
     sampler=$!
-    compose "$name" --profile load run --rm loadgen run -name "$scenario" "$@" >"$prefix-load.json" || true
+    load_status=0
+    run_loadgen "$name" loadgen run -name "$scenario" "$@" >"$prefix-load.json" || load_status=$?
     sleep 2
-    kill -INT "$sampler"; wait "$sampler" || true
+    kill -INT "$sampler"; wait "$sampler"
+    (( load_status == 0 )) || exit "$load_status"
     # Accounting completeness: every request the client saw succeed must have a
     # finished request row with tokens and a non-zero cost. Rows are flushed
     # asynchronously, so give the write buffer time first.
     sleep 10
-    agent="$(jq -r .userAgent "$prefix-load.json")"
-    loadkey="$(jq -r .key "$dir/results/load-world.json")"
+    agent="$(jq -er .userAgent "$prefix-load.json")"
+    key_id="$(jq -er .keyId "$prefix-load.json")"
     db_user="$(grep '^DB_USER=' "$dir/.env" | cut -d= -f2-)"
     db_name="$(grep '^DB_NAME=' "$dir/.env" | cut -d= -f2-)"
-    compose "$name" exec -T postgres psql -U "$db_user" -d "$db_name" -At -F' ' -c "
+    compose "$name" exec -T postgres psql -U "$db_user" -d "$db_name" -XAt \
+      -v ON_ERROR_STOP=1 -v key_id="$key_id" -v agent="$agent" >"$prefix-accounting.json" <<'SQL'
       select json_build_object(
         'rows', count(*),
         'unfinished', count(*) filter (where status_code is null),
@@ -217,7 +235,8 @@ case "$cmd" in
         'okWithoutTokens', count(*) filter (where status_code = 200 and coalesce(input_tokens, 0) = 0),
         'okWithoutCost', count(*) filter (where status_code = 200 and coalesce(cost_usd, 0) = 0))
       from message_request
-      where key = '$loadkey' and user_agent = '$agent'" >"$prefix-accounting.json"
+      where key = (select key from keys where id = :'key_id'::int) and user_agent = :'agent';
+SQL
     # loadgen prints logs to stderr and the result JSON to stdout.
     jq -n --arg image "$(grep '^CCH_E2E_IMAGE=' "$dir/stack.env" | cut -d= -f2-)" \
       --slurpfile load "$prefix-load.json" --slurpfile cg "$prefix-cgroup.json" \

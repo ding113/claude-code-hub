@@ -48,6 +48,17 @@ func run(args []string) error {
 	return supervise(ctx, args)
 }
 
+func publicServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 30 * time.Second,
+		// Preserve Node's requestTimeout. Reading the entire request must be
+		// bounded even before policy runs. Streaming responses can last longer.
+		ReadTimeout: 5 * time.Minute,
+		IdleTimeout: 120 * time.Second,
+	}
+}
+
 func supervise(ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		return errors.New("usage: cch-gateway node [options] cluster.js")
@@ -104,7 +115,7 @@ func supervise(ctx context.Context, args []string) error {
 	rpc.HandleFunc("POST /hash", g.hashBody)
 	rpc.HandleFunc("POST /forward", g.forward)
 	control := &http.Server{Handler: rpc, ReadHeaderTimeout: 10 * time.Second}
-	server := &http.Server{Handler: g, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 120 * time.Second}
+	server := publicServer(g)
 	errorsCh := make(chan error, 2)
 	go func() { errorsCh <- control.Serve(listener) }()
 
@@ -229,6 +240,13 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	stored, wireSize, err := g.storage.Load(r)
 	if err != nil {
+		// net/http cancels the request context on a read deadline as well
+		// as on disconnect. Avoid an implicit 200 on a timed-out upload.
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			w.Header().Set("Connection", "close")
+			proxyError(w, http.StatusRequestTimeout, "Request body timed out")
+			return
+		}
 		if r.Context().Err() != nil {
 			return
 		}
@@ -240,6 +258,11 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusTooManyRequests
 		}
 		proxyError(w, status, err.Error())
+		return
+	}
+	if exceedsJSONDepth(stored.Raw) {
+		stored.Close()
+		proxyError(w, http.StatusBadRequest, "JSON nesting limit exceeded")
 		return
 	}
 	r.TransferEncoding = nil

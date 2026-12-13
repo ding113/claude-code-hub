@@ -1,4 +1,4 @@
-// Package ingress owns the immutable request bytes shared by all attempts.
+// Package ingress owns immutable request bytes and pending stream prefixes.
 package ingress
 
 import (
@@ -32,6 +32,7 @@ type Limits struct {
 	Compressed int64
 	Decoded    int64
 	Spill      int64
+	Prebuffer  int64
 }
 
 func FromEnv() Limits {
@@ -45,6 +46,7 @@ func FromEnv() Limits {
 		Compressed: byteLimit("MAX_COMPRESSED_REQUEST_BYTES", decoded),
 		Decoded:    decoded,
 		Spill:      byteLimit("CCH_MEMORY_SPILL_MAX_BYTES", 8<<30),
+		Prebuffer:  byteLimit("STREAM_GATE_GLOBAL_PREBUFFER_BYTE_CAP", 256<<20),
 	}
 }
 
@@ -58,7 +60,8 @@ func byteLimit(name string, fallback int64) int64 {
 
 type Storage struct {
 	Limits
-	used atomic.Int64
+	used     atomic.Int64
+	buffered atomic.Int64
 }
 
 type Bytes struct {
@@ -97,32 +100,18 @@ func (s *Storage) read(r io.Reader, limit int64) (*Bytes, error) {
 	if err != nil {
 		return nil, err
 	}
-	if s.Directory != "" {
-		if err := os.MkdirAll(s.Directory, 0700); err != nil {
-			return nil, ErrStorage
-		}
-	}
-	capacity, err := s.capacity()
+	dst, err := s.newSpill()
 	if err != nil {
 		return nil, err
 	}
-	file, err := os.CreateTemp(s.Directory, "cch-body-*")
-	if err != nil {
-		return nil, ErrStorage
-	}
-	defer file.Close()
-	if err := os.Remove(file.Name()); err != nil {
-		return nil, ErrStorage
-	}
-	dst := spillWriter{file: file, storage: s, capacity: capacity}
-	defer func() { s.used.Add(-dst.reserved) }()
-	if _, err := io.Copy(&dst, io.MultiReader(&prefix, limited)); err != nil {
+	defer dst.close()
+	if _, err := io.Copy(dst, io.MultiReader(&prefix, limited)); err != nil {
 		return nil, err
 	}
 	if limited.N == 0 {
 		return nil, ErrSize
 	}
-	raw, err := syscall.Mmap(int(file.Fd()), 0, int(dst.reserved), syscall.PROT_READ, syscall.MAP_PRIVATE)
+	raw, err := syscall.Mmap(int(dst.file.Fd()), 0, int(dst.reserved), syscall.PROT_READ, syscall.MAP_PRIVATE)
 	if err != nil {
 		return nil, ErrStorage
 	}
@@ -135,6 +124,27 @@ type spillWriter struct {
 	storage  *Storage
 	reserved int64
 	capacity int64
+}
+
+func (s *Storage) newSpill() (*spillWriter, error) {
+	capacity, err := s.capacity()
+	if err != nil {
+		return nil, err
+	}
+	file, err := os.CreateTemp(s.Directory, "cch-body-*")
+	if err != nil {
+		return nil, ErrStorage
+	}
+	if err := os.Remove(file.Name()); err != nil {
+		_ = file.Close()
+		return nil, ErrStorage
+	}
+	return &spillWriter{file: file, storage: s, capacity: capacity}, nil
+}
+
+func (w *spillWriter) close() {
+	_ = w.file.Close()
+	w.storage.used.Add(-w.reserved)
 }
 
 func (w *spillWriter) Write(p []byte) (int, error) {
@@ -227,6 +237,9 @@ func (s *Storage) Load(r *http.Request) (*Bytes, int64, error) {
 }
 
 func decodeError(err error, src *io.LimitedReader) error {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return os.ErrDeadlineExceeded
+	}
 	if src.N == 0 || errors.Is(err, ErrSize) {
 		return ErrSize
 	}

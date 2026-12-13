@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ding113/claude-code-hub/gateway/internal/ingress"
 	"github.com/ding113/claude-code-hub/gateway/internal/stream"
 )
 
@@ -114,6 +115,8 @@ func (rs *relays) read(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write(chunk.data)
 		case chunk.err == io.EOF:
 			w.WriteHeader(http.StatusNoContent)
+		case errors.Is(chunk.err, ingress.ErrStorage):
+			http.Error(w, "local storage exhausted", http.StatusTooManyRequests)
 		default:
 			http.Error(w, "upstream stream failed", 502)
 		}
@@ -175,7 +178,9 @@ func (rs *relays) attach(resp *http.Response) error {
 // Both signals and the underlying HTTP connection remain owned by /forward.
 // Gate prefix bytes are retained once until the handoff. After commitment,
 // both consumers are read and written in order, with backpressure at each.
-func (rs *relays) serve(ctx context.Context, cancel context.CancelFunc, w http.ResponseWriter, resp *http.Response, options *streamOptions, timeout time.Duration) error {
+func (g *gateway) serveStream(ctx context.Context, cancel context.CancelFunc, w http.ResponseWriter, resp *http.Response, options *streamOptions) error {
+	rs := &g.streams
+	timeout := g.upstream.bodyTimeout
 	raw, present := rs.owners.Load(options.Owner)
 	if !present {
 		return context.Canceled
@@ -222,7 +227,8 @@ func (rs *relays) serve(ctx context.Context, cancel context.CancelFunc, w http.R
 			}
 		}
 	}
-	var prefix [][]byte
+	prefix := g.storage.NewPrefix()
+	defer prefix.Close()
 	var client *io.PipeWriter
 	// The timeout is for an abandoned control decision, never a slow upstream
 	// read. Actual provider timeouts are still enforced by the policy layer.
@@ -235,8 +241,14 @@ gate:
 			idle.Stop()
 			chunk := read()
 			if len(chunk) > 0 {
-				chunk = append([]byte(nil), chunk...)
-				prefix = append(prefix, chunk)
+				var err error
+				chunk, err = prefix.Append(chunk)
+				if err != nil {
+					// As for an upstream read error, let /read send the
+					// failure before the worker cancels /forward.
+					readErr = err
+					prefix.Close()
+				}
 			}
 			result <- readResult{chunk, readErr}
 			idle.Reset(time.Minute)
@@ -266,12 +278,11 @@ gate:
 		_, err := w.Write(p)
 		return err
 	}
-	for _, chunk := range prefix {
-		if err := fixer.Push(chunk, false, emit); err != nil {
-			return err
-		}
+	if err := prefix.Replay(buf, func(chunk []byte) error {
+		return fixer.Push(chunk, false, emit)
+	}); err != nil {
+		return err
 	}
-	prefix = nil
 	if err := rc.Flush(); err != nil {
 		return err
 	}

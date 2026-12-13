@@ -20,6 +20,7 @@ import {
   snapshotBody,
 } from "@/app/v1/_lib/proxy/routing-core";
 import type { ProxyRequestPayload } from "@/app/v1/_lib/proxy/session";
+import { isLocalCapacityError } from "@/lib/memory/governor";
 import { redactRequestBody, REDACTED_SNAPSHOT_PATHS } from "@/lib/utils/message-redaction";
 
 const dir = mkdtempSync(join(tmpdir(), "cch-test-"));
@@ -63,6 +64,8 @@ const server = createServer(async (req, res) => {
       return;
     }
     if (data.id === "eof") res.writeHead(204).end();
+    else if (data.id === "no-space") res.writeHead(429).end();
+    else if (data.id === "upstream") res.writeHead(502).end();
     else res.end("prefix");
   } else if (req.url === "/park") {
     parked.set(data.id, res);
@@ -257,6 +260,15 @@ describe("routing control socket", () => {
     expect(audit).toHaveBeenCalledWith("fixed");
     expect(isCoreStream(response)).toBe(false);
     await expect(handoffStream(response, vi.fn(), audit)).rejects.toThrow("not owned");
+  });
+  it.each(["no-space", "upstream"])("distinguishes gate failures from %s", async (id) => {
+    const source = await callRoutingCore("/park", { id });
+    const response = gateResponse(source, {});
+    if (!response) throw new Error("not parked");
+    const error = await response.text().catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(Error);
+    expect(isLocalCapacityError(error)).toBe(id === "no-space");
+    expect(source.destroyed).toBe(true);
   });
   it("handles a closed gate, a rejected stream and a normal response", async () => {
     const plain = await callRoutingCore("/rank", {});

@@ -87,7 +87,9 @@ func seed(args []string) {
 		log.Fatalf("seed key: %v", err)
 	}
 	w.UserID, w.Key, w.KeyID = uid, k.Secret, k.ID
-	writeJSON(*out, w)
+	if err := writeWorld(*out, w); err != nil {
+		log.Fatalf("write load world: %v", err)
+	}
 	log.Printf("seeded load world %s (%d providers) -> %s", w.Group, len(w.ProviderIDs), *out)
 }
 
@@ -139,12 +141,17 @@ func run(args []string) {
 	log.Printf("load %s: c=%d d=%s stream=%v body=%dB upstream=%s", *name, cfg.Concurrency, cfg.Duration, cfg.Stream, cfg.BodyBytes, mock.FormatDirective(cfg.Upstream))
 	summary := load.Run(ctx, cfg)
 	result := map[string]any{
-		"name": *name, "userAgent": load.UserAgent(cfg.RunTag), "startedAt": started.Format(time.RFC3339), "endedAt": time.Now().UTC().Format(time.RFC3339),
+		"name": *name, "keyId": w.KeyID, "userAgent": load.UserAgent(cfg.RunTag), "startedAt": started.Format(time.RFC3339), "endedAt": time.Now().UTC().Format(time.RFC3339),
 		"summary": summary,
 	}
 	file := filepath.Join(*outDir, fmt.Sprintf("load-%s-%s.json", sanitize(*name), started.Format("20060102T150405")))
-	writeJSON(file, result)
-	out, _ := json.MarshalIndent(result, "", "  ")
+	out, err := json.MarshalIndent(result, "", "  ")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := os.WriteFile(file, out, 0o644); err != nil {
+		log.Fatalf("write %s: %v", file, err)
+	}
 	fmt.Println(string(out))
 	log.Printf("result -> %s", file)
 }
@@ -158,12 +165,20 @@ func sanitize(s string) string {
 	}, s)
 }
 
-func writeJSON(path string, v any) {
-	data, err := json.MarshalIndent(v, "", "  ")
+// A world contains the test API key. Replace old files atomically so an
+// existing permissive mode cannot survive a reseed.
+func writeWorld(path string, world World) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".load-world-*")
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
-	if err := os.WriteFile(path, data, 0o644); err != nil {
-		log.Fatalf("write %s: %v", path, err)
+	defer os.Remove(file.Name())
+	if err := json.NewEncoder(file).Encode(world); err != nil {
+		_ = file.Close()
+		return err
 	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
 }

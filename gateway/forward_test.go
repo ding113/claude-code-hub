@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -91,6 +92,39 @@ func TestSingleAttempt(t *testing.T) {
 				t.Fatalf("%d: %v %q", w.Code, w.Header(), w.Body)
 			}
 		})
+	}
+}
+
+func TestResetBeforeHeadersKeepsHTTP2Fallback(t *testing.T) {
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor == 2 || r.URL.Path == "/close" {
+			panic(http.ErrAbortHandler) // RST_STREAM on HTTP/2, close on HTTP/1.1
+		}
+		_, _ = io.WriteString(w, r.Proto)
+	}))
+	upstream.EnableHTTP2 = true
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	g := &gateway{upstream: newTransportPool()}
+	trusted := upstream.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	for _, transport := range []*http.Transport{g.upstream.http1, g.upstream.http2} {
+		transport.TLSClientConfig = &tls.Config{RootCAs: trusted}
+		t.Cleanup(transport.CloseIdleConnections)
+	}
+	for _, tc := range []struct {
+		h2         bool
+		path, code string
+	}{
+		{true, "/", "ERR_HTTP2_ERROR"},
+		{false, "/", ""},
+		{false, "/close", "UND_ERR_SOCKET"},
+	} {
+		w := httptest.NewRecorder()
+		g.forward(w, wireRequest(t, attempt{URL: upstream.URL + tc.path, Method: "POST", HTTP2: tc.h2}, "{}"))
+		if w.Header().Get(transportError) != tc.code || (tc.code == "" && w.Body.String() != "HTTP/1.1") {
+			t.Errorf("%+v: %d %v %q", tc, w.Code, w.Header(), w.Body)
+		}
 	}
 }
 

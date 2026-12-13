@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -127,6 +128,41 @@ func TestStreamIntegrity(t *testing.T) {
 		if r.StatusCode == nil || *r.StatusCode != http.StatusOK || r.OutputTokens == nil || *r.OutputTokens != b.OutputTokens {
 			t.Errorf("usage row %d status %v output tokens %v", r.ID, r.StatusCode, deref(r.OutputTokens))
 		}
+	}
+}
+
+// Run against a stack with a 128 KiB gate budget and 1 MiB disk budget.
+// The first delta must be retained until its entire event can be classified.
+func TestStreamPrefixCapacity(t *testing.T) {
+	if os.Getenv("CCH_E2E_PREFIX_CAPACITY") != "1" {
+		t.Skip("requires the dedicated small-budget stack described in README.md")
+	}
+	w := newWorld(t, []providerSpec{{Name: "claude", Type: "claude"}}, nil, nil)
+	for i, size := range []int{512 << 10, 2 << 20, 512 << 10} {
+		b := mock.Behavior{Chunks: 1, ChunkBytes: size, InputTokens: 123, OutputTokens: 456}
+		body := anthropicBody("claude-sonnet-4-5", "prefix"+directive(b), true, newSessionID())
+		res := messages(t, w.Key.Secret, body)
+		want := http.StatusOK
+		if i == 1 {
+			want = http.StatusTooManyRequests
+		}
+		if res.Status != want || res.StreamErr != nil {
+			t.Fatalf("prefix %d bytes: %s, expected HTTP %d", size, res, want)
+		}
+		if want == http.StatusOK && streamedText(t, "anthropic", res) != expectedText(w.tag("claude"), 1, size) {
+			t.Fatal("replay altered the first event")
+		}
+		if requests := mockCtl.requests(t, w.tag("claude")); len(requests) != i+1 {
+			t.Fatalf("unexpected retry: %d upstream calls for %d requests", len(requests), i+1)
+		}
+		rows := waitUsage(t, w.Key.ID, i+1, 20*time.Second)
+		if len(rows) != i+1 || rows[0].StatusCode == nil || *rows[0].StatusCode != want {
+			t.Fatalf("missing final usage for HTTP %d", want)
+		}
+		if want == http.StatusOK && (deref(rows[0].InputTokens) != b.InputTokens || deref(rows[0].OutputTokens) != b.OutputTokens) {
+			t.Fatal("replay lost upstream token usage")
+		}
+		checkNoProviderFailure(t, w, "prefix")
 	}
 }
 

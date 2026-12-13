@@ -77,6 +77,16 @@ CCH_E2E_APP_ENV="FETCH_BODY_TIMEOUT=30000" ./run.sh up short <image> 23182 23192
 ./run.sh e2e short -run TestStalledReaderMetering -v
 ```
 
+To check stream replay with limited memory and disk space, use a separate
+0.10.0 stack. A 512 KiB event spills and replays, a 2 MiB event returns 429
+without retrying or penalizing the provider, and another 512 KiB event must
+succeed with the original token counts.
+
+```bash
+CCH_E2E_APP_ENV="STREAM_GATE_GLOBAL_PREBUFFER_BYTE_CAP=131072 CCH_MEMORY_SPILL_MAX_BYTES=1048576 CCH_MULTICORE_MODE=off" ./run.sh up prefix <image> 23183 23193
+CCH_E2E_PREFIX_CAPACITY=1 ./run.sh e2e prefix -run TestStreamPrefixCapacity -v
+```
+
 ## Upgrade continuity
 
 ```bash

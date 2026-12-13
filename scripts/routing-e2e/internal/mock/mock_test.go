@@ -285,6 +285,17 @@ func TestControlAPI(t *testing.T) {
 	}
 }
 
+func TestRecordShortBodyEdges(t *testing.T) {
+	const body = `{"model":"m"}`
+	for _, limit := range []int{0, len(body) - 1} {
+		s := NewServer(Options{Record: true, RecordBodyLimit: limit})
+		rec := s.store(Record{}, []byte(body), nil)
+		if rec.Body != "" || rec.BodyHead != body || rec.BodyTail != body {
+			t.Fatalf("limit %d: unexpected body edges %+v", limit, rec)
+		}
+	}
+}
+
 func TestRecordBodyEdges(t *testing.T) {
 	s := NewServer(Options{Record: true, RecordBodyLimit: 16})
 	data := httptest.NewServer(s.Data())

@@ -316,8 +316,9 @@ func (s *Server) store(rec Record, body []byte, headers http.Header) Record {
 	if len(body) <= s.opts.RecordBodyLimit {
 		rec.Body = string(body)
 	} else {
-		rec.BodyHead = string(body[:bodyEdgeBytes])
-		rec.BodyTail = string(body[len(body)-bodyEdgeBytes:])
+		edge := min(len(body), bodyEdgeBytes)
+		rec.BodyHead = string(body[:edge])
+		rec.BodyTail = string(body[len(body)-edge:])
 	}
 	s.mu.Lock()
 	s.records = append(s.records, rec)

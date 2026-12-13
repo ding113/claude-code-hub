@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ding113/claude-code-hub/gateway/internal/ingress"
 	"github.com/ding113/claude-code-hub/gateway/internal/stream"
 )
 
@@ -106,9 +107,16 @@ func TestStreamMarkerOutlivesSuccessfulPublicResponse(t *testing.T) {
 // POST /forward and the client's private control response are different
 // connections. Keep both live to catch deadlocks at the commitment seam.
 func TestStreamHandoff(t *testing.T) {
-	for _, mode := range []string{"direct", "gate", "eof", "detached", "detach first", "upstream error", "rejected", "policy canceled", "slow policy", "abort reading"} {
+	for _, mode := range []string{"direct", "gate", "spill", "no space", "eof", "detached", "detach first", "upstream error", "rejected", "policy canceled", "slow policy", "abort reading"} {
 		t.Run(mode, func(t *testing.T) {
-			g := &gateway{upstream: newTransportPool()}
+			storage := &ingress.Storage{Limits: ingress.Limits{Directory: t.TempDir(), Spill: 8192, Prebuffer: 8192}}
+			switch mode {
+			case "spill", "detach first", "rejected", "policy canceled", "abort reading":
+				storage.Prebuffer = 1
+			case "no space":
+				storage.Prebuffer, storage.Spill = 1, 1
+			}
+			g := &gateway{upstream: newTransportPool(), storage: storage}
 			entry := storeFixture(t, g, `{"message":"`+strings.Repeat("x", maxProjectionBytes)+`"}`)
 			const first = "\xef\xbb\xbfdata: first\n\n"
 			last := "data: last\n\n"
@@ -164,13 +172,15 @@ func TestStreamHandoff(t *testing.T) {
 			read := func(status int) string {
 				return string(rpcTest(t, g.streams.read, bodyReference{ID: id}, status))
 			}
-			if mode != "direct" && read(200) != first {
+			if mode == "no space" {
+				read(429)
+			} else if mode != "direct" && read(200) != first {
 				t.Fatal("gate prefix")
 			}
 			if mode == "eof" {
 				read(204)
 			}
-			if mode == "rejected" || mode == "abort reading" {
+			if mode == "rejected" || mode == "abort reading" || mode == "no space" {
 				if mode == "abort reading" {
 					// The upstream stalled. Node rejects the pending gate read
 					// on client abort and closes the observation connection.

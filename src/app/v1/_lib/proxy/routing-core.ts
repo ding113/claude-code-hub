@@ -1,5 +1,6 @@
 import { type IncomingMessage, request } from "node:http";
 import { Readable } from "node:stream";
+import { LocalCapacityError } from "@/lib/memory/governor";
 import type { ResponseFixerConfig } from "@/types/system-config";
 import type { FingerprintChain } from "./affinity/fingerprint";
 import { bindClientAbortListener } from "./client-abort-listener";
@@ -205,6 +206,7 @@ export function gateResponse(
           }
           if (reply.statusCode !== 200) {
             reply.resume();
+            if (reply.statusCode === 429) throw new LocalCapacityError();
             throw new Error("Stream closed before commitment");
           }
           const chunks: Buffer[] = [];

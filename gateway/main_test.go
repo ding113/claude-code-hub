@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -110,6 +114,123 @@ func TestControlProxy(t *testing.T) {
 				t.Fatal(got)
 			}
 		}
+	}
+}
+
+func TestNestingLimitBeforeProjection(t *testing.T) {
+	nested := func(depth int) string {
+		return "{\"extra\":" + strings.Repeat("[", depth-1) + "0" + strings.Repeat("]", depth-1) + "}"
+	}
+	quoted, _ := json.Marshal(strings.Repeat("\"\\[{", maxJSONDepth))
+	wide := "[" + strings.Repeat("{},", maxJSONDepth) + "{}]"
+	for _, raw := range []string{nested(maxJSONDepth), string(quoted), wide} {
+		if !json.Valid([]byte(raw)) || exceedsJSONDepth([]byte(raw)) {
+			t.Fatalf("valid, shallow input refused (%d bytes)", len(raw))
+		}
+	}
+	for _, body := range []string{nested(maxJSONDepth + 1), nested(maxProjectionBytes)} {
+		s := &ingress.Storage{Limits: ingress.Limits{Directory: t.TempDir(), Spill: int64(len(body)), Compressed: int64(len(body)), Decoded: int64(len(body))}}
+		g := &gateway{storage: s}
+		for _, compressed := range []bool{false, true} {
+			var data bytes.Buffer
+			if compressed {
+				encoder := gzip.NewWriter(&data)
+				_, _ = io.WriteString(encoder, body)
+				if err := encoder.Close(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				data.WriteString(body)
+			}
+			r := httptest.NewRequest("POST", "/v1/messages", &data)
+			if compressed {
+				r.Header.Set("Content-Encoding", "gzip")
+			}
+			w := httptest.NewRecorder()
+			g.ServeHTTP(w, r)
+			if w.Code != 400 || !strings.Contains(w.Body.String(), "invalid_request_error") || len(g.bodies.entries) != 0 {
+				t.Fatalf("nesting: status=%d %s", w.Code, w.Body.String())
+			}
+			// A rejected mapping must not consume the next request's budget.
+			next, _, err := s.Load(httptest.NewRequest("POST", "/", strings.NewReader(strings.Repeat(" ", len(body)))))
+			if err != nil {
+				t.Fatal(err)
+			}
+			next.Close()
+		}
+	}
+}
+
+func TestUploadDeadlineReleasesSpillAndAllowsLongResponses(t *testing.T) {
+	const size = maxProjectionBytes * 2
+	storage := &ingress.Storage{Limits: ingress.Limits{Directory: t.TempDir(), Spill: size, Compressed: size, Decoded: size}}
+	g := &gateway{storage: storage}
+	server := httptest.NewUnstartedServer(nil)
+	server.Config = publicServer(g)
+	if server.Config.ReadTimeout != 5*time.Minute {
+		t.Fatalf("upload timeout = %v", server.Config.ReadTimeout)
+	}
+	server.Config.ReadTimeout = 300 * time.Millisecond
+	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/stream" {
+			if _, err := io.Copy(io.Discard, r.Body); err != nil {
+				t.Error(err)
+				return
+			}
+			_, _ = io.WriteString(w, "start")
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+				t.Error("response canceled after a complete upload")
+			case <-time.After(2 * server.Config.ReadTimeout):
+				_, _ = io.WriteString(w, "end")
+			}
+			return
+		}
+		g.ServeHTTP(w, r)
+	})
+	server.Start()
+	defer server.Close()
+
+	for _, encoding := range []string{"identity", "gzip"} {
+		t.Run(encoding, func(t *testing.T) {
+			conn, err := net.DialTimeout("tcp", server.Listener.Addr().String(), time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			partial := strings.Repeat("x", size-1)
+			if encoding == "gzip" {
+				partial = "\x1f\x8b"
+			}
+			_, err = fmt.Fprintf(conn, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: %s\r\nContent-Length: %d\r\n\r\n%s", encoding, size, partial)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			if res.StatusCode != http.StatusRequestTimeout || !res.Close {
+				t.Fatalf("timeout response = %s, close = %v", res.Status, res.Close)
+			}
+			// A new request must be able to reserve the entire budget.
+			next, _, err := storage.Load(httptest.NewRequest("POST", "/", strings.NewReader(strings.Repeat("y", size))))
+			if err != nil {
+				t.Fatal(err)
+			}
+			next.Close()
+		})
+	}
+	res, err := server.Client().Post(server.URL+"/stream", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if data, err := io.ReadAll(res.Body); err != nil || string(data) != "startend" {
+		t.Fatalf("response = %q, err = %v", data, err)
 	}
 }
 

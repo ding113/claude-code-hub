@@ -56,6 +56,8 @@ Some requests keep their 0.9.8 behaviour on the Node side for exact compatibilit
 
 ## Memory and temporary files
 
+- Clients have five minutes to finish sending a request, matching the Node server in 0.9.8. An unfinished upload releases its reserved space on timeout. This deadline ends when the request has been read, so responses can stream for longer.
+- The gateway accepts up to 1,024 nested JSON objects and arrays. Deeper requests receive a 400 before either process walks the document. This limit does not restrict the number of messages or tools.
 - Request bodies up to 128 KiB stay in memory and travel inline to Node. Larger bodies are written to an unlinked temporary file (mode `0600`) in the spool directory (`CCH_MEMORY_SPILL_DIR`, default `<tmpdir>/cch-spool`), mapped read-only, and released when the last reader finishes. For these bodies Node asks the gateway for the fields its checks need and fetches the full bytes only when a check needs them.
 - The gateway owns the one disk budget for the container: at most `CCH_MEMORY_SPILL_MAX_BYTES` (default 8 GiB) and at most 10% of the free space on the spool filesystem, as in 0.9.8. When Node needs to spool on its own path, it reserves space from the gateway and holds it until the file is removed or the worker exits. A request that would exceed the budget gets `429`.
 - For compressed bodies, `MAX_COMPRESSED_REQUEST_BYTES` and `MAX_DECOMPRESSED_REQUEST_BYTES` each default to 100 MiB, as in 0.9.8. These limits do not apply to uncompressed requests. The gateway's JSON parser uses signed 32-bit offsets, so each decoded document can contain at most 2,147,483,647 bytes. Larger requests receive `413`. The shared storage budget can run out sooner.
@@ -64,6 +66,7 @@ Some requests keep their 0.9.8 behaviour on the Node side for exact compatibilit
 ## Streaming, client disconnects and billing
 
 - For a successful (`200`) `text/event-stream` response without content encoding, Node first reads the opening chunks through the gateway to run its existing stream checks. Once Node commits the response, the gateway streams bytes to the client directly and Node receives a metering copy.
+- All direct streams share one memory budget for bytes held until those checks finish. It defaults to 256 MiB. On exhaustion the gateway writes subsequent chunks to an unlinked file under the same disk budget as request bodies. It preserves the original read boundaries for stream repair and releases the reservation after replay, rejection or cancellation. If disk space also runs out, the request returns `429` without retrying or recording a provider failure.
 - If the client leaves before Node accepts the stream, Node cancels the pending attempt. After acceptance, the gateway keeps reading for metering, even if the client leaves before receiving the response headers. Reading stops when Node's detached-stream policy ends it (`DETACHED_STREAM_*` budgets and the inactivity limit) or when the upstream times out (`FETCH_BODY_TIMEOUT`).
 - A client that stays connected but stops reading is disconnected once no write to it makes progress for `FETCH_BODY_TIMEOUT`; Node's copy keeps going under the same detached-stream policy. If Node itself falls behind, the gateway slows its reads from the upstream instead of dropping data, so billing stays exact.
 - The gateway reports its stream-repair audit to Node at the end of each stream. Truncated upstream streams are recorded with partial usage, as before.
@@ -81,6 +84,7 @@ No new settings are required. The gateway reads:
 | `MAX_COMPRESSED_REQUEST_BYTES`   | same as decoded limit                       | Wire size limit for compressed request bodies                 |
 | `CCH_MEMORY_SPILL_DIR`           | `<tmpdir>/cch-spool`, or `/var/tmp/cch-spool` when `<tmpdir>` is a `tmpfs` | Spool directory shared by the gateway and Node; use a real disk |
 | `CCH_MEMORY_SPILL_MAX_BYTES`     | `8589934592`                                | Disk budget for the whole container, also capped at 10% of free space |
+| `STREAM_GATE_GLOBAL_PREBUFFER_BYTE_CAP` | `268435456`                           | Memory for pending direct stream prefixes across all Node workers |
 | `FETCH_CONNECT_TIMEOUT`          | `30000`                                     | Upstream connect and TLS handshake timeout (ms)               |
 | `FETCH_HEADERS_TIMEOUT`          | `600000`                                    | Upstream response header timeout (ms)                         |
 | `FETCH_BODY_TIMEOUT`             | `600000`                                    | Upstream body inactivity timeout per read, and how long a stream write to a client may make no progress (ms; `0` disables both) |

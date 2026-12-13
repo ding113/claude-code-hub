@@ -79,7 +79,7 @@ func checkNoProviderFailure(t *testing.T, w *world, label string) {
 	}
 	observe(t, label+"ProviderFailures", failures)
 	if failures > 0 && versionAtLeast(appVersion, "0.10.0") {
-		t.Errorf("%s: client abort counted as %d provider failure(s)", label, failures)
+		t.Errorf("%s: %d unexpected provider failure(s)", label, failures)
 	}
 }
 

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/net/http2"
 )
 
 const transportError = "X-Cch-Routing-Transport-Error"
@@ -178,7 +180,11 @@ func (g *gateway) forward(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &ne) && ne.Timeout() {
 			code = "UND_ERR_HEADERS_TIMEOUT"
 		}
-		if strings.Contains(err.Error(), "http2:") {
+		// A reset before headers is a StreamError. It lacks the "http2:"
+		// prefix of connection-level errors. Both allow Node to retry the
+		// same provider with HTTP/1.1 under the existing policy.
+		var reset http2.StreamError
+		if a.HTTP2 && (errors.As(err, &reset) || strings.Contains(err.Error(), "http2:")) {
 			code = "ERR_HTTP2_ERROR"
 		}
 		w.Header().Set(transportError, code)
@@ -191,7 +197,7 @@ func (g *gateway) forward(w http.ResponseWriter, r *http.Request) {
 		w.Header()[key] = values
 	}
 	if a.Stream != nil && a.Stream.Owner != "" && resp.StatusCode == http.StatusOK && resp.Header.Get("Content-Encoding") == "" && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
-		if err := g.streams.serve(ctx, cancel, w, resp, a.Stream, g.upstream.bodyTimeout); err != nil {
+		if err := g.serveStream(ctx, cancel, w, resp, a.Stream); err != nil {
 			panic(http.ErrAbortHandler)
 		}
 		return

@@ -16,6 +16,43 @@ import (
 	"github.com/ding113/claude-code-hub/gateway/internal/ingress"
 )
 
+// Count containers before building the routing index or asking either
+// process to walk arbitrary fields recursively. Brackets in strings are
+// data. JSON validity and duplicate keys still belong to the usual parser.
+const maxJSONDepth = 1024
+
+func exceedsJSONDepth(raw []byte) bool {
+	// No per-byte parser loop for small messages or large inline media.
+	if len(raw) <= maxJSONDepth || bytes.Count(raw, []byte("["))+bytes.Count(raw, []byte("{")) <= maxJSONDepth {
+		return false
+	}
+	depth := 0
+	quoted := false
+	for i := 0; i < len(raw); i++ {
+		if quoted {
+			switch raw[i] {
+			case '\\':
+				i++
+			case '"':
+				quoted = false
+			}
+			continue
+		}
+		switch raw[i] {
+		case '"':
+			quoted = true
+		case '{', '[':
+			depth++
+			if depth > maxJSONDepth {
+				return true
+			}
+		case '}', ']':
+			depth--
+		}
+	}
+	return false
+}
+
 type bodyRegistry struct {
 	mu      sync.Mutex
 	entries map[string]*requestBody

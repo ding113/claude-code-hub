@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 )
 
@@ -52,12 +53,16 @@ func (s *Storage) capacity() (int64, error) {
 }
 
 func (s *Storage) reserve(n, capacity int64) bool {
+	return reserveBytes(&s.used, n, capacity)
+}
+
+func reserveBytes(counter *atomic.Int64, n, capacity int64) bool {
 	for {
-		used := s.used.Load()
+		used := counter.Load()
 		if n <= 0 || n > capacity-used {
 			return false
 		}
-		if s.used.CompareAndSwap(used, used+n) {
+		if counter.CompareAndSwap(used, used+n) {
 			return true
 		}
 	}
