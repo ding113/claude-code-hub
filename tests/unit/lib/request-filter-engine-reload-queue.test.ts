@@ -95,6 +95,29 @@ describe("RequestFilterEngine reload queue", () => {
     nextId = 1;
   });
 
+  test("a failed cold load expands the request for the guard's successful retry", async () => {
+    mocks.getActiveRequestFilters
+      .mockRejectedValueOnce(new Error("temporary failure"))
+      .mockResolvedValueOnce([
+        buildFilter({
+          scope: "body",
+          action: "json_path",
+          target: "input.text",
+          replacement: "filtered",
+        }),
+      ]);
+    const { requestFilterEngine } = await import("@/lib/request-filter-engine");
+    const request = { message: {}, log: "", model: "model" };
+    expect(await requestFilterEngine.needsFullBody(request)).toBe(true);
+    expect(requestFilterEngine.getStats().isInitialized).toBe(false);
+    request.message = { input: { text: "before", keep: 1 } };
+    await requestFilterEngine.applyGlobal({ request } as Parameters<
+      typeof requestFilterEngine.applyGlobal
+    >[0]);
+    expect(request.message).toEqual({ input: { text: "filtered", keep: 1 } });
+    expect(mocks.getActiveRequestFilters).toHaveBeenCalledTimes(2);
+  });
+
   test("applies a reload requested while another reload is in-flight (not dropped)", async () => {
     let resolveFirstLoad: ((value: RequestFilter[]) => void) | undefined;
 

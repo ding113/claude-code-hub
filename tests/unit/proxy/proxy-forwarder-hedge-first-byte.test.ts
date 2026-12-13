@@ -714,6 +714,44 @@ describe("ProxyForwarder - first-byte hedge scheduling", () => {
     expect(sessionState.currentModelRedirect.redirect.redirectedModel).toBe(fireworksRedirect);
   });
 
+  test("a hedged attempt inherits the original projected request's filter snapshot", async () => {
+    const { requestFilterEngine } = await import("@/lib/request-filter-engine");
+    const session = createSession();
+    const before = JSON.stringify(session.request);
+    requestFilterEngine.setFiltersForTest([
+      {
+        id: 1,
+        name: "remove marker",
+        description: null,
+        isEnabled: true,
+        priority: 0,
+        scope: "body",
+        action: "json_path",
+        target: "marker",
+        replacement: "filtered",
+        matchType: null,
+        bindingType: "global",
+        providerIds: null,
+        groupTags: null,
+        executionPhase: "final",
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    ]);
+    expect(await requestFilterEngine.needsFullBody(session.request)).toBe(true);
+    expect(JSON.stringify(session.request)).toBe(before);
+    requestFilterEngine.setFiltersForTest([]);
+    const shadow = (
+      ProxyForwarder as unknown as {
+        createStreamingShadowSession: (session: ProxySession, provider: Provider) => ProxySession;
+      }
+    ).createStreamingShadowSession(session, createProvider({ id: 2, name: "hedge" }));
+    const body = { marker: "before" };
+    await requestFilterEngine.applyFinal(shadow, body, shadow.headers);
+    expect(body.marker).toBe("filtered");
+    expect(await requestFilterEngine.needsFullBody(createSession().request)).toBe(false);
+  });
+
   test("shadow sessions share readonly request data while isolating top-level attempt state", () => {
     const session = createSession();
     const requestBuffer = new ArrayBuffer(4 * 1024 * 1024);

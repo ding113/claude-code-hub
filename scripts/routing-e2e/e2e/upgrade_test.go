@@ -235,8 +235,8 @@ func upgradePost(t *testing.T, phase string) {
 	})
 
 	t.Run("quota counters continue", func(t *testing.T) {
-		time.Sleep(time.Until(st.QuotaRefreshAt))
 		if phase == "post" {
+			time.Sleep(time.Until(st.QuotaRefreshAt))
 			// One request crosses the limit after the 0.9.8 spend. A reset
 			// counter would allow another request.
 			first := messages(t, st.QuotaKey, anthropicBody("claude-sonnet-4-5", "spend after upgrade"+directive(expensive), false, ""))
@@ -246,6 +246,9 @@ func upgradePost(t *testing.T, phase string) {
 			}
 			recordQuotaSpend(t, &st, 2)
 		}
+		// A depleted short-lived lease would also reject a request if the
+		// database had forgotten the old spend. Require a fresh decision.
+		time.Sleep(time.Until(st.QuotaRefreshAt))
 		blocked := messages(t, st.QuotaKey, anthropicBody("claude-sonnet-4-5", "should be blocked", false, ""))
 		if blocked.Status != http.StatusPaymentRequired && blocked.Status != http.StatusTooManyRequests {
 			t.Errorf("5h quota not enforced across %s: %s", phase, blocked)

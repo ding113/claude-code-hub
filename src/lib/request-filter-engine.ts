@@ -275,6 +275,11 @@ interface FilterSnapshot {
   needsBody: boolean;
 }
 
+// Streaming attempts clone the request's property descriptors. Keep the
+// pinned rules with the payload across those copies and out of JSON/logs.
+const filterSnapshot = Symbol("requestFilters");
+type FilterRequest = ProxySession["request"] & { [filterSnapshot]?: FilterSnapshot };
+
 export class RequestFilterEngine {
   private current: FilterSnapshot = {
     globalGuard: [],
@@ -285,7 +290,6 @@ export class RequestFilterEngine {
     hasGroupFinal: false,
     needsBody: false,
   };
-  private readonly projected = new WeakMap<ProxySession["request"], FilterSnapshot>();
 
   private lastReloadTime = 0;
   private isLoading = false;
@@ -483,18 +487,20 @@ export class RequestFilterEngine {
 
   // A projected body can omit fields that a new rule edits. Pin the rules
   // before deciding whether to fetch those fields, through the last retry.
-  async needsFullBody(request: ProxySession["request"]): Promise<boolean> {
-    let snapshot = this.projected.get(request);
-    if (!snapshot) {
-      if (!this.isInitialized) await this.ensureInitialized();
-      snapshot = this.current;
-      this.projected.set(request, snapshot);
-    }
+  async needsFullBody(request: FilterRequest): Promise<boolean> {
+    if (request[filterSnapshot]) return request[filterSnapshot].needsBody;
+    if (!this.isInitialized) await this.ensureInitialized();
+    // If the first load failed, the guard will retry. It must have the
+    // full body available if that retry discovers a body rule.
+    if (!this.isInitialized) return true;
+    const snapshot = request[filterSnapshot] ?? this.current;
+    if (!request[filterSnapshot])
+      Object.defineProperty(request, filterSnapshot, { value: snapshot });
     return snapshot.needsBody;
   }
 
   private filtersFor(session: ProxySession): FilterSnapshot {
-    return this.projected.get(session.request) ?? this.current;
+    return (session.request as FilterRequest)?.[filterSnapshot] ?? this.current;
   }
 
   async applyGlobal(session: ProxySession): Promise<void> {

@@ -60,6 +60,22 @@ func publicServer(handler http.Handler) *http.Server {
 	}
 }
 
+// Node uses positive shutdown deadlines. A blank or zero setting keeps
+// the default even though a zero fetch timeout disables that timer.
+func shutdownTimeout() time.Duration {
+	const workerDefault = 28 * time.Second
+	worker := timeoutFromEnv("SHUTDOWN_HARD_EXIT_MS", workerDefault)
+	if worker <= 0 {
+		worker = workerDefault
+	}
+	clusterDefault := worker + 5*time.Second
+	cluster := timeoutFromEnv("CCH_MULTICORE_SHUTDOWN_TIMEOUT_MS", clusterDefault)
+	if cluster <= 0 {
+		cluster = clusterDefault
+	}
+	return max(cluster, worker) + 2*time.Second
+}
+
 func supervise(ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		return errors.New("usage: cch-gateway node [options] cluster.js")
@@ -154,9 +170,7 @@ func supervise(ctx context.Context, args []string) error {
 	_ = server.Shutdown(drainContext)
 	cancel()
 	_ = node.Process.Signal(syscall.SIGTERM)
-	workerTimeout := timeoutFromEnv("SHUTDOWN_HARD_EXIT_MS", 28*time.Second)
-	clusterTimeout := timeoutFromEnv("CCH_MULTICORE_SHUTDOWN_TIMEOUT_MS", workerTimeout+5*time.Second)
-	timer := time.NewTimer(max(clusterTimeout, workerTimeout) + 2*time.Second)
+	timer := time.NewTimer(shutdownTimeout())
 	defer timer.Stop()
 	select {
 	case err := <-nodeExit:

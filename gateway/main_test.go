@@ -348,6 +348,26 @@ func TestDrainWorker(t *testing.T) {
 	}
 }
 
+func TestShutdownTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		worker, cluster string
+		want            time.Duration
+	}{
+		{"", "", 35 * time.Second},
+		{" ", "  ", 35 * time.Second},
+		{"0", "0", 35 * time.Second},
+		{"60000", "", 67 * time.Second},
+		{"1e3", "40000", 42 * time.Second},
+		{"15000", "10000", 17 * time.Second},
+	} {
+		t.Setenv("SHUTDOWN_HARD_EXIT_MS", tc.worker)
+		t.Setenv("CCH_MULTICORE_SHUTDOWN_TIMEOUT_MS", tc.cluster)
+		if got := shutdownTimeout(); got != tc.want {
+			t.Errorf("worker=%q cluster=%q: got %v, want %v", tc.worker, tc.cluster, got, tc.want)
+		}
+	}
+}
+
 func TestGracefulShutdown(t *testing.T) {
 	addr, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
