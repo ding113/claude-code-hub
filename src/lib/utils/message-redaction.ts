@@ -7,6 +7,19 @@
 
 const REDACTED_MARKER = "[REDACTED]";
 
+// A subset of strings unconditionally redacted by both redactRequestBody
+// and redactMessages. The gateway can omit their contents in a snapshot,
+// preserving type and structure. Final redaction still happens here.
+export const REDACTED_SNAPSHOT_PATHS = ["messages", "input"].flatMap((key) => [
+  `${key}.*.content`,
+  `${key}.*.content.*`,
+  `${key}.*.content.*.text`,
+  `${key}.*.content.*.source.data`,
+  `${key}.*.content.*.content`,
+  `${key}.*.content.*.content.*`,
+  `${key}.*.content.*.content.*.text`,
+]);
+
 /**
  * Check if a value is a plain object
  */

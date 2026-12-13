@@ -1,5 +1,6 @@
 import type { SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
+import { runWithDataDbScope } from "@/drizzle/db-scope";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   getReplayStore,
@@ -797,6 +798,32 @@ describe("ReplayStore：PG 完成持久层", () => {
     const whereSql = toSqlText(dbState.selectWheres[0]);
     expect(whereSql).toContain('"replay_id" =');
     expect(whereSql).toContain('"expires_at" >');
+  });
+
+  it("batches cold durable probes for one turn without caching misses or other users' payloads", async () => {
+    const store = new ReplayStore();
+    const hit = { replayId: "hit", payload: "text" };
+    dbState.selectRows = [hit];
+    const ids = ["a", "hit", "b", "b"];
+    const results = await runWithDataDbScope(() =>
+      Promise.all(ids.map((id) => store.findCompleted(id)))
+    );
+    expect(results).toEqual([null, hit, null, null]);
+    expect(dbState.selectWheres).toHaveLength(2);
+    expect(toSqlText(dbState.selectWheres[0])).toContain('"replay_id" in');
+    expect(toSqlText(dbState.selectWheres[0])).toContain('"expires_at" >');
+    dbState.selectRows = [{ replayId: "a", payload: "new" }];
+    expect(await runWithDataDbScope(() => store.findCompleted("a"))).toEqual(dbState.selectRows[0]);
+  });
+
+  it("does not claim any misses during a replay index failure", async () => {
+    const store = new ReplayStore();
+    dbState.selectError = new Error("pg down");
+    const reads = await runWithDataDbScope(() =>
+      Promise.allSettled(Array.from({ length: 70 }, (_, i) => store.findCompleted(String(i))))
+    );
+    expect(reads.every((response) => response.status === "rejected")).toBe(true);
+    expect(dbState.selectWheres).toHaveLength(3);
   });
 
   it("findCompleted 无行返回 null，但 PG 异常不能伪装成 miss", async () => {

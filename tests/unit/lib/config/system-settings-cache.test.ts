@@ -147,6 +147,21 @@ describe("SystemSettingsCache", () => {
     expect(loggerWarnMock).not.toHaveBeenCalled();
   });
 
+  test("coalesces concurrent refreshes without sharing an invalidated snapshot", async () => {
+    const old = Promise.withResolvers<SystemSettings>();
+    const fresh = createSettings({ id: 123, billingModelSource: "redirected" });
+    getSystemSettingsMock.mockReturnValueOnce(old.promise).mockResolvedValueOnce(fresh);
+    const { getCachedSystemSettings, invalidateSystemSettingsCache } = await loadCache();
+    const pending = Promise.all(Array.from({ length: 100 }, () => getCachedSystemSettings()));
+    expect(getSystemSettingsMock).toHaveBeenCalledTimes(1);
+    invalidateSystemSettingsCache();
+    expect(await getCachedSystemSettings()).toBe(fresh);
+    old.resolve(createSettings({ id: 122 }));
+    expect((await pending).every((item) => item.id === 122)).toBe(true);
+    expect(await getCachedSystemSettings()).toBe(fresh);
+    expect(getSystemSettingsMock).toHaveBeenCalledTimes(2);
+  });
+
   test("TTL 过期后应重新获取并更新缓存", async () => {
     const settingsA = createSettings({ id: 201, enableHttp2: false });
     const settingsB = createSettings({ id: 202, enableHttp2: true });

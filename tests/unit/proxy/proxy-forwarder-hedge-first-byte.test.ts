@@ -1823,6 +1823,31 @@ describe("ProxyForwarder - first-byte hedge scheduling", () => {
     }
   });
 
+  test("a raw client abort at the serial gate is a local 499 without retries", async () => {
+    const provider = createProvider({ id: 1, name: "p1", firstByteTimeoutStreamingMs: 0 });
+    const client = new AbortController();
+    const session = createSession(client.signal);
+    setProviderWithSessionRef(session, provider);
+    mocks.categorizeErrorAsync.mockResolvedValueOnce(ProxyErrorCategory.CLIENT_ABORT);
+    const forward = vi.spyOn(
+      ProxyForwarder as unknown as {
+        doForward: (...args: unknown[]) => Promise<Response>;
+      },
+      "doForward"
+    );
+    forward.mockImplementationOnce(async () => {
+      client.abort();
+      throw new DOMException("The operation was aborted", "AbortError");
+    });
+    await expect(ProxyForwarder.send(session)).rejects.toMatchObject({
+      statusCode: 499,
+      isLocalAbort: true,
+    });
+    expect(forward).toHaveBeenCalledTimes(1);
+    expect(mocks.recordFailure).not.toHaveBeenCalled();
+    expect(session.getProviderChain().some((item) => item.reason === "client_abort")).toBe(true);
+  });
+
   test("legacy serial client abort after the health threshold records one provider failure", async () => {
     vi.useFakeTimers();
 

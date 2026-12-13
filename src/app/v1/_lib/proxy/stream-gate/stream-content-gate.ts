@@ -221,6 +221,8 @@ export interface StreamGateOptions extends StreamGateCaps {
   captureCommitMarker?: boolean;
   /** 进程级共享前缀预算；生产路径必须传入，单元测试可省略。 */
   prebufferBudget?: StreamGatePrebufferBudget;
+  /** Go owns the prefix and replays it after the gate commits. */
+  externalPrefix?: boolean;
   prebufferLease?: StreamGatePrebufferLease;
   /** 等待共享预算时使用与上游请求相同的取消信号。 */
   abortSignal?: AbortSignal;
@@ -470,7 +472,7 @@ export async function runStreamContentGate(
         return failure("prebuffer_overflow");
       }
       if (store) await store.append(chunk);
-      else buffered.append(chunk);
+      else if (!options.externalPrefix) buffered.append(chunk);
       bufferedBytes += chunk.byteLength;
       await store?.reserveScratch(
         STORE_SCRATCH_BYTES +

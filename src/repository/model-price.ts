@@ -1,11 +1,13 @@
 "use server";
 
 import { desc, eq, inArray, sql } from "drizzle-orm";
+import { isDbPoolAdmissionError } from "@/drizzle/admitted-client";
 import { db } from "@/drizzle/db";
 import { modelPrices } from "@/drizzle/schema";
 import { logger } from "@/lib/logger";
 import { buildModelNameFallbackCandidates } from "@/lib/utils/model-name-matching";
 import type { ModelPrice, ModelPriceData, ModelPriceSource } from "@/types/model-price";
+import { coalesceDataReads } from "./_shared/coalesce-read";
 import { toModelPrice } from "./_shared/transformers";
 
 /**
@@ -31,6 +33,8 @@ export interface PaginatedResult<T> {
   totalPages: number;
 }
 
+const readLatestPrice = coalesceDataReads(loadLatestPrice, (modelName) => modelName, true);
+
 /**
  * 获取指定模型的最新价格。
  *
@@ -40,6 +44,10 @@ export interface PaginatedResult<T> {
  * 3. aliases 命中候选名
  */
 export async function findLatestPriceByModel(modelName: string): Promise<ModelPrice | null> {
+  return readLatestPrice(modelName);
+}
+
+async function loadLatestPrice(modelName: string): Promise<ModelPrice | null> {
   try {
     const selection = {
       id: modelPrices.id,
@@ -64,6 +72,9 @@ export async function findLatestPriceByModel(modelName: string): Promise<ModelPr
     if (price) return toModelPrice(price);
     return await findLatestPriceByModelFallback(modelName);
   } catch (error) {
+    // A saturated pool is not a missing model. Returning null would memoize
+    // the miss in the billing session and trigger unnecessary catalog syncs.
+    if (isDbPoolAdmissionError(error)) throw error;
     logger.error("[ModelPrice] Failed to query latest price by model", {
       modelName,
       error: error instanceof Error ? error.message : String(error),

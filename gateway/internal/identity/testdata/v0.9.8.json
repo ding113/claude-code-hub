@@ -1,0 +1,882 @@
+[
+  {
+    "format": "claude",
+    "body": {
+      "model": "claude-test",
+      "system": [
+        "Reading",
+        {
+          "type": "text",
+          "text": "\u6d4b\u8bd5\n"
+        },
+        {
+          "type": "document",
+          "source": {
+            "mediaType": "text/plain",
+            "url": "https://example.org/docs"
+          }
+        }
+      ],
+      "tools": [
+        {
+          "name": "z",
+          "description": "last"
+        },
+        {
+          "name": "a",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "data": {
+                "type": "array"
+              },
+              "max": {
+                "type": "integer",
+                "default": 42
+              }
+            }
+          }
+        },
+        {},
+        null
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": "test\u6d88\u606f"
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "ok",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            },
+            {
+              "type": "tool_use",
+              "name": "z",
+              "input": {
+                "a": 1,
+                "b": 3
+              },
+              "id": "id-a"
+            },
+            {
+              "type": "thinking",
+              "thinking": "plan",
+              "signature": "sig"
+            },
+            {
+              "type": "redacted_thinking",
+              "data": "hide"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "id-a",
+              "content": [
+                {
+                  "text": "\u4f60\u597d\r\n"
+                }
+              ]
+            },
+            {
+              "type": "image",
+              "source": {
+                "media_type": "image/png",
+                "data": "YWJjZA=="
+              }
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "server_tool",
+              "cache_control": 1,
+              "id": "ephemeral",
+              "input": {
+                "y": "a",
+                "x": null
+              }
+            },
+            {
+              "type": "image",
+              "source": null
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": []
+        },
+        {
+          "role": "user",
+          "content": null
+        },
+        null
+      ]
+    },
+    "window": 0,
+    "chain": {
+      "sys": {
+        "depth": 0,
+        "fp": "bae358a975f522940aaecaf8180c875d",
+        "prefixBytes": 178
+      },
+      "tail": [
+        {
+          "depth": 1,
+          "fp": "b9ff09c1c4450946789ce04332c83f8d",
+          "prefixBytes": 199
+        },
+        {
+          "depth": 2,
+          "fp": "5c3e6d007d9d523fef66f60e581c9ab8",
+          "prefixBytes": 279,
+          "hasCacheControl": true
+        },
+        {
+          "depth": 3,
+          "fp": "803036daa9bc8c18fd51d8f615017dcc",
+          "prefixBytes": 369
+        },
+        {
+          "depth": 4,
+          "fp": "5334708474b2d7cbcfc5f13eff6d0533",
+          "prefixBytes": 448,
+          "hasCacheControl": true
+        }
+      ]
+    },
+    "messagesHash": "cdbc74fc899d6182",
+    "codexHash": "",
+    "stableHash": "a705e71e2322e7b37e214aa987890920585b90e1a835af8f056d38b54fe888a2"
+  },
+  {
+    "format": "claude",
+    "body": {
+      "system": "hello",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": [
+                false,
+                1,
+                null,
+                {},
+                [
+                  "z",
+                  "y"
+                ]
+              ]
+            },
+            {
+              "type": "text"
+            },
+            {
+              "type": "tool_use",
+              "name": "x"
+            },
+            null,
+            {},
+            2
+          ]
+        }
+      ]
+    },
+    "window": 0,
+    "chain": {
+      "sys": {
+        "depth": 0,
+        "fp": "87a97c95f2ce2ec3e6767b786e6026a0",
+        "prefixBytes": 6
+      },
+      "tail": [
+        {
+          "depth": 1,
+          "fp": "966c91acd8dc4229fbbc1508a71d77a4",
+          "prefixBytes": 39
+        }
+      ]
+    },
+    "messagesHash": "388d1de5ed96b438",
+    "codexHash": "",
+    "stableHash": "11d0e8174f11d54c4a4438e426bad42dcf611fbdff761f0287a4287fc384c86f"
+  },
+  {
+    "format": "openai",
+    "body": {
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "run",
+            "description": "\u2028",
+            "parameters": {
+              "b": 1,
+              "a": [
+                "/",
+                "\\",
+                "\\u3000"
+              ]
+            }
+          }
+        },
+        {
+          "name": "x",
+          "parameters": {
+            "ignored": true
+          }
+        }
+      ],
+      "messages": [
+        null,
+        {
+          "role": "system",
+          "content": "a"
+        },
+        {
+          "role": "developer",
+          "content": [
+            {
+              "type": "text",
+              "text": "b"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "image_url",
+              "image_url": {
+                "url": "data:image/jpeg;base64,YQ=="
+              }
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "v",
+              "function": {
+                "name": "run",
+                "arguments": "free form!\\"
+              }
+            },
+            null,
+            {}
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "v",
+          "content": "OK"
+        },
+        {
+          "role": "assistant",
+          "content": "done"
+        }
+      ]
+    },
+    "window": 2,
+    "chain": {
+      "sys": {
+        "depth": 0,
+        "fp": "39b1f89211292eaa62b8c4dbe708861a",
+        "prefixBytes": 94
+      },
+      "tail": [
+        {
+          "depth": 3,
+          "fp": "7e5b483d4f77115d5cb9e4cb70fda942",
+          "prefixBytes": 265
+        },
+        {
+          "depth": 4,
+          "fp": "d24f58dc4ac2f5d23fde69abbc5e0504",
+          "prefixBytes": 288
+        }
+      ]
+    },
+    "messagesHash": "0eab8a0a3380abf4",
+    "codexHash": "",
+    "stableHash": "b7f6da9677062022720372444355604d2ad7bbe4dea414bbcbbfe42cc96ccefc"
+  },
+  {
+    "format": "openai",
+    "body": {
+      "messages": [
+        {
+          "role": "developer",
+          "content": "\u0000\u0007\u001b\u0090\u2029 <>&"
+        }
+      ]
+    },
+    "window": 0,
+    "chain": {
+      "sys": {
+        "depth": 0,
+        "fp": "6b0a6b037d5d4f9512357c0c2cbce5a0",
+        "prefixBytes": 24
+      },
+      "tail": []
+    },
+    "messagesHash": "8aa58399a720dc51",
+    "codexHash": "",
+    "stableHash": "35cb15ad029a80d7ebfc9129354b51dcf82813640742e147b44f58ccb8313fe4"
+  },
+  {
+    "format": "response",
+    "body": {
+      "model": "gpt",
+      "instructions": "system",
+      "tools": [
+        {
+          "name": "run",
+          "parameters": {
+            "type": "object"
+          }
+        }
+      ],
+      "input": [
+        {
+          "role": "user",
+          "content": " \ufeff"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_text",
+              "text": "hi"
+            },
+            {
+              "type": "input_image",
+              "image_url": "data:image/png;base64,Zm9v"
+            },
+            null
+          ]
+        },
+        {
+          "type": "function_call",
+          "call_id": "1",
+          "name": "run",
+          "arguments": "{malformed!"
+        },
+        {
+          "type": "function_call_output",
+          "call_id": "1",
+          "output": {
+            "z": "result",
+            "x": 0
+          }
+        },
+        {
+          "type": "reasoning",
+          "summary": null,
+          "content": "think"
+        },
+        {
+          "type": "compaction",
+          "id": "1",
+          "encrypted_content": "opaque"
+        },
+        {
+          "type": "message",
+          "role": "assistant",
+          "content": "ok"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "text": "\t "
+            },
+            {
+              "text": "third"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": "fourth"
+        }
+      ]
+    },
+    "window": 4,
+    "chain": {
+      "sys": {
+        "depth": 0,
+        "fp": "975a520859bdc8768e1555b70f3991e2",
+        "prefixBytes": 30
+      },
+      "tail": [
+        {
+          "depth": 6,
+          "fp": "31f28ce31c8dd95df0d86e9e95f8ed04",
+          "prefixBytes": 316
+        },
+        {
+          "depth": 7,
+          "fp": "39e4aa2d50c1f70e92dd6363d4cd5b00",
+          "prefixBytes": 337
+        },
+        {
+          "depth": 8,
+          "fp": "0d12d0846785fb6e6d574653251785eb",
+          "prefixBytes": 384
+        },
+        {
+          "depth": 9,
+          "fp": "31c7139a2709aacddd834eb936e36889",
+          "prefixBytes": 404
+        }
+      ]
+    },
+    "messagesHash": "160c6c73c33ade6d",
+    "codexHash": "5dc66903b6425152",
+    "stableHash": "3b39c3185de2da2d57b984d67f03db58d5dbdc1e1aa710302379f6b501b8dd3c"
+  },
+  {
+    "format": "response",
+    "body": {
+      "input": "shorthand"
+    },
+    "window": 0,
+    "chain": {
+      "sys": {
+        "depth": 0,
+        "fp": "ffe679bb831c95b67dc17819c63c5090",
+        "prefixBytes": 1
+      },
+      "tail": [
+        {
+          "depth": 1,
+          "fp": "e4a0884f110c1844e9ae6eddbc50ebcc",
+          "prefixBytes": 21
+        }
+      ]
+    },
+    "messagesHash": "",
+    "codexHash": "",
+    "stableHash": "e378631d0f3ec33a389592ccb28e84ed9928e9d233a2f56328f7f7ce0970861a"
+  },
+  {
+    "format": "response",
+    "body": {
+      "input": [
+        {
+          "role": "user",
+          "content": "\u0085"
+        },
+        {
+          "role": "user",
+          "content": "\ufeff \t\n"
+        },
+        {
+          "type": "message",
+          "content": [
+            {
+              "text": " \t"
+            }
+          ]
+        }
+      ]
+    },
+    "window": 0,
+    "chain": {
+      "sys": {
+        "depth": 0,
+        "fp": "ffe679bb831c95b67dc17819c63c5090",
+        "prefixBytes": 1
+      },
+      "tail": [
+        {
+          "depth": 1,
+          "fp": "c1d07c7bbb878a408265da804a6f8bcd",
+          "prefixBytes": 17
+        },
+        {
+          "depth": 2,
+          "fp": "7fedde62e21d7b6b60a7dbce92ee4b31",
+          "prefixBytes": 37
+        },
+        {
+          "depth": 3,
+          "fp": "c58a14bb37275917ce4b382231e63c1e",
+          "prefixBytes": 63
+        }
+      ]
+    },
+    "messagesHash": "f47974f6faaa95c3",
+    "codexHash": "f7e0ef1c73a0bb19",
+    "stableHash": "8612480de2b6b06b442b2147eb8bd475c368fd183600121d3438ce325bc167c9"
+  },
+  {
+    "format": "gemini",
+    "body": {
+      "system_instruction": {
+        "parts": [
+          {
+            "text": "system"
+          }
+        ]
+      },
+      "tools": [
+        {
+          "functionDeclarations": [
+            {
+              "name": "z"
+            },
+            {
+              "name": "a",
+              "description": "desc",
+              "parameters": {
+                "x": 2,
+                "y": false
+              }
+            }
+          ]
+        },
+        {
+          "name": "bare"
+        },
+        {
+          "functionDeclarations": []
+        }
+      ],
+      "contents": [
+        {
+          "role": "user",
+          "parts": [
+            {
+              "text": "hello"
+            },
+            {
+              "inline_data": {
+                "mime_type": "image/jpeg",
+                "data": "YWJj"
+              }
+            },
+            {
+              "fileData": {
+                "mimeType": "image/png",
+                "fileUri": "gs://test/image"
+              }
+            }
+          ]
+        },
+        {
+          "role": "model",
+          "parts": [
+            {
+              "functionCall": {
+                "name": "fn",
+                "args": {
+                  "k": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "parts": [
+            {
+              "functionResponse": {
+                "id": "id",
+                "name": "fn",
+                "response": {
+                  "answer": true
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "model",
+          "parts": [
+            null,
+            {
+              "custom": "data",
+              "cache_control": 1
+            },
+            {
+              "inlineData": {
+                "mimeType": "text/plain"
+              }
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "parts": []
+        }
+      ]
+    },
+    "window": 0,
+    "chain": {
+      "sys": {
+        "depth": 0,
+        "fp": "b3b57196468ae5dd7bb35977701fa113",
+        "prefixBytes": 49
+      },
+      "tail": [
+        {
+          "depth": 1,
+          "fp": "482101a391613c8714870c1ca2ca5424",
+          "prefixBytes": 146
+        },
+        {
+          "depth": 2,
+          "fp": "f57e4034dfdb2c4538257c3898763087",
+          "prefixBytes": 172
+        },
+        {
+          "depth": 3,
+          "fp": "8172f15c28868ffdf5c067f081c48db7",
+          "prefixBytes": 208
+        },
+        {
+          "depth": 4,
+          "fp": "e774a61df146d9e3f093bc5755d83415",
+          "prefixBytes": 255
+        }
+      ]
+    },
+    "messagesHash": "",
+    "codexHash": "",
+    "stableHash": "5e6079eddd6925cce46923c0fbe56110f214ca0a3210fa326c89742328e4e15e"
+  },
+  {
+    "format": "gemini-cli",
+    "body": {
+      "request": {
+        "systemInstruction": {
+          "parts": [
+            {
+              "text": "sys"
+            }
+          ]
+        },
+        "contents": [
+          {
+            "role": "user",
+            "parts": [
+              {
+                "text": "hi"
+              },
+              {
+                "file_data": {
+                  "mime_type": "video/mp4",
+                  "file_uri": "gs://bucket/path"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "window": 0,
+    "chain": {
+      "sys": {
+        "depth": 0,
+        "fp": "1be73e830f24a8fbe20d8c898796dc96",
+        "prefixBytes": 10
+      },
+      "tail": [
+        {
+          "depth": 1,
+          "fp": "55c72d51a4c8b7f9e36032f20bf3183f",
+          "prefixBytes": 55
+        }
+      ]
+    },
+    "messagesHash": "",
+    "codexHash": "",
+    "stableHash": "f6040bfdbb1126276e39dead8aed391cafceaeb80b47b6fb0119399b596e781f"
+  },
+  {
+    "format": "gemini-cli",
+    "body": {
+      "contents": [
+        {
+          "role": "user",
+          "parts": [
+            {
+              "text": "hi"
+            }
+          ]
+        }
+      ]
+    },
+    "window": 0,
+    "chain": {
+      "sys": {
+        "depth": 0,
+        "fp": "ffe679bb831c95b67dc17819c63c5090",
+        "prefixBytes": 1
+      },
+      "tail": [
+        {
+          "depth": 1,
+          "fp": "34a73294d8d64d54bac2758d3caa3e11",
+          "prefixBytes": 14
+        }
+      ]
+    },
+    "messagesHash": "",
+    "codexHash": "",
+    "stableHash": "fda886bac80168170bf078d150f91b26d3c5ef46259ec3cf46f1e5b96f2f067b"
+  },
+  {
+    "format": "claude",
+    "body": {
+      "messages": []
+    },
+    "window": 0,
+    "chain": {
+      "sys": {
+        "depth": 0,
+        "fp": "ffe679bb831c95b67dc17819c63c5090",
+        "prefixBytes": 1
+      },
+      "tail": []
+    },
+    "messagesHash": "",
+    "codexHash": "",
+    "stableHash": "5e4ce7b36ba37b78a5d5f9fd08e6b7b54ba6879d651aa46ec9e1d6fa24ebe30a"
+  },
+  {
+    "format": "claude",
+    "body": {
+      "messages": [
+        "foo",
+        {},
+        null,
+        {
+          "role": "user",
+          "content": "skip"
+        }
+      ]
+    },
+    "window": 0,
+    "chain": {
+      "sys": {
+        "depth": 0,
+        "fp": "ffe679bb831c95b67dc17819c63c5090",
+        "prefixBytes": 1
+      },
+      "tail": [
+        {
+          "depth": 1,
+          "fp": "05dab9eb1fb9b590ad63e1da1be224a9",
+          "prefixBytes": 16
+        }
+      ]
+    },
+    "messagesHash": "",
+    "codexHash": "",
+    "stableHash": "906db68b9080d7f4554e382ef6e0bad5cd29307a4b6305b921ac499294aa76b2"
+  },
+  {
+    "format": "response",
+    "body": {
+      "input": {
+        "type": "other"
+      }
+    },
+    "window": 0,
+    "chain": null,
+    "messagesHash": "",
+    "codexHash": "",
+    "stableHash": "dae8296b53c6efd4247c70b98974a7e6b9aba73b7ff32a11fd9933a27ff568b9"
+  },
+  {
+    "format": "openai",
+    "body": {
+      "model": "embeddings",
+      "input": [
+        "hello"
+      ]
+    },
+    "window": 0,
+    "chain": null,
+    "messagesHash": "",
+    "codexHash": "",
+    "stableHash": "3511c2915e340a5fd7ebc22aaed9abe57d6f1e3f258ba0d7cdcd3d41affd3517"
+  },
+  {
+    "format": "gemini",
+    "body": {
+      "tools": [
+        {
+          "functionDeclarations": [
+            {
+              "name": "lookup",
+              "parameters": []
+            }
+          ]
+        }
+      ],
+      "contents": [
+        {
+          "role": "user",
+          "parts": [
+            [
+              true,
+              false,
+              null
+            ],
+            {
+              "file_data": [],
+              "custom": "plain"
+            }
+          ]
+        }
+      ]
+    },
+    "window": 0,
+    "chain": {
+      "sys": {
+        "depth": 0,
+        "fp": "02c8c7ea632aa7425a9cea9f7f6aa9a1",
+        "prefixBytes": 10
+      },
+      "tail": [
+        {
+          "depth": 1,
+          "fp": "ce353ae486ad13b6065f8160f7b109a9",
+          "prefixBytes": 89
+        }
+      ]
+    },
+    "messagesHash": "",
+    "codexHash": "",
+    "stableHash": "1144852b79d0d43915be8a3f661bc7912c0e0f893f8eb5c8cdbbd2cdb5c1f644"
+  },
+  {
+    "format": "unknown",
+    "body": {},
+    "window": 0,
+    "chain": null,
+    "messagesHash": "",
+    "codexHash": "",
+    "stableHash": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+  }
+]

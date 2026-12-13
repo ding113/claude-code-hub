@@ -475,6 +475,18 @@ export class RequestFilterEngine {
   // Guard phase (existing behavior, unchanged API)
   // ---------------------------------------------------------------------------
 
+  async hasBodyFilters(): Promise<boolean> {
+    await this.ensureInitialized();
+    return [
+      this.globalGuardFilters,
+      this.providerGuardFilters,
+      this.globalFinalFilters,
+      this.providerFinalFilters,
+    ].some((bucket) =>
+      bucket.some((filter) => filter.scope === "body" || filter.ruleMode === "advanced")
+    );
+  }
+
   async applyGlobal(session: ProxySession): Promise<void> {
     if (this.isInitialized && this.globalGuardFilters.length === 0) return;
 

@@ -255,6 +255,18 @@ function persistSpecialSettings(session: ProxySession): void {
   }
 }
 
+export async function getStreamFixerConfig(): Promise<ResponseFixerConfig | null> {
+  const settings = await getCachedSystemSettings();
+  return settings.enableResponseFixer === false
+    ? null
+    : (settings.responseFixerConfig ?? DEFAULT_CONFIG);
+}
+
+export function recordStreamFixerAudit(session: ProxySession, json: string): void {
+  session.addSpecialSetting(JSON.parse(json) as ResponseFixerSpecialSetting);
+  persistSpecialSettings(session);
+}
+
 export class ResponseFixer {
   static async process(session: ProxySession, response: Response): Promise<Response> {
     const settings = await getCachedSystemSettings();

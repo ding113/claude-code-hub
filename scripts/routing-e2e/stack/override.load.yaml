@@ -1,0 +1,16 @@
+# Resource envelope for load runs. Baseline and candidate runs must use the same
+# values so their memory and latency numbers are comparable.
+services:
+  app:
+    cpus: ${CCH_E2E_APP_CPUS:-4}
+    mem_limit: ${CCH_E2E_APP_MEM:-4g}
+    memswap_limit: ${CCH_E2E_APP_MEM:-4g}
+    cpuset: ${CCH_E2E_APP_CPUSET:-0-3}
+  postgres:
+    cpuset: ${CCH_E2E_INFRA_CPUSET:-4-7}
+  redis:
+    cpuset: ${CCH_E2E_INFRA_CPUSET:-4-7}
+  mock:
+    cpuset: ${CCH_E2E_MOCK_CPUSET:-8-11}
+  loadgen:
+    cpuset: ${CCH_E2E_LOADGEN_CPUSET:-12-19}

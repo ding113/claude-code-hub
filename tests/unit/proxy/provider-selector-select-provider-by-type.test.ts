@@ -32,7 +32,7 @@ describe("ProxyProviderResolver.selectProviderByType - /v1/models 分组隔离",
     vi.spyOn(ProxyProviderResolver, "selectTopPriority").mockImplementation((providers) => {
       return providers;
     });
-    vi.spyOn(ProxyProviderResolver, "selectOptimal").mockImplementation((providers) => {
+    vi.spyOn(ProxyProviderResolver, "weightedRandom").mockImplementation((providers) => {
       return (providers[0] ?? null) as unknown as Provider;
     });
   });
@@ -99,6 +99,58 @@ describe("ProxyProviderResolver.selectProviderByType - /v1/models 分组隔离",
     );
 
     expect(provider?.id).toBe(inGroup.id);
+  });
+
+  test("Node-only fallback uses manual weights within the best priority tier", async () => {
+    const expensive = {
+      id: 11,
+      name: "heavy",
+      isEnabled: true,
+      providerType: "openai-compatible",
+      groupTag: null,
+      weight: 4,
+      priority: 0,
+      costMultiplier: 10,
+    } as unknown as Provider;
+    const cheap = {
+      id: 12,
+      name: "cheap",
+      isEnabled: true,
+      providerType: "openai-compatible",
+      groupTag: null,
+      weight: 1,
+      priority: 0,
+      costMultiplier: 1,
+    } as unknown as Provider;
+    const lowerTier = {
+      id: 13,
+      name: "later",
+      isEnabled: true,
+      providerType: "openai-compatible",
+      groupTag: null,
+      weight: 100,
+      priority: 1,
+      costMultiplier: 0.1,
+    } as unknown as Provider;
+
+    findAllProvidersMock.mockResolvedValue([expensive, cheap, lowerTier]);
+    vi.spyOn(ProxyProviderResolver, "filterByLimits").mockResolvedValue([
+      expensive,
+      cheap,
+      lowerTier,
+    ]);
+    vi.spyOn(ProxyProviderResolver, "selectTopPriority").mockRestore();
+    vi.spyOn(ProxyProviderResolver, "weightedRandom").mockRestore();
+    vi.spyOn(Math, "random").mockReturnValue(0.1);
+
+    const { provider, context } = await ProxyProviderResolver.selectProviderByType(
+      null,
+      "openai-compatible"
+    );
+
+    expect(context.priorityLevels).toEqual([0, 1]);
+    expect(context.selectedPriority).toBe(0);
+    expect(provider?.id).toBe(expensive.id);
   });
 });
 

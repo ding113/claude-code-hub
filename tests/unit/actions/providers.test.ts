@@ -473,6 +473,37 @@ describe("Provider Actions - Async Optimization", () => {
   });
 
   describe("addProvider", () => {
+    it("uses the normalized insert result for REST and keeps the legacy response id-only", async () => {
+      const { addProvider, addProviderForDisplay, getProviders } = await import(
+        "@/actions/providers"
+      );
+      const [stored] = await findAllProvidersFreshMock();
+      stored.newApiAccessToken = "test-private-system-token";
+      stored.providerVendorId = 42;
+      stored.groupPriorities = { team: 3 };
+      const [listed] = await getProviders();
+      findAllProvidersFreshMock.mockClear();
+      createProviderMock.mockResolvedValue(stored);
+      const input = {
+        name: stored.name,
+        url: stored.url,
+        key: stored.key,
+        tpm: null,
+        rpm: null,
+        rpd: null,
+        cc: null,
+      };
+      const created = await addProviderForDisplay(input);
+      expect(created).toEqual({ ok: true, data: listed });
+      expect(JSON.stringify(created)).not.toContain(stored.key);
+      expect(JSON.stringify(created)).not.toContain(stored.newApiAccessToken);
+      expect(await addProvider(input)).toEqual({ ok: true, data: { id: stored.id } });
+      expect(findAllProvidersFreshMock).not.toHaveBeenCalled();
+      getSessionMock.mockResolvedValueOnce({ user: { id: 3, role: "user" } });
+      expect(await addProviderForDisplay(input)).toMatchObject({ ok: false });
+      expect(createProviderMock).toHaveBeenCalledTimes(2);
+    });
+
     it("redacts URL credentials from provider action logs and audit metadata", async () => {
       const { addProvider } = await import("@/actions/providers");
 

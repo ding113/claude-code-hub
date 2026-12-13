@@ -1262,6 +1262,23 @@ describe("ProxyResponseHandler stream client abort finalization", () => {
     }
   });
 
+  it("preserves UTF-8 across small blocks and the boundary between head and tail", () => {
+    const accumulator = new BoundedStreamTextAccumulator();
+    const value = `${"a".repeat(1023)}你${"b".repeat(1024 * 1024 - 1027)}好end`;
+    const raw = new TextEncoder().encode(value);
+    for (let i = 0; i < raw.length; i += 64) {
+      accumulator.pushBytes(raw.subarray(i, i + 64));
+    }
+    const snapshot = accumulator.finish();
+    expect(snapshot.text).toBe(value);
+    expect(snapshot.bufferedBytes).toBe(raw.length);
+    expect(snapshot.truncated).toBe(false);
+    accumulator.releaseRetainedBytes();
+    expect(accumulator.finish()).toBe(snapshot);
+    accumulator.discardRetainedBytes();
+    expect(accumulator.finish().text).toBe("");
+  });
+
   it("copies Buffer-backed stream windows before retaining stats snapshots", () => {
     const accumulator = new BoundedStreamTextAccumulator();
     const headMarker = "head-copy-marker";
@@ -2332,6 +2349,65 @@ describe("ProxyResponseHandler stream client abort finalization", () => {
       }),
       expect.objectContaining({ onCommitted: expect.any(Function) })
     );
+    expect(getDetachedStreamBudgetSnapshot().activeStreams).toBe(0);
+  });
+
+  it("meters a split terminal event even when one worker cannot reserve the full attached frame", async () => {
+    const budget = getDetachedStreamBudgetSnapshot();
+    const spare = 8 * 1024 * 1024;
+    const reservation = acquireDetachedStreamLease(
+      "metering",
+      budget.limits.maxReservedBytes - spare
+    );
+    if (!reservation.acquired) throw new Error("expected test budget reservation");
+    const clientController = new AbortController();
+    try {
+      const session = createSession(clientController.signal);
+      setDeferredStreamingFinalization(session, {
+        providerId: 1,
+        providerName: "avemujica-responses",
+        providerPriority: 1,
+        attemptNumber: 1,
+        totalProvidersAttempted: 1,
+        isFirstAttempt: true,
+        isFailoverSuccess: false,
+        endpointId: 42,
+        endpointUrl: "https://api.test.invalid/v1",
+        upstreamStatusCode: 200,
+      });
+      const encoder = new TextEncoder();
+      let source!: ReadableStreamDefaultController<Uint8Array>;
+      const response = new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            source = controller;
+            controller.enqueue(
+              encoder.encode(
+                'event: response.completed\ndata: {"type":"response.completed","response":{"usage":{"input_tokens":463,'
+              )
+            );
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } }
+      );
+      const handled = await ProxyResponseHandler.dispatch(session, response);
+      const reader = handled.body!.getReader();
+      expect((await reader.read()).done).toBe(false);
+      clientController.abort(new Error("client detached"));
+      const draining = getDetachedStreamBudgetSnapshot();
+      expect(draining.activeStreams).toBe(2);
+      expect(draining.reservedBytes).toBeLessThanOrEqual(budget.limits.maxReservedBytes);
+      source.enqueue(encoder.encode('"output_tokens":11}}}\n\n'));
+      source.close();
+      await drainAsyncTasks();
+      expect(updateMessageRequestDetailsDurably).toHaveBeenCalledWith(
+        123,
+        expect.objectContaining({ statusCode: 200, inputTokens: 463, outputTokens: 11 }),
+        expect.objectContaining({ onCommitted: expect.any(Function) })
+      );
+    } finally {
+      reservation.lease.release();
+    }
     expect(getDetachedStreamBudgetSnapshot().activeStreams).toBe(0);
   });
 

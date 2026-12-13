@@ -1,8 +1,10 @@
 import "server-only";
 
-import { and, eq, gt, lte, sql } from "drizzle-orm";
+import { setImmediate } from "node:timers";
+import { and, eq, gt, inArray, lte, sql } from "drizzle-orm";
 import type Redis from "ioredis";
 import { db } from "@/drizzle/db";
+import { inDataDbScope } from "@/drizzle/db-scope";
 import { replayPayloads } from "@/drizzle/schema";
 import { getEnvConfig } from "@/lib/config/env.schema";
 import { logger } from "@/lib/logger";
@@ -214,6 +216,7 @@ function isMatchingPersistedReplay(
 }
 
 export class ReplayStore {
+  private pendingReads: Map<string, PromiseWithResolvers<boolean>> | null = null;
   private readonly meta: RedisKVStore<ReplayMeta>;
   private readonly chunks: RedisListStore;
 
@@ -635,8 +638,49 @@ export class ReplayStore {
     return Array.isArray(deleted) ? deleted.length : 0;
   }
 
+  // A new stream usually misses both stores. Probe the durable index once
+  // per burst, without materializing a batch of potentially 64 MiB payloads.
+  // Detach the batch before the query so a new owner cannot join an old read.
+  private probeCompleted(replayId: string): Promise<boolean> {
+    if (!this.pendingReads) {
+      const batch = new Map<string, PromiseWithResolvers<boolean>>();
+      this.pendingReads = batch;
+      setImmediate(async () => {
+        if (this.pendingReads === batch) this.pendingReads = null;
+        if (batch.size === 1) {
+          batch.get(replayId)!.resolve(true);
+          return;
+        }
+        try {
+          const rows = await db
+            .select({ replayId: replayPayloads.replayId })
+            .from(replayPayloads)
+            .where(
+              and(
+                inArray(replayPayloads.replayId, [...batch.keys()]),
+                gt(replayPayloads.expiresAt, new Date())
+              )
+            )
+            .limit(batch.size);
+          const found = new Set(rows.map((row) => row.replayId));
+          for (const [id, item] of batch) item.resolve(found.has(id));
+        } catch {
+          // A failed probe is never evidence of a miss. The replay guard
+          // will release its lease and proceed without claiming ownership.
+          const failure = new Error("Replay index unavailable");
+          for (const item of batch.values()) item.reject(failure);
+        }
+      });
+    }
+    const item = this.pendingReads.get(replayId) ?? Promise.withResolvers<boolean>();
+    this.pendingReads.set(replayId, item);
+    if (this.pendingReads.size === 32) this.pendingReads = null;
+    return item.promise;
+  }
+
   async findCompleted(replayId: string): Promise<typeof replayPayloads.$inferSelect | null> {
     try {
+      if (inDataDbScope() && !(await this.probeCompleted(replayId))) return null;
       const rows = await db
         .select()
         .from(replayPayloads)
