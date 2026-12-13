@@ -97,7 +97,7 @@ func TestCostLimit(t *testing.T) {
 	if first.Status != http.StatusOK {
 		t.Fatalf("first request: %s", first)
 	}
-	waitUsage(t, w.Key.ID, 1, 10*time.Second)
+	requireUsage(t, w.Key.ID, 1, 10*time.Second)
 	var blocked *result
 	ok := eventually(10*time.Second, func() bool {
 		blocked = messages(t, w.Key.Secret, anthropicBody("claude-sonnet-4-5", "after spend", false, ""))
@@ -157,7 +157,7 @@ func TestConcurrentSessionLimit(t *testing.T) {
 		t.Errorf("stalled upstream still open 90s after client left")
 	}
 	observe(t, "stalledUpstreamClosedAfterSeconds", int(time.Since(start).Round(10*time.Second).Seconds()))
-	if versionAtLeast(appVersion, "0.10.0") {
+	if candidate {
 		row, ok := finalRow(t, w.Key.ID, 15*time.Second)
 		if !ok || row["status"] != 499 {
 			t.Errorf("canceled holder: got %v, want a final 499", row)

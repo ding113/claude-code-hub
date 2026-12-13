@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -21,7 +20,7 @@ func TestStreamMarkerOutlivesSuccessfulPublicResponse(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			path := filepath.Join(t.TempDir(), "worker")
+			path := testSocket(t)
 			socket, err := net.Listen("unix", path)
 			if err != nil {
 				t.Fatal(err)

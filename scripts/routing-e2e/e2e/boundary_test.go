@@ -150,7 +150,7 @@ func activeReservedHeaders() map[string]string {
 	for k, v := range reservedHeaders {
 		out[k] = v
 	}
-	if versionAtLeast(appVersion, "0.10.0") {
+	if candidate {
 		for _, name := range routingMarkers {
 			out[name] = "forged-" + strings.ToLower(name)
 		}
@@ -228,6 +228,9 @@ func TestReservedHeaderForgery(t *testing.T) {
 		conn.Close(websocket.StatusNormalClosure, "")
 	}
 	observe(t, "wsOutcome", wsOutcome)
+	if candidate && wsOutcome != "completed" {
+		t.Errorf("WebSocket request failed: %s", wsOutcome)
+	}
 
 	probeForwarded := false
 	for _, name := range []string{"claude", "codex"} {

@@ -23,8 +23,20 @@ import (
 	"github.com/ding113/claude-code-hub/gateway/internal/ingress"
 )
 
+// t.TempDir includes the full subtest name, which can push a Unix socket
+// over the 103-byte path limit on macOS.
+func testSocket(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "cch-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, "s")
+}
+
 func TestControlProxy(t *testing.T) {
-	socket := filepath.Join(t.TempDir(), "node")
+	socket := testSocket(t)
 	listener, err := net.Listen("unix", socket)
 	if err != nil {
 		t.Fatal(err)
@@ -164,7 +176,17 @@ func TestNestingLimitBeforeProjection(t *testing.T) {
 func TestUploadDeadlineReleasesSpillAndAllowsLongResponses(t *testing.T) {
 	const size = maxProjectionBytes * 2
 	storage := &ingress.Storage{Limits: ingress.Limits{Directory: t.TempDir(), Spill: size, Compressed: size, Decoded: size}}
-	g := &gateway{storage: storage}
+	socket := testSocket(t)
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+	})}
+	go worker.Serve(listener)
+	defer worker.Close()
+	g := &gateway{storage: storage, node: nodeProxy(socket)}
 	server := httptest.NewUnstartedServer(nil)
 	server.Config = publicServer(g)
 	if server.Config.ReadTimeout != 5*time.Minute {
@@ -192,8 +214,10 @@ func TestUploadDeadlineReleasesSpillAndAllowsLongResponses(t *testing.T) {
 	server.Start()
 	defer server.Close()
 
-	for _, encoding := range []string{"identity", "gzip"} {
-		t.Run(encoding, func(t *testing.T) {
+	for _, tc := range []struct{ path, encoding string }{
+		{"/v1/messages", "identity"}, {"/v1/messages", "gzip"}, {"/v1/images/edits", "identity"},
+	} {
+		t.Run(tc.path+"/"+tc.encoding, func(t *testing.T) {
 			conn, err := net.DialTimeout("tcp", server.Listener.Addr().String(), time.Second)
 			if err != nil {
 				t.Fatal(err)
@@ -201,10 +225,10 @@ func TestUploadDeadlineReleasesSpillAndAllowsLongResponses(t *testing.T) {
 			defer conn.Close()
 			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 			partial := strings.Repeat("x", size-1)
-			if encoding == "gzip" {
+			if tc.encoding == "gzip" {
 				partial = "\x1f\x8b"
 			}
-			_, err = fmt.Fprintf(conn, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: %s\r\nContent-Length: %d\r\n\r\n%s", encoding, size, partial)
+			_, err = fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: %s\r\nContent-Length: %d\r\n\r\n%s", tc.path, tc.encoding, size, partial)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -235,7 +259,7 @@ func TestUploadDeadlineReleasesSpillAndAllowsLongResponses(t *testing.T) {
 }
 
 func TestUnavailableControl(t *testing.T) {
-	g := gateway{node: nodeProxy(filepath.Join(t.TempDir(), "missing"))}
+	g := gateway{node: nodeProxy(testSocket(t))}
 	w := httptest.NewRecorder()
 	g.ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/health", nil))
 	if w.Code != 503 || strings.Contains(w.Body.String(), "missing") {

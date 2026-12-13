@@ -130,7 +130,7 @@ func TestSessionArtifactParity(t *testing.T) {
 			t.Fatalf("%s: %s", c.name, res)
 		}
 	}
-	rows := waitUsage(t, w.Key.ID, len(cases), 20*time.Second)
+	rows := requireUsage(t, w.Key.ID, len(cases), 20*time.Second)
 	if len(rows) != len(cases) {
 		t.Fatalf("usage rows %d, want %d", len(rows), len(cases))
 	}
@@ -161,7 +161,7 @@ func TestSessionArtifactParity(t *testing.T) {
 				return false
 			})
 			// v0.9.8 always stored it; from 0.10.0 a missing one is a failure.
-			if !stored && versionAtLeast(appVersion, "0.10.0") {
+			if !stored && candidate {
 				t.Errorf("%s: streamed response not stored for request %d", c.name, row.ID)
 			}
 		}

@@ -81,6 +81,32 @@ func TestConversationProjection(t *testing.T) {
 	}
 }
 
+func TestProjectedGuardText(t *testing.T) {
+	padding := strings.Repeat(`\uFEFF `, maxProjectionBytes/4)
+	for _, tc := range []struct {
+		text          string
+		probe, warmup bool
+	}{
+		{`\ufeffFoo`, true, false}, {`\u0085foo`, false, false},
+		{padding + `C\u006funT` + padding, true, false},
+		{padding + `warmup` + padding, false, true},
+		{`\u0085Warmup`, false, false}, {`Wa rmup`, false, false},
+		{`foo x`, false, false}, {`\u03B1`, false, false}, {"warmups", false, false},
+	} {
+		for _, block := range []bool{false, true} {
+			content := `"` + tc.text + `"`
+			if block {
+				content = `[{"type":"text","cache_control":{"type":"ephemeral"},"text":` + content + `}]`
+			}
+			raw := `{"extra":"` + strings.Repeat("x", maxProjectionBytes) + `","messages":[{"role":"user","content":` + content + `}]}`
+			got := storeFixture(t, &gateway{}, raw).inspect(inspectionRequest{Format: "claude"})
+			if got.Message == nil || got.Probe != (!block && tc.probe) || got.Warmup != (block && tc.warmup) {
+				t.Fatalf("%.32q block=%t probe=%t warmup=%t", tc.text, block, got.Probe, got.Warmup)
+			}
+		}
+	}
+}
+
 func TestExactCompatibility(t *testing.T) {
 	large := strings.Repeat("a", maxProjectionBytes+1)
 	for _, s := range []string{`{"input":"` + large + `"}`, `{"input":{"role":"user","content":"` + large + `"}}`, `{"request":{"contents":["` + large + `"]}}`,

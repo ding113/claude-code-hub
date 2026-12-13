@@ -3384,7 +3384,7 @@ export class ProxyForwarder {
         (provider.codexImageGenerationPreference &&
           provider.codexImageGenerationPreference !== "inherit") ||
         (!session.getEndpointPolicy().bypassRequestFilters &&
-          (await requestFilterEngine.hasBodyFilters()))
+          (await requestFilterEngine.needsFullBody(session.request)))
       ) {
         await expandBody(session.request, session.clientAbortSignal);
       }

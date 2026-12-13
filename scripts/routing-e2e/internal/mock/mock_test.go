@@ -225,23 +225,60 @@ func TestDropAndStall(t *testing.T) {
 	}
 }
 
+type splitRecorder struct {
+	*httptest.ResponseRecorder
+	writes []string
+}
+
+func (w *splitRecorder) Write(p []byte) (int, error) {
+	w.writes = append(w.writes, string(p))
+	return w.ResponseRecorder.Write(p)
+}
+
 func TestSplitEvents(t *testing.T) {
-	_, data, _ := newTestServer(t)
-	resp := post(t, data.URL+"/v1/messages", "mock-x", `{"model":"m","stream":true,"x":"MOCKCTL[chunks=2;split=150]"}`)
-	defer resp.Body.Close()
-	// The first half of the first event arrives without its line end.
-	buf := make([]byte, 4096)
-	n, err := resp.Body.Read(buf)
-	if err != nil || n == 0 || strings.HasSuffix(string(buf[:n]), "\n\n") {
-		t.Fatalf("first read %q err=%v", buf[:n], err)
+	w := &splitRecorder{ResponseRecorder: httptest.NewRecorder()}
+	rs := responder{w: w, r: httptest.NewRequest("GET", "/", nil), b: Behavior{SplitMillis: 1}}
+	if !rs.event("ping", "abc") || len(w.writes) != 2 || strings.HasSuffix(w.writes[0], "\n\n") {
+		t.Fatalf("writes: %q", w.writes)
 	}
-	start := time.Now()
-	events, err := readEvents(t, resp.Body)
-	if err != nil || len(events) == 0 {
-		t.Fatalf("rest of stream: %d events err=%v", len(events), err)
+	events, err := readEvents(t, w.Body)
+	if err != nil || len(events) != 1 || events[0].Name != "ping" || string(events[0].Data) != `"abc"` {
+		t.Fatalf("bad split event %v: %v", events, err)
 	}
-	if time.Since(start) < 150*time.Millisecond {
-		t.Fatal("split pause not applied")
+}
+
+func TestStalledWebSocketDisconnect(t *testing.T) {
+	s, data, _ := newTestServer(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(data.URL, "http")+"/v1/responses",
+		&websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer mock-stall"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+	if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","input":"MOCKCTL[chunks=3;stall=1]"}`)); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		_, frame, err := conn.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(frame), "response.output_text.delta") {
+			break
+		}
+	}
+	if s.Stats()["stall"].Inflight != 1 {
+		t.Fatal("missing in-flight connection")
+	}
+	conn.CloseNow()
+	for s.Stats()["stall"].Inflight != 0 {
+		select {
+		case <-ctx.Done():
+			t.Fatal("stalled connection not released")
+		case <-time.After(time.Millisecond):
+		}
 	}
 }
 
@@ -358,7 +395,7 @@ func TestDirectiveRoundTrip(t *testing.T) {
 	if _, ok := ParseDirective([]byte(DirectivePrefix + "status=1")); ok {
 		t.Fatal("unterminated directive accepted")
 	}
-	merged := Behavior{Chunks: 2}.overlay(Behavior{ErrorMessage: "e", FailFirst: 1}).withDefaults()
+	merged := Behavior{Chunks: 2}.overlay(Behavior{ErrorMessage: "e", FailFirst: 1}).WithDefaults()
 	if merged.Chunks != 2 || merged.ErrorMessage != "e" || merged.ChunkBytes != defaultChunkBytes {
 		t.Fatalf("overlay/defaults %+v", merged)
 	}

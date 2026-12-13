@@ -163,6 +163,8 @@ func TestInertChatChunks(t *testing.T) {
 		{`"choices":[{"delta":{},"finish_reason":null}]`, true},
 		{`"choices":[{},{"delta":{"role":"a","metadata":{},"calls":[]}}]`, true},
 		{`"choices":[{"delta":{"content":"x","content":""}}]`, true},
+		{`"choices":[{"delta":{"\uD800":"x","\uD801":""}}]`, false},
+		{`"choices":[{"delta":{"\uD83D\uDE03":"x","\uD83D\uDE03":""}}]`, true},
 		{`"choices":[{"delta":{"content":"","content":"x"}}]`, false},
 		{`"choices":[{},{"delta":{"content":"Hi"}}]`, false},
 		{`"choices":[{"delta":{"flag":false}}]`, false},

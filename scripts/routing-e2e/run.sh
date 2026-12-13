@@ -82,14 +82,14 @@ EOF
   for kv in ${CCH_E2E_APP_ENV:-}; do
     set_stack_var "$dir/.env" "${kv%%=*}" "${kv#*=}"
   done
-  cat >"$dir/stack.env" <<EOF
-CCH_E2E_IMAGE=$image
-CCH_E2E_APP_PORT=$app_port
-CCH_E2E_MOCK_CONTROL_PORT=$mock_port
-CCH_E2E_BIN_DIR=$BIN_DIR
-CCH_E2E_RESULTS_DIR=$dir/results
-COMPOSE_SHA256=$(sha256sum "$REPO_ROOT/docker-compose.yaml" | cut -d' ' -f1)
-EOF
+  {
+    printf 'CCH_E2E_IMAGE=%q\n' "$image"
+    printf 'CCH_E2E_APP_PORT=%q\n' "$app_port"
+    printf 'CCH_E2E_MOCK_CONTROL_PORT=%q\n' "$mock_port"
+    printf 'CCH_E2E_BIN_DIR=%q\n' "$BIN_DIR"
+    printf 'CCH_E2E_RESULTS_DIR=%q\n' "$dir/results"
+    printf 'COMPOSE_SHA256=%q\n' "$(sha256sum "$REPO_ROOT/docker-compose.yaml" | cut -d' ' -f1)"
+  } >"$dir/stack.env"
 }
 
 check_compose_unchanged() {
@@ -115,12 +115,12 @@ print_env() {
   . "$dir/stack.env"
   local token; token="$(grep '^ADMIN_TOKEN=' "$dir/.env" | cut -d= -f2-)"
   echo "export CCH_E2E_BASE_URL=http://127.0.0.1:$CCH_E2E_APP_PORT"
-  echo "export CCH_E2E_ADMIN_TOKEN=$token"
+  printf 'export CCH_E2E_ADMIN_TOKEN=%q\n' "$token"
   echo "export CCH_E2E_MOCK_CONTROL=http://127.0.0.1:$CCH_E2E_MOCK_CONTROL_PORT"
   echo "export CCH_E2E_MOCK_UPSTREAM=http://mock:8080"
   echo "export CCH_E2E_STACK=$name"
-  echo "export CCH_E2E_STACK_DIR=$dir"
-  echo "export CCH_E2E_IMAGE=$CCH_E2E_IMAGE"
+  printf 'export CCH_E2E_STACK_DIR=%q\n' "$dir"
+  printf 'export CCH_E2E_IMAGE=%q\n' "$CCH_E2E_IMAGE"
   local body_timeout; body_timeout="$(grep '^FETCH_BODY_TIMEOUT=' "$dir/.env" | cut -d= -f2- || true)"
   echo "export CCH_E2E_FETCH_BODY_TIMEOUT_MS=${body_timeout:-600000}"
 }

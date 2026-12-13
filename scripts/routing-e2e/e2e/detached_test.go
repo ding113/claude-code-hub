@@ -68,7 +68,7 @@ func checkNoProviderFailure(t *testing.T, w *world, label string) {
 	failures := 0
 	for _, p := range w.Providers {
 		h, present := health[strconv.Itoa(p.ID)]
-		if versionAtLeast(appVersion, "0.10.0") && (!present || h.CircuitState == "") {
+		if candidate && (!present || h.CircuitState == "") {
 			t.Errorf("%s: missing circuit status for provider %d", label, p.ID)
 			continue
 		}
@@ -78,7 +78,7 @@ func checkNoProviderFailure(t *testing.T, w *world, label string) {
 		}
 	}
 	observe(t, label+"ProviderFailures", failures)
-	if failures > 0 && versionAtLeast(appVersion, "0.10.0") {
+	if failures > 0 && candidate {
 		t.Errorf("%s: %d unexpected provider failure(s)", label, failures)
 	}
 }
@@ -148,7 +148,7 @@ func TestDetachedMeteringMidEvent(t *testing.T) {
 			t.Fatal("no final usage row after a pre-commit mid-event abort")
 		}
 		observe(t, "midEventPrecommitRow", row)
-		if versionAtLeast(appVersion, "0.10.0") && row["status"] != 499 {
+		if candidate && row["status"] != 499 {
 			t.Errorf("client canceled before commitment: got %v, want 499", row)
 		}
 		if took := time.Since(aborted); took > 15*time.Second {
@@ -244,7 +244,7 @@ func TestStalledReaderMetering(t *testing.T) {
 	}
 
 	deadline := fetchBodyTimeout()
-	assertDeadline := versionAtLeast(appVersion, "0.10.0") && deadline <= 2*time.Minute
+	assertDeadline := candidate && deadline <= 2*time.Minute
 	stall := 20 * time.Second
 	if assertDeadline {
 		stall = deadline + 15*time.Second

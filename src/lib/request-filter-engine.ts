@@ -265,14 +265,27 @@ function replaceText(
 // Engine
 // ---------------------------------------------------------------------------
 
-export class RequestFilterEngine {
-  // Guard-phase buckets (existing behavior)
-  private globalGuardFilters: CachedRequestFilter[] = [];
-  private providerGuardFilters: CachedRequestFilter[] = [];
+interface FilterSnapshot {
+  globalGuard: CachedRequestFilter[];
+  providerGuard: CachedRequestFilter[];
+  globalFinal: CachedRequestFilter[];
+  providerFinal: CachedRequestFilter[];
+  hasGroupGuard: boolean;
+  hasGroupFinal: boolean;
+  needsBody: boolean;
+}
 
-  // Final-phase buckets (new)
-  private globalFinalFilters: CachedRequestFilter[] = [];
-  private providerFinalFilters: CachedRequestFilter[] = [];
+export class RequestFilterEngine {
+  private current: FilterSnapshot = {
+    globalGuard: [],
+    providerGuard: [],
+    globalFinal: [],
+    providerFinal: [],
+    hasGroupGuard: false,
+    hasGroupFinal: false,
+    needsBody: false,
+  };
+  private readonly projected = new WeakMap<ProxySession["request"], FilterSnapshot>();
 
   private lastReloadTime = 0;
   private isLoading = false;
@@ -283,9 +296,6 @@ export class RequestFilterEngine {
 
   private eventEmitterCleanup: (() => void) | null = null;
   private redisPubSubCleanup: (() => void) | null = null;
-
-  private hasGroupBasedFilters = false;
-  private hasGroupBasedFinalFilters = false;
 
   constructor() {
     this.setupEventListener();
@@ -424,31 +434,27 @@ export class RequestFilterEngine {
     const byPriority = (a: CachedRequestFilter, b: CachedRequestFilter) =>
       a.priority - b.priority || a.id - b.id;
 
-    this.globalGuardFilters = cachedFilters
-      .filter((f) => isGlobal(f) && isGuard(f))
-      .sort(byPriority);
-    this.providerGuardFilters = cachedFilters
-      .filter((f) => isProvider(f) && isGuard(f))
-      .sort(byPriority);
-    this.globalFinalFilters = cachedFilters
-      .filter((f) => isGlobal(f) && isFinal(f))
-      .sort(byPriority);
-    this.providerFinalFilters = cachedFilters
-      .filter((f) => isProvider(f) && isFinal(f))
-      .sort(byPriority);
-
-    this.hasGroupBasedFilters = this.providerGuardFilters.some((f) => f.bindingType === "groups");
-    this.hasGroupBasedFinalFilters = this.providerFinalFilters.some(
-      (f) => f.bindingType === "groups"
-    );
+    const globalGuard = cachedFilters.filter((f) => isGlobal(f) && isGuard(f)).sort(byPriority);
+    const providerGuard = cachedFilters.filter((f) => isProvider(f) && isGuard(f)).sort(byPriority);
+    const globalFinal = cachedFilters.filter((f) => isGlobal(f) && isFinal(f)).sort(byPriority);
+    const providerFinal = cachedFilters.filter((f) => isProvider(f) && isFinal(f)).sort(byPriority);
+    this.current = {
+      globalGuard,
+      providerGuard,
+      globalFinal,
+      providerFinal,
+      hasGroupGuard: providerGuard.some((f) => f.bindingType === "groups"),
+      hasGroupFinal: providerFinal.some((f) => f.bindingType === "groups"),
+      needsBody: cachedFilters.some((f) => f.scope === "body" || f.ruleMode === "advanced"),
+    };
 
     this.lastReloadTime = Date.now();
     this.isInitialized = true;
     logger.info("[RequestFilterEngine] Filters reloaded", {
-      globalGuard: this.globalGuardFilters.length,
-      providerGuard: this.providerGuardFilters.length,
-      globalFinal: this.globalFinalFilters.length,
-      providerFinal: this.providerFinalFilters.length,
+      globalGuard: this.current.globalGuard.length,
+      providerGuard: this.current.providerGuard.length,
+      globalFinal: this.current.globalFinal.length,
+      providerFinal: this.current.providerFinal.length,
       timestamp: new Date().toISOString(),
     });
   }
@@ -475,25 +481,25 @@ export class RequestFilterEngine {
   // Guard phase (existing behavior, unchanged API)
   // ---------------------------------------------------------------------------
 
-  async hasBodyFilters(): Promise<boolean> {
-    await this.ensureInitialized();
-    return [
-      this.globalGuardFilters,
-      this.providerGuardFilters,
-      this.globalFinalFilters,
-      this.providerFinalFilters,
-    ].some((bucket) =>
-      bucket.some((filter) => filter.scope === "body" || filter.ruleMode === "advanced")
-    );
+  // A projected body can omit fields that a new rule edits. Pin the rules
+  // before deciding whether to fetch those fields, through the last retry.
+  async needsFullBody(request: ProxySession["request"]): Promise<boolean> {
+    let snapshot = this.projected.get(request);
+    if (!snapshot) {
+      if (!this.isInitialized) await this.ensureInitialized();
+      snapshot = this.current;
+      this.projected.set(request, snapshot);
+    }
+    return snapshot.needsBody;
+  }
+
+  private filtersFor(session: ProxySession): FilterSnapshot {
+    return this.projected.get(session.request) ?? this.current;
   }
 
   async applyGlobal(session: ProxySession): Promise<void> {
-    if (this.isInitialized && this.globalGuardFilters.length === 0) return;
-
-    await this.ensureInitialized();
-    if (this.globalGuardFilters.length === 0) return;
-
-    for (const filter of this.globalGuardFilters) {
+    if (!this.isInitialized) await this.ensureInitialized();
+    for (const filter of this.filtersFor(session).globalGuard) {
       try {
         if (filter.scope === "header") {
           this.applyHeaderFilter(session, filter);
@@ -512,20 +518,19 @@ export class RequestFilterEngine {
   }
 
   async applyForProvider(session: ProxySession): Promise<void> {
-    if (this.isInitialized && this.providerGuardFilters.length === 0) return;
-
-    await this.ensureInitialized();
-    if (this.providerGuardFilters.length === 0 || !session.provider) return;
+    if (!this.isInitialized) await this.ensureInitialized();
+    const { providerGuard, hasGroupGuard } = this.filtersFor(session);
+    if (providerGuard.length === 0 || !session.provider) return;
 
     const providerId = session.provider.id;
 
     let providerTagsSet: Set<string> | null = null;
-    if (this.hasGroupBasedFilters) {
+    if (hasGroupGuard) {
       const providerGroupTag = session.provider.groupTag;
       providerTagsSet = new Set(resolveProviderGroupsWithDefault(providerGroupTag));
     }
 
-    for (const filter of this.providerGuardFilters) {
+    for (const filter of providerGuard) {
       let matches = false;
 
       if (filter.bindingType === "providers") {
@@ -604,18 +609,19 @@ export class RequestFilterEngine {
 
   /** Collect and sort final-phase filters matching the current provider */
   private collectFinalFilters(session: ProxySession): CachedRequestFilter[] {
-    const result: CachedRequestFilter[] = [...this.globalFinalFilters];
+    const { globalFinal, providerFinal, hasGroupFinal } = this.filtersFor(session);
+    const result = [...globalFinal];
 
-    if (this.providerFinalFilters.length > 0 && session.provider) {
+    if (providerFinal.length > 0 && session.provider) {
       const providerId = session.provider.id;
 
       let providerTagsSet: Set<string> | null = null;
-      if (this.hasGroupBasedFinalFilters) {
+      if (hasGroupFinal) {
         const providerGroupTag = session.provider.groupTag;
         providerTagsSet = new Set(resolveProviderGroupsWithDefault(providerGroupTag));
       }
 
-      for (const filter of this.providerFinalFilters) {
+      for (const filter of providerFinal) {
         let matches = false;
 
         if (filter.bindingType === "providers") {
@@ -938,10 +944,10 @@ export class RequestFilterEngine {
 
   getStats() {
     const total =
-      this.globalGuardFilters.length +
-      this.providerGuardFilters.length +
-      this.globalFinalFilters.length +
-      this.providerFinalFilters.length;
+      this.current.globalGuard.length +
+      this.current.providerGuard.length +
+      this.current.globalFinal.length +
+      this.current.providerFinal.length;
     return {
       count: total,
       lastReloadTime: this.lastReloadTime,

@@ -155,6 +155,15 @@ func TestDefaultSpoolRootForTmpfs(t *testing.T) {
 	}
 	alternative := t.TempDir()
 	root := defaultSpoolRoot("/dev/shm", alternative)
+	if err := syscall.Statfs(alternative, &fs); err != nil {
+		t.Fatal(err)
+	}
+	if memoryBacked(fs) {
+		if root != filepath.Join("/dev/shm", "cch-spool") {
+			t.Fatal("unexpected fallback to another tmpfs", root)
+		}
+		return
+	}
 	want := filepath.Join(alternative, "cch-spool")
 	if root != want {
 		t.Fatal(root, want)

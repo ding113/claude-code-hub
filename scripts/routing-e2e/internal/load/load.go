@@ -113,6 +113,7 @@ func NewClient(concurrency int, timeout time.Duration) *http.Client {
 
 // scriptedTTFB and scriptedTotal are the upstream's own timing.
 func scripted(b mock.Behavior, stream bool) (ttfb, total time.Duration) {
+	b = b.WithDefaults()
 	ttfb = time.Duration(b.TTFBMillis) * time.Millisecond
 	total = ttfb
 	if stream && b.Chunks > 1 {
@@ -219,9 +220,13 @@ func doOne(ctx context.Context, client *http.Client, cfg Config, body []byte) Sa
 		return s
 	}
 	if !cfg.Stream {
-		_, err = io.Copy(io.Discard, resp.Body)
+		var first [1]byte
+		_, err = io.ReadFull(resp.Body, first[:])
 		s.TTFB = time.Since(start)
-		s.Total = s.TTFB
+		if err == nil {
+			_, err = io.Copy(io.Discard, resp.Body)
+		}
+		s.Total = time.Since(start)
 		s.Complete = err == nil
 		if err != nil {
 			s.ErrKind = classify(err)

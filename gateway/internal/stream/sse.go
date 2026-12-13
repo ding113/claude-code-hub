@@ -2,6 +2,7 @@ package stream
 
 import (
 	"bytes"
+	"encoding/json/jsontext"
 
 	"github.com/CCH-HQ/llm-routing-core/jsondoc"
 )
@@ -162,6 +163,11 @@ func isInert(payload []byte) bool {
 	}
 	index := jsondoc.Scan(payload)
 	if !index.Valid() {
+		return false
+	}
+	// Different unpaired surrogate escapes can both decode to U+FFFD.
+	// Don't let a later empty key erase content under a different name.
+	if index.Duplicate() && !jsontext.Value(payload).IsValid(jsontext.AllowDuplicateNames(true)) {
 		return false
 	}
 	root := jsondoc.NewIndexed(payload, index).Root()

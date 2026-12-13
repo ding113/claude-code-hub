@@ -28,10 +28,15 @@ func load(path string) (map[string]string, error) {
 	out := map[string]string{}
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 1<<20), 1<<20)
+	line := 0
 	for sc.Scan() {
+		line++
 		var o observation
-		if json.Unmarshal(sc.Bytes(), &o) != nil {
-			continue
+		if err := json.Unmarshal(sc.Bytes(), &o); err != nil {
+			return nil, fmt.Errorf("%s:%d: %w", path, line, err)
+		}
+		if o.Test == "" || o.Name == "" || o.Value == nil {
+			return nil, fmt.Errorf("%s:%d: incomplete observation", path, line)
 		}
 		// Re-encode for a canonical key order.
 		var v any
@@ -39,7 +44,10 @@ func load(path string) (map[string]string, error) {
 		canon, _ := json.Marshal(v)
 		out[o.Test+" :: "+o.Name] = string(canon)
 	}
-	return out, sc.Err()
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("%s:%d: %w", path, line+1, err)
+	}
+	return out, nil
 }
 
 func main() {

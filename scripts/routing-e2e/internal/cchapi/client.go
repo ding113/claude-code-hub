@@ -86,12 +86,13 @@ func (c *Client) Do(ctx context.Context, method, path string, body, out any) err
 
 // Provider is the subset of provider fields the tests read back.
 type Provider struct {
-	ID        int    `json:"id"`
-	Name      string `json:"name"`
-	Weight    int    `json:"weight"`
-	Priority  int    `json:"priority"`
-	GroupTag  string `json:"groupTag"`
-	IsEnabled bool   `json:"isEnabled"`
+	GroupPriorities map[string]int `json:"groupPriorities"`
+	ID              int            `json:"id"`
+	Name            string         `json:"name"`
+	Weight          int            `json:"weight"`
+	Priority        int            `json:"priority"`
+	GroupTag        string         `json:"groupTag"`
+	IsEnabled       bool           `json:"isEnabled"`
 }
 
 // CreateProvider creates a provider. spec uses the API's snake_case fields.

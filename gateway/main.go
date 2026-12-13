@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -176,6 +177,26 @@ func supervise(ctx context.Context, args []string) error {
 	return result
 }
 
+// A read timeout also cancels the incoming context. The reverse proxy's
+// transport may report only that cancellation, so keep the read result.
+type forwardedUpload struct {
+	io.ReadCloser
+	timedOut atomic.Bool
+}
+
+func (b *forwardedUpload) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		b.timedOut.Store(true)
+	}
+	return n, err
+}
+
+func uploadTimeout(w http.ResponseWriter) {
+	w.Header().Set("Connection", "close")
+	proxyError(w, http.StatusRequestTimeout, "Request body timed out")
+}
+
 func nodeProxy(socket string) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Rewrite: func(p *httputil.ProxyRequest) {
@@ -205,6 +226,10 @@ func nodeProxy(socket string) *httputil.ReverseProxy {
 		FlushInterval: -1,
 		BufferPool:    &streamBuffers,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if body, ok := r.Body.(*forwardedUpload); ok && body.timedOut.Load() {
+				uploadTimeout(w)
+				return
+			}
 			if r.Context().Err() != nil {
 				return
 			}
@@ -234,6 +259,9 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w = &deadlineResponseWriter{ResponseWriter: w, timeout: writeTimeout}
 	stripControlHeaders(r.Header)
 	if !canProject(r) {
+		if r.Body != nil && r.Body != http.NoBody {
+			r.Body = &forwardedUpload{ReadCloser: r.Body}
+		}
 		g.node.ServeHTTP(w, r)
 		return
 	}
@@ -243,8 +271,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// net/http cancels the request context on a read deadline as well
 		// as on disconnect. Avoid an implicit 200 on a timed-out upload.
 		if errors.Is(err, os.ErrDeadlineExceeded) {
-			w.Header().Set("Connection", "close")
-			proxyError(w, http.StatusRequestTimeout, "Request body timed out")
+			uploadTimeout(w)
 			return
 		}
 		if r.Context().Err() != nil {

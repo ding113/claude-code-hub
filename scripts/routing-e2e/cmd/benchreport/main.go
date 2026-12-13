@@ -49,25 +49,33 @@ type latency struct {
 }
 
 // latest maps scenario -> newest result in dir.
-func latest(dir string) map[string]benchResult {
-	files, _ := filepath.Glob(filepath.Join(dir, "bench-*.json"))
-	sort.Strings(files) // timestamps sort lexically
+func latest(dir string) (map[string]benchResult, error) {
+	entries, err := os.ReadDir(dir) // Sorted by name, including the timestamp.
+	if err != nil {
+		return nil, err
+	}
 	out := map[string]benchResult{}
-	for _, f := range files {
-		if strings.HasSuffix(f, "-cgroup.json") || strings.HasSuffix(f, "-load.json") {
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasPrefix(name, "bench-") || !strings.HasSuffix(name, ".json") ||
+			strings.HasSuffix(name, "-cgroup.json") || strings.HasSuffix(name, "-load.json") || strings.HasSuffix(name, "-accounting.json") {
 			continue
 		}
+		f := filepath.Join(dir, name)
 		data, err := os.ReadFile(f)
 		if err != nil {
-			continue
+			return nil, err
 		}
 		var r benchResult
-		if json.Unmarshal(data, &r) != nil || r.Scenario == "" {
-			continue
+		if err := json.Unmarshal(data, &r); err != nil {
+			return nil, fmt.Errorf("%s: %w", f, err)
+		}
+		if r.Scenario == "" {
+			return nil, fmt.Errorf("%s: missing scenario", f)
 		}
 		out[r.Scenario] = r
 	}
-	return out
+	return out, nil
 }
 
 func errs(m map[string]int) string {
@@ -107,10 +115,16 @@ func main() {
 	if *a == "" {
 		log.Fatal("-a is required")
 	}
-	ra := latest(*a)
+	ra, err := latest(*a)
+	if err != nil {
+		log.Fatal(err)
+	}
 	rb := map[string]benchResult{}
 	if *b != "" {
-		rb = latest(*b)
+		rb, err = latest(*b)
+		if err != nil {
+			log.Fatal(err)
+		}
 	}
 	names := map[string]bool{}
 	for k := range ra {

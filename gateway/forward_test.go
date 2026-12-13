@@ -128,6 +128,25 @@ func TestResetBeforeHeadersKeepsHTTP2Fallback(t *testing.T) {
 	}
 }
 
+func TestTimeoutFromEnv(t *testing.T) {
+	const key = "CCH_TEST_TIMEOUT"
+	const fallback = 10 * time.Minute
+	if got := timeoutFromEnv(key, fallback); got != fallback {
+		t.Fatal(got)
+	}
+	for text, want := range map[string]time.Duration{
+		"1e3": time.Second, " 1000 ": time.Second, "1.5": 1500 * time.Microsecond,
+		"0": 0, "": 0, "0xA": 10 * time.Millisecond, "0b10": 2 * time.Millisecond,
+		"NaN": fallback, "1_000": fallback, "-1": fallback, "+Inf": fallback,
+		"9223372036855": fallback, "4ms": fallback,
+	} {
+		t.Setenv(key, text)
+		if got := timeoutFromEnv(key, fallback); got != want {
+			t.Errorf("%q: got %v, want %v", text, got, want)
+		}
+	}
+}
+
 func TestTimeoutAndTruncation(t *testing.T) {
 	t.Setenv("FETCH_HEADERS_TIMEOUT", "30")
 	t.Setenv("FETCH_BODY_TIMEOUT", "30")

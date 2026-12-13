@@ -40,8 +40,12 @@ func observe(t *testing.T, name string, value any) {
 		t.Errorf("observe %s: %v", name, err)
 		return
 	}
-	defer f.Close()
-	_, _ = f.Write(append(data, '\n'))
+	if _, err := f.Write(append(data, '\n')); err != nil {
+		t.Errorf("write observation %s: %v", name, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Errorf("close observation %s: %v", name, err)
+	}
 }
 
 // outcome summarizes a result for observations without volatile details.

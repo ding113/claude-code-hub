@@ -67,7 +67,7 @@ func TestStreamFaults(t *testing.T) {
 		observe(t, "upstreamKeptAfterDisconnect", time.Since(start) > 2*time.Second)
 	})
 
-	rows := waitUsage(t, w.Key.ID, 3, 60*time.Second)
+	rows := requireUsage(t, w.Key.ID, 3, 60*time.Second)
 	for _, r := range rows {
 		if r.StatusCode == nil {
 			t.Errorf("usage row %d left without final status", r.ID)
@@ -113,7 +113,7 @@ func TestUsageAccounting(t *testing.T) {
 			t.Fatalf("stream=%v: %s", stream, res)
 		}
 	}
-	rows := waitUsage(t, w.Key.ID, 2, 20*time.Second)
+	rows := requireUsage(t, w.Key.ID, 2, 20*time.Second)
 	if len(rows) < 2 {
 		t.Fatalf("usage rows %d", len(rows))
 	}

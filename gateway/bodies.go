@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-	"unicode"
 
 	"github.com/CCH-HQ/llm-routing-core/jsondoc"
 	"github.com/ding113/claude-code-hub/gateway/internal/identity"
@@ -224,15 +223,14 @@ func (b *requestBody) inspect(input inspectionRequest) inspection {
 		if out.MessagesLength == 1 {
 			first := msgs.Index(0)
 			content := first.Get("content")
-			if len(content.Raw()) <= 128 && content.IsString() {
-				probe := strings.ToLower(strings.TrimSpace(content.Str()))
+			if content.IsString() {
+				probe := guardToken(content)
 				out.Probe = probe == "foo" || probe == "count"
 			}
 			if input.Format == "claude" && first.Get("role").Equal("user") && content.IsArray() && content.Len() == 1 {
 				block := content.Index(0)
 				text := block.Get("text")
-				out.Warmup = block.Get("type").Equal("text") && len(text.Raw()) <= 128 &&
-					strings.EqualFold(strings.TrimSpace(text.Str()), "Warmup") &&
+				out.Warmup = block.Get("type").Equal("text") && guardToken(text) == "warmup" &&
 					block.Path("cache_control", "type").Equal("ephemeral")
 			}
 		}
@@ -255,11 +253,39 @@ func (b *requestBody) inspect(input inspectionRequest) inspection {
 	return out
 }
 
+// Probe and warmup guards compare short ASCII words after String.trim().
+// The surrounding whitespace can be much larger than the projected request.
+func guardToken(v jsondoc.Value) string {
+	var token [len("warmup")]byte
+	n := 0
+	trailing := false
+	for chunk := range v.Text().Chunks {
+		for _, r := range chunk {
+			if identity.IsTrimSpace(r) {
+				trailing = n > 0
+				continue
+			}
+			if trailing || n == len(token) {
+				return ""
+			}
+			if 'A' <= r && r <= 'Z' {
+				r += 'a' - 'A'
+			}
+			if r < 'a' || r > 'z' {
+				return ""
+			}
+			token[n] = byte(r)
+			n++
+		}
+	}
+	return string(token[:n])
+}
+
 // Avoid decoding a long system prompt just to inspect its prefix. An
 // ambiguous prefix stays on the exact billing rectifier path.
 func hasBillingHeader(v jsondoc.Value) bool {
 	for chunk := range v.Text().Chunks {
-		trimmed := strings.TrimLeftFunc(chunk, func(r rune) bool { return r == '\ufeff' || unicode.IsSpace(r) })
+		trimmed := strings.TrimLeftFunc(chunk, identity.IsTrimSpace)
 		if trimmed == "" {
 			continue
 		}

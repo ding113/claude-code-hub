@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -14,6 +15,8 @@ import (
 	"time"
 
 	"golang.org/x/net/http2"
+
+	"github.com/ding113/claude-code-hub/gateway/internal/identity"
 )
 
 const transportError = "X-Cch-Routing-Transport-Error"
@@ -40,11 +43,29 @@ type transportPool struct {
 }
 
 func timeoutFromEnv(key string, fallback time.Duration) time.Duration {
-	ms, err := strconv.ParseInt(os.Getenv(key), 10, 64)
-	if err != nil || ms < 0 {
+	raw, set := os.LookupEnv(key)
+	if !set {
 		return fallback
 	}
-	return time.Duration(ms) * time.Millisecond
+	// Match numeric environment values accepted by Node's Number(), e.g.
+	// scientific notation. An explicit zero disables the timeout.
+	raw = strings.TrimFunc(raw, identity.IsTrimSpace)
+	if raw == "" {
+		return 0
+	}
+	if strings.Contains(raw, "_") {
+		return fallback
+	}
+	ms, err := strconv.ParseFloat(raw, 64)
+	if len(raw) > 2 && raw[0] == '0' && strings.ContainsRune("xXoObB", rune(raw[1])) {
+		var n uint64
+		n, err = strconv.ParseUint(raw, 0, 64)
+		ms = float64(n)
+	}
+	if err != nil || math.IsNaN(ms) || ms < 0 || ms*float64(time.Millisecond) >= math.MaxInt64 {
+		return fallback
+	}
+	return time.Duration(ms * float64(time.Millisecond))
 }
 
 func newTransportPool() *transportPool {

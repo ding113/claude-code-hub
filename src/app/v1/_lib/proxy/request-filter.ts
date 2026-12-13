@@ -17,7 +17,7 @@ export class ProxyRequestFilter {
       return;
     }
 
-    if (session.request?.coreBody && (await requestFilterEngine.hasBodyFilters())) {
+    if (session.request?.coreBody && (await requestFilterEngine.needsFullBody(session.request))) {
       await expandBody(session.request, session.clientAbortSignal);
     }
     try {

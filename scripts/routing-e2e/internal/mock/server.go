@@ -123,7 +123,7 @@ func (s *Server) resolveBehavior(p *providerState, directive Behavior, hasDirect
 	if hasDirective {
 		b = b.overlay(directive)
 	}
-	return b.withDefaults()
+	return b.WithDefaults()
 }
 
 // ProviderTag identifies the configured provider by its API key. Keys of the
@@ -306,8 +306,8 @@ const bodyEdgeBytes = 2048
 
 // store assigns a sequence number and, when recording, keeps the record.
 func (s *Server) store(rec Record, body []byte, headers http.Header) Record {
-	rec.Seq = s.seq.Add(1)
 	if !s.opts.Record {
+		rec.Seq = s.seq.Add(1)
 		return rec
 	}
 	sum := sha256.Sum256(body)
@@ -321,6 +321,7 @@ func (s *Server) store(rec Record, body []byte, headers http.Header) Record {
 		rec.BodyTail = string(body[len(body)-edge:])
 	}
 	s.mu.Lock()
+	rec.Seq = s.seq.Add(1)
 	s.records = append(s.records, rec)
 	if over := len(s.records) - s.opts.RecordLimit; over > 0 {
 		s.records = append(s.records[:0:0], s.records[over:]...)
@@ -416,11 +417,12 @@ func (s *Server) Control() http.Handler {
 			}
 			out = append(out, rec)
 		}
+		last := s.seq.Load()
 		s.mu.Unlock()
 		if limit > 0 && len(out) > limit {
 			out = out[len(out)-limit:]
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"lastSeq": s.seq.Load(), "requests": out})
+		writeJSON(w, http.StatusOK, map[string]any{"lastSeq": last, "requests": out})
 	})
 	mux.HandleFunc("GET /_mock/stats", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, s.Stats())

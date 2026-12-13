@@ -21,8 +21,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -36,8 +34,7 @@ var (
 	mockCtl      *mockControl
 	runID        string
 	httpClient   *http.Client
-	// appVersion is the CCH version the stack reports, e.g. "0.10.0".
-	appVersion string
+	candidate    bool
 )
 
 func TestMain(m *testing.M) {
@@ -57,12 +54,18 @@ func TestMain(m *testing.M) {
 	transport.DisableCompression = true
 	httpClient = &http.Client{Transport: transport, Timeout: 5 * time.Minute}
 
-	appVersion = fetchAppVersion()
+	appVersion := fetchAppVersion()
+	var err error
+	candidate, err = candidateChecks(os.Getenv("CCH_E2E_TARGET"), os.Getenv("CCH_E2E_IMAGE"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 
 	b := make([]byte, 4)
 	_, _ = rand.Read(b)
 	runID = "e2e" + hex.EncodeToString(b)
-	fmt.Printf("routing e2e: run %s against %s (CCH %s)\n", runID, baseURL, appVersion)
+	fmt.Printf("routing e2e: run %s against %s (CCH %s, candidate checks %t)\n", runID, baseURL, appVersion, candidate)
 	os.Exit(m.Run())
 }
 
@@ -80,24 +83,19 @@ func fetchAppVersion() string {
 	return body.Version
 }
 
-// versionAtLeast compares dotted numeric versions ("0.10.0" >= "0.9.8").
-// Unknown or malformed versions compare as lower.
-func versionAtLeast(have, want string) bool {
-	hp, wp := strings.Split(have, "."), strings.Split(want, ".")
-	for i := 0; i < len(wp); i++ {
-		w, _ := strconv.Atoi(wp[i])
-		if i >= len(hp) {
-			return w == 0
-		}
-		h, err := strconv.Atoi(hp[i])
-		if err != nil {
-			return false
-		}
-		if h != w {
-			return h > w
-		}
+// Source builds may still report the previous release. Only relax
+// assertions for the known baseline image or an explicit baseline run.
+func candidateChecks(target, image string) (bool, error) {
+	switch target {
+	case "baseline":
+		return false, nil
+	case "candidate":
+		return true, nil
+	case "":
+		return image != "ghcr.io/ding113/claude-code-hub:v0.9.8", nil
+	default:
+		return false, fmt.Errorf("unknown CCH_E2E_TARGET %q", target)
 	}
-	return true
 }
 
 func mustEnv(key string) string {

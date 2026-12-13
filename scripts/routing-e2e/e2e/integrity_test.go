@@ -123,7 +123,7 @@ func TestStreamIntegrity(t *testing.T) {
 				c.name, idx, len(got), len(want), safeSlice(got, idx), safeSlice(want, idx))
 		}
 	}
-	rows := waitUsage(t, w.Key.ID, len(cases), 20*time.Second)
+	rows := requireUsage(t, w.Key.ID, len(cases), 20*time.Second)
 	for _, r := range rows {
 		if r.StatusCode == nil || *r.StatusCode != http.StatusOK || r.OutputTokens == nil || *r.OutputTokens != b.OutputTokens {
 			t.Errorf("usage row %d status %v output tokens %v", r.ID, r.StatusCode, deref(r.OutputTokens))
@@ -155,7 +155,7 @@ func TestStreamPrefixCapacity(t *testing.T) {
 		if requests := mockCtl.requests(t, w.tag("claude")); len(requests) != i+1 {
 			t.Fatalf("unexpected retry: %d upstream calls for %d requests", len(requests), i+1)
 		}
-		rows := waitUsage(t, w.Key.ID, i+1, 20*time.Second)
+		rows := requireUsage(t, w.Key.ID, i+1, 20*time.Second)
 		if len(rows) != i+1 || rows[0].StatusCode == nil || *rows[0].StatusCode != want {
 			t.Fatalf("missing final usage for HTTP %d", want)
 		}
@@ -246,7 +246,7 @@ func TestStreamingHedge(t *testing.T) {
 		t.Errorf("losing slow attempt still running 40s after the winner finished")
 	}
 	observe(t, "loserCancelledWithin5s", time.Since(lingerStart) < 5*time.Second)
-	rows := waitUsage(t, w.Key.ID, 1, 15*time.Second)
+	rows := requireUsage(t, w.Key.ID, 1, 15*time.Second)
 	if len(rows) == 0 || len(rows[0].ProviderChain) < 2 {
 		t.Errorf("usage row does not record both hedge attempts: %+v", rows)
 	}

@@ -107,12 +107,14 @@ func CodexHash(input jsondoc.Value) string {
 	return d.sum(8)
 }
 
+// IsTrimSpace matches ECMAScript String.trim, including BOM but not NEL.
+func IsTrimSpace(r rune) bool {
+	return r == '\ufeff' || r != '\u0085' && unicode.IsSpace(r)
+}
+
 func isBlank(v jsondoc.Value) bool {
 	for chunk := range v.Text().Chunks {
-		// ECMAScript String.trim consumes BOM and leaves U+0085 intact.
-		if strings.TrimLeftFunc(chunk, func(r rune) bool {
-			return r == '\ufeff' || r != '\u0085' && unicode.IsSpace(r)
-		}) != "" {
+		if strings.TrimLeftFunc(chunk, IsTrimSpace) != "" {
 			return false
 		}
 	}

@@ -50,8 +50,8 @@ const (
 	defaultOutputTokens = 7
 )
 
-// withDefaults returns a copy with zero-valued size fields filled in.
-func (b Behavior) withDefaults() Behavior {
+// WithDefaults returns a copy with zero-valued size fields filled in.
+func (b Behavior) WithDefaults() Behavior {
 	if b.Chunks <= 0 {
 		b.Chunks = defaultChunks
 	}

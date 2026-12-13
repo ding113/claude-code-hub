@@ -444,3 +444,12 @@ func countByTag(t *testing.T, w *world) map[string]int {
 	}
 	return out
 }
+
+func requireUsage(t *testing.T, keyID, want int, timeout time.Duration) []cchapi.UsageLog {
+	t.Helper()
+	rows := waitUsage(t, keyID, want, timeout)
+	if n := finalRows(rows); n < want {
+		t.Fatalf("only %d/%d usage rows finalized in %s", n, want, timeout)
+	}
+	return rows
+}

@@ -82,7 +82,7 @@ func TestManualPriorityAndWeight(t *testing.T) {
 	}
 	waitConfig()
 	counts = sendMany(t, w, 120, 8)
-	if counts["p1"] != 0 || counts["p0-heavy"] < 30 || counts["p0-light"] < 30 {
+	if counts["p0-heavy"]+counts["p0-light"] != 120 || counts["p0-heavy"] < 30 || counts["p0-light"] < 30 {
 		t.Errorf("all-zero tier not uniform: %v", counts)
 	}
 }
@@ -93,8 +93,13 @@ func TestGroupPriorityOverride(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t, []providerSpec{
 		{Name: "global-first", Type: "claude", Priority: 0},
-		{Name: "group-first", Type: "claude", Priority: 5},
+		{Name: "group-first", Type: "claude", Priority: 5, Extra: map[string]any{
+			"group_priorities": map[string]any{"team": 3},
+		}},
 	}, nil, nil)
+	if got := w.Providers["group-first"].GroupPriorities["team"]; got != 3 {
+		t.Fatalf("create response lost the configured group priority: %d", got)
+	}
 	if err := api.PatchProvider(ctxT(t), w.Providers["group-first"].ID,
 		map[string]any{"group_priorities": map[string]any{w.Group: 0}}); err != nil {
 		t.Fatalf("patch group_priorities: %v", err)
@@ -176,7 +181,7 @@ func TestFailoverAndCircuitBreaker(t *testing.T) {
 		t.Errorf("primary attempts = %d, want circuit open after 2 failures", primaryHits)
 	}
 
-	rows := waitUsage(t, w.Key.ID, 4, 15*time.Second)
+	rows := requireUsage(t, w.Key.ID, 4, 15*time.Second)
 	sawFailover := false
 	for _, r := range rows {
 		if len(r.ProviderChain) >= 2 && r.ProviderChain[0].ID == w.Providers["primary"].ID {

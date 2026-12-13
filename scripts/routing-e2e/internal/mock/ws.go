@@ -1,6 +1,7 @@
 package mock
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strconv"
@@ -32,12 +33,28 @@ func (s *Server) serveResponsesWebSocket(w http.ResponseWriter, r *http.Request,
 	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(s.opts.MaxBodyBytes)
-	ctx := r.Context()
-	for {
-		_, data, err := conn.Read(ctx)
-		if err != nil {
-			return
+	// After an HTTP upgrade the request context does not observe a peer
+	// closing the socket. Keep one reader active during TTFB delays and stalls.
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	r = r.WithContext(ctx)
+	requests := make(chan []byte)
+	go func() {
+		defer close(requests)
+		defer cancel()
+		for {
+			_, data, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			select {
+			case requests <- data:
+			case <-ctx.Done():
+				return
+			}
 		}
+	}()
+	for data := range requests {
 		var msg wsCreate
 		if json.Unmarshal(data, &msg) != nil || msg.Type != "response.create" {
 			continue

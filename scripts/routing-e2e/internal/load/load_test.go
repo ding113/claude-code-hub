@@ -93,3 +93,21 @@ func TestHelpers(t *testing.T) {
 type errString string
 
 func (e errString) Error() string { return string(e) }
+
+func TestResponseTiming(t *testing.T) {
+	_, total := scripted(mock.Behavior{IntervalMillis: 25}, true)
+	if total != 50*time.Millisecond {
+		t.Fatalf("mock defaults: %s", total)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("{"))
+		w.(http.Flusher).Flush()
+		time.Sleep(80 * time.Millisecond)
+		_, _ = w.Write([]byte("}"))
+	}))
+	defer srv.Close()
+	got := doOne(t.Context(), srv.Client(), Config{BaseURL: srv.URL}, nil)
+	if !got.Complete || got.Total-got.TTFB < 30*time.Millisecond {
+		t.Fatalf("first byte was not measured separately: %+v", got)
+	}
+}

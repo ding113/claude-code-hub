@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -208,7 +209,7 @@ func TestResponsesWebSocket(t *testing.T) {
 	}
 	observe(t, "upstreamTransport", upstreamTransport)
 
-	rows := waitUsage(t, w.Key.ID, len(turns), 20*time.Second)
+	rows := requireUsage(t, w.Key.ID, len(turns), 20*time.Second)
 	metered := map[[2]int]bool{}
 	for _, r := range rows {
 		if r.StatusCode == nil || *r.StatusCode != http.StatusOK {
@@ -247,11 +248,20 @@ func TestLargeAndCompressedBodies(t *testing.T) {
 	// candidate can be compared, and require that it is either served intact
 	// or rejected before upstream.
 	huge := strings.Repeat("x", 101<<20)
-	res = messages(t, key, anthropicBody("claude-sonnet-4-5", huge, false, ""))
-	upstream := len(mockCtl.requests(t, w.tag("claude"))) - 1
+	// Supply metadata up front so automatic user_id injection is a no-op.
+	payload, err := json.Marshal(anthropicBody("claude-sonnet-4-5", huge, false, newSessionID()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res = messages(t, key, nil, callOpts{raw: payload})
+	recs = mockCtl.requests(t, w.tag("claude"))
+	upstream := len(recs) - 1
 	observe(t, "body101MiB", map[string]any{"status": res.Status, "reachedUpstream": upstream == 1})
 	switch {
 	case res.Status == http.StatusOK && upstream == 1:
+		if recs[1].BodyBytes != len(payload) || recs[1].BodySHA256 != fmt.Sprintf("%x", sha256.Sum256(payload)) {
+			t.Errorf("upstream body differs from sent 101 MiB request, received %d of %d bytes", recs[1].BodyBytes, len(payload))
+		}
 	case res.Status == http.StatusRequestEntityTooLarge && upstream == 0:
 	default:
 		t.Errorf("101 MiB body: %s, upstream requests %d", res, upstream)

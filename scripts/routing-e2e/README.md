@@ -18,7 +18,7 @@ Everything runs locally:
   Gemini generateContent, with scripted latency, chunking, stalls, drops,
   errors and token usage.
 
-Requirements: Docker with Compose v2.24+, Go 1.26+, `jq`, `openssl`.
+Requirements: Docker with Compose v2.24.4+, Go 1.26+, `jq`, `openssl`.
 
 ## Layout
 
@@ -41,6 +41,12 @@ Requirements: Docker with Compose v2.24+, Go 1.26+, `jq`, `openssl`.
 ./run.sh up base ghcr.io/ding113/claude-code-hub:v0.9.8 23180 23190
 ./run.sh e2e base            # all tests; add -run <regexp> -v as needed
 ```
+
+Candidate checks are on by default, including for local builds with an old
+version number. The published `ghcr.io/ding113/claude-code-hub:v0.9.8` image
+uses baseline checks. For a local copy of the old image, run
+`CCH_E2E_TARGET=baseline ./run.sh e2e base`. You can also force
+`CCH_E2E_TARGET=candidate` for an image with a custom tag.
 
 The suite seeds its own providers, users and keys in a unique provider group
 per test, so it can run repeatedly against the same stack and tests run in
@@ -97,7 +103,8 @@ Seeds data on the old image (sticky session, partly spent 5h quota, request
 filter, usage history), swaps only the app image while keeping the database,
 Redis data and compose file, then checks that history, the sticky binding,
 quota counters, configuration and new writes all continue. `--rollback` swaps
-back to the old image and repeats the checks.
+back to the old image, checks that its exhausted quota is still enforced,
+reads the recorded usage IDs and uses a key created by the new version.
 
 ## Load
 

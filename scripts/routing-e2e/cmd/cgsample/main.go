@@ -54,16 +54,25 @@ func main() {
 		s := cgstat.Read(dir)
 		samples = append(samples, s)
 		if sink != nil {
-			_ = sink.Encode(s)
+			if err := sink.Encode(s); err != nil {
+				log.Fatal(err)
+			}
 		}
 		select {
 		case <-ctx.Done():
 			summary := cgstat.Summarize(dir, samples)
-			data, _ := json.MarshalIndent(summary, "", "  ")
-			if *summaryPath != "" {
-				_ = os.WriteFile(*summaryPath, data, 0o644)
+			data, err := json.MarshalIndent(summary, "", "  ")
+			if err != nil {
+				log.Fatal(err)
 			}
-			os.Stdout.Write(append(data, '\n'))
+			if *summaryPath != "" {
+				if err := os.WriteFile(*summaryPath, data, 0o644); err != nil {
+					log.Fatal(err)
+				}
+			}
+			if _, err := os.Stdout.Write(append(data, '\n')); err != nil {
+				log.Fatal(err)
+			}
 			return
 		case <-ticker.C:
 		}

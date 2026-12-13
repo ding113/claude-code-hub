@@ -2,22 +2,23 @@ package e2e
 
 import "testing"
 
-func TestVersionAtLeast(t *testing.T) {
-	cases := []struct {
-		have, want string
-		ok         bool
+func TestCandidateChecks(t *testing.T) {
+	const baseline = "ghcr.io/ding113/claude-code-hub:v0.9.8"
+	for _, tc := range []struct {
+		target, image string
+		want          bool
 	}{
-		{"0.10.0", "0.10.0", true},
-		{"0.10.1", "0.10.0", true},
-		{"0.9.8", "0.10.0", false},
-		{"1.0", "0.10.0", true},
-		{"0.10", "0.10.0", true},
-		{"", "0.10.0", false},
-		{"0.x.0", "0.10.0", false},
-	}
-	for _, c := range cases {
-		if got := versionAtLeast(c.have, c.want); got != c.ok {
-			t.Errorf("versionAtLeast(%q, %q) = %v, want %v", c.have, c.want, got, c.ok)
+		{"", baseline, false},
+		{"", "local:dev", true},
+		{"", "", true},
+		{"baseline", "local:old", false},
+		{"candidate", baseline, true},
+	} {
+		if got, err := candidateChecks(tc.target, tc.image); err != nil || got != tc.want {
+			t.Errorf("target %q image %q: got %v, %v", tc.target, tc.image, got, err)
 		}
+	}
+	if _, err := candidateChecks("typo", ""); err == nil {
+		t.Fatal("invalid target accepted")
 	}
 }
