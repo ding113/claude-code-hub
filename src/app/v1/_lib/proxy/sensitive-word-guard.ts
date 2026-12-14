@@ -19,6 +19,7 @@ import { logger } from "@/lib/logger";
 import { extractTextFromMessages } from "@/lib/message-extractor";
 import { sensitiveWordDetector } from "@/lib/sensitive-word-detector";
 import { ProxyResponses } from "./responses";
+import { expandBody } from "./routing-core";
 import type { ProxySession } from "./session";
 
 export class ProxySensitiveWordGuard {
@@ -28,12 +29,11 @@ export class ProxySensitiveWordGuard {
    * @returns 如果包含敏感词，返回 Response；否则返回 null（放行）
    */
   static async ensure(session: ProxySession): Promise<Response | null> {
+    if (sensitiveWordDetector.isEmpty()) return null;
+    // A projection cannot prove a prompt is clear. If expansion fails,
+    // propagate the failure before entering the legacy detector's catch.
+    if (session.request.coreBody) await expandBody(session.request, session.clientAbortSignal);
     try {
-      // 快速路径：如果缓存为空，直接放行
-      if (sensitiveWordDetector.isEmpty()) {
-        return null;
-      }
-
       // 提取所有需要检测的文本
       const texts = extractTextFromMessages(session.request.message);
 

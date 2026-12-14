@@ -43,6 +43,8 @@ export interface ClientAbortMeteringObserver {
     terminalSeen: boolean;
   };
   switchToDetachedMode(): void;
+  /** Keep a partial event only if it fits the remaining process budget. */
+  limitInFlightFrameBytes(available: number): boolean;
   finish(): ClientAbortMeteringSnapshot;
 }
 
@@ -331,6 +333,21 @@ class BoundedEventFramer {
 
   get maxRetainedCharacters(): number {
     return this.maxFrameCharacters;
+  }
+
+  limitInFlightFrameBytes(available: number): boolean {
+    // A frame interrupted between two socket reads can otherwise reserve
+    // the entire attached limit, even for a one-character prefix.
+    const characters = Math.floor(available / 2);
+    if (
+      this.pendingMaxFrameCharacters === null ||
+      characters < this.pendingMaxFrameCharacters ||
+      characters < this.frameCharacters + this.line.length
+    ) {
+      return false;
+    }
+    this.maxFrameCharacters = Math.min(this.maxFrameCharacters, characters);
+    return true;
   }
 
   setMaxFrameCharacters(maxFrameCharacters: number): void {
@@ -728,6 +745,9 @@ export function createClientAbortMeteringObserver(
     },
     switchToDetachedMode(): void {
       if (!finished) framer.setMaxFrameCharacters(CLIENT_ABORT_METER_MAX_FRAME_BYTES);
+    },
+    limitInFlightFrameBytes(available) {
+      return !finished && framer.limitInFlightFrameBytes(available);
     },
     finish(): ClientAbortMeteringSnapshot {
       if (!finished) {

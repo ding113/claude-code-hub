@@ -92,8 +92,9 @@ describe("drizzle/db outstanding admission", () => {
 
     expect(admissionError).toMatchObject({ code: "DB_POOL_ADMISSION_EXCEEDED" });
     expect(rawClient.unsafe).toHaveBeenCalledTimes(queries.length);
-    expect(queries.length).toBeGreaterThan(0);
-    expect(queries.length).toBeLessThan(256);
+    // A worker with a single control connection can accept a 32-request
+    // admin burst alongside its refresh work, with a finite upper bound.
+    expect(queries).toHaveLength(64);
 
     const duplicateObserver = Promise.resolve(queries[0]).catch(() => undefined);
     queryDeferreds[0].resolve([]);

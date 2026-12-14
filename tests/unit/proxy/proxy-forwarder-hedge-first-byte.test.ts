@@ -714,6 +714,44 @@ describe("ProxyForwarder - first-byte hedge scheduling", () => {
     expect(sessionState.currentModelRedirect.redirect.redirectedModel).toBe(fireworksRedirect);
   });
 
+  test("a hedged attempt inherits the original projected request's filter snapshot", async () => {
+    const { requestFilterEngine } = await import("@/lib/request-filter-engine");
+    const session = createSession();
+    const before = JSON.stringify(session.request);
+    requestFilterEngine.setFiltersForTest([
+      {
+        id: 1,
+        name: "remove marker",
+        description: null,
+        isEnabled: true,
+        priority: 0,
+        scope: "body",
+        action: "json_path",
+        target: "marker",
+        replacement: "filtered",
+        matchType: null,
+        bindingType: "global",
+        providerIds: null,
+        groupTags: null,
+        executionPhase: "final",
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    ]);
+    expect(await requestFilterEngine.needsFullBody(session.request)).toBe(true);
+    expect(JSON.stringify(session.request)).toBe(before);
+    requestFilterEngine.setFiltersForTest([]);
+    const shadow = (
+      ProxyForwarder as unknown as {
+        createStreamingShadowSession: (session: ProxySession, provider: Provider) => ProxySession;
+      }
+    ).createStreamingShadowSession(session, createProvider({ id: 2, name: "hedge" }));
+    const body = { marker: "before" };
+    await requestFilterEngine.applyFinal(shadow, body, shadow.headers);
+    expect(body.marker).toBe("filtered");
+    expect(await requestFilterEngine.needsFullBody(createSession().request)).toBe(false);
+  });
+
   test("shadow sessions share readonly request data while isolating top-level attempt state", () => {
     const session = createSession();
     const requestBuffer = new ArrayBuffer(4 * 1024 * 1024);
@@ -1821,6 +1859,31 @@ describe("ProxyForwarder - first-byte hedge scheduling", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  test("a raw client abort at the serial gate is a local 499 without retries", async () => {
+    const provider = createProvider({ id: 1, name: "p1", firstByteTimeoutStreamingMs: 0 });
+    const client = new AbortController();
+    const session = createSession(client.signal);
+    setProviderWithSessionRef(session, provider);
+    mocks.categorizeErrorAsync.mockResolvedValueOnce(ProxyErrorCategory.CLIENT_ABORT);
+    const forward = vi.spyOn(
+      ProxyForwarder as unknown as {
+        doForward: (...args: unknown[]) => Promise<Response>;
+      },
+      "doForward"
+    );
+    forward.mockImplementationOnce(async () => {
+      client.abort();
+      throw new DOMException("The operation was aborted", "AbortError");
+    });
+    await expect(ProxyForwarder.send(session)).rejects.toMatchObject({
+      statusCode: 499,
+      isLocalAbort: true,
+    });
+    expect(forward).toHaveBeenCalledTimes(1);
+    expect(mocks.recordFailure).not.toHaveBeenCalled();
+    expect(session.getProviderChain().some((item) => item.reason === "client_abort")).toBe(true);
   });
 
   test("legacy serial client abort after the health threshold records one provider failure", async () => {

@@ -29,8 +29,9 @@ export class ProxyVersionGuard {
   static async ensure(session: ProxySession): Promise<Response | null> {
     try {
       // 1. 检查系统配置
-      const settings = await getSystemSettings();
-      if (!settings.enableClientVersionCheck) {
+      const enabled =
+        session.clientVersionCheckEnabled ?? (await getSystemSettings()).enableClientVersionCheck;
+      if (!enabled) {
         logger.debug("[ProxyVersionGuard] 版本检查功能已关闭");
         return null; // 功能关闭，放行
       }

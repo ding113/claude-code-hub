@@ -65,7 +65,11 @@ export class ProxyMessageService {
       ?.some((setting) => setting.type === "codex_reasoning_effort");
 
     // Codex 客户端请求值先于供应商参数覆写入库，使用记录据此展示“请求值 -> 实际值”。
-    if (provider.providerType === "codex" && !hasCodexReasoningEffortAudit) {
+    if (
+      provider.providerType === "codex" &&
+      normalizeEndpointPath(endpoint ?? "") === V1_ENDPOINT_PATHS.RESPONSES &&
+      !hasCodexReasoningEffortAudit
+    ) {
       const reasoningEffort = extractCodexReasoningEffortFromRequestBody(session.request.message);
       if (reasoningEffort) {
         session.addSpecialSetting({

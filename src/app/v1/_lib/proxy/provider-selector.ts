@@ -33,6 +33,7 @@ import { isClientAllowedDetailed } from "./client-detector";
 import type { ClientFormat } from "./format-mapper";
 import { getVerboseProviderErrorCached } from "./provider-selector-settings-cache";
 import { ProxyResponses } from "./responses";
+import { routingResult, routingSocket } from "./routing-core";
 import type { ProxySession } from "./session";
 
 /**
@@ -590,11 +591,13 @@ export class ProxyProviderResolver {
     const env = getEnvConfig();
     if (!affinityRoutingEnabled && !isCacheEffectivenessEnabled()) return false;
 
-    const chain = computeFingerprintChain(
-      session.request.message,
-      session.originalFormat,
-      env.PREFIX_AFFINITY_WINDOW
-    );
+    const chain = session.request.coreBody
+      ? session.request.coreBody.fingerprint
+      : computeFingerprintChain(
+          session.request.message,
+          session.originalFormat,
+          env.PREFIX_AFFINITY_WINDOW
+        );
     if (!chain) return false;
 
     session.affinity = {
@@ -1371,36 +1374,14 @@ export class ProxyProviderResolver {
       return { provider: null, context };
     }
 
-    // Step 5: 优先级分层（只选择最高优先级的供应商）
-    const topPriorityProviders = ProxyProviderResolver.selectTopPriority(
+    const { selected, priorities, candidates } = await ProxyProviderResolver.chooseManual(
       healthyProviders,
-      effectiveGroupPick
+      effectiveGroupPick,
+      session?.clientAbortSignal
     );
-    const priorities = [
-      ...new Set(
-        healthyProviders.map((p) =>
-          ProxyProviderResolver.resolveEffectivePriority(p, effectiveGroupPick ?? null)
-        )
-      ),
-    ].sort((a, b) => a - b);
     context.priorityLevels = priorities;
-    context.selectedPriority = Math.min(
-      ...healthyProviders.map((p) =>
-        ProxyProviderResolver.resolveEffectivePriority(p, effectiveGroupPick ?? null)
-      )
-    );
-
-    // Step 6: 成本排序 + 加权选择 + 计算概率
-    const totalWeight = topPriorityProviders.reduce((sum, p) => sum + p.weight, 0);
-    context.candidatesAtPriority = topPriorityProviders.map((p) => ({
-      id: p.id,
-      name: p.name,
-      weight: p.weight,
-      costMultiplier: p.costMultiplier,
-      probability: totalWeight > 0 ? p.weight / totalWeight : 0,
-    }));
-
-    const selected = ProxyProviderResolver.selectOptimal(topPriorityProviders);
+    context.selectedPriority = priorities[0];
+    context.candidatesAtPriority = candidates;
 
     // 详细的选择日志
     logger.info("ProviderSelector: Selection decision", {
@@ -1528,6 +1509,51 @@ export class ProxyProviderResolver {
     );
   }
 
+  private static async chooseManual(
+    providers: Provider[],
+    group: string | null,
+    signal?: AbortSignal | null
+  ) {
+    const eligible = providers.map((provider) => ({
+      id: provider.id,
+      priority: ProxyProviderResolver.resolveEffectivePriority(provider, group),
+      weight: provider.weight,
+    }));
+    const priorities = [...new Set(eligible.map((p) => p.priority))].sort((a, b) => a - b);
+    const topPriorityProviders = ProxyProviderResolver.selectTopPriority(providers, group);
+    const totalWeight = topPriorityProviders.reduce((sum, p) => sum + p.weight, 0);
+    const candidates = topPriorityProviders.map((p) => ({
+      id: p.id,
+      name: p.name,
+      weight: p.weight,
+      costMultiplier: p.costMultiplier,
+      probability: totalWeight > 0 ? p.weight / totalWeight : 1 / topPriorityProviders.length,
+    }));
+
+    // Keep native Windows/Node-only development on the same manual policy.
+    // A configured gateway failure must never make a second routing choice.
+    let selected: Provider;
+    // Legacy batch edits could store negative weights. Preserve the original
+    // cumulative selection for these tiers, including a zero sum.
+    const compatible = eligible.every(
+      (p) => Number.isSafeInteger(p.priority) && Number.isSafeInteger(p.weight)
+    );
+    const negativeWeights = topPriorityProviders.some((p) => p.weight < 0);
+    if (routingSocket() && compatible && !negativeWeights) {
+      const id = await routingResult<number>("/rank", eligible, signal);
+      const provider = topPriorityProviders.find((item) => item.id === id);
+      if (!provider) throw new Error("Routing core selected an ineligible provider");
+      selected = provider;
+    } else {
+      selected = ProxyProviderResolver.weightedRandom(
+        negativeWeights
+          ? [...topPriorityProviders].sort((a, b) => a.costMultiplier - b.costMultiplier)
+          : topPriorityProviders
+      );
+    }
+    return { selected, priorities, candidates };
+  }
+
   /**
    * 优先级分层：只选择最高优先级的供应商（支持分组优先级覆盖）
    */
@@ -1544,29 +1570,6 @@ export class ProxyProviderResolver {
     return providers.filter(
       (p) => ProxyProviderResolver.resolveEffectivePriority(p, group) === minPriority
     );
-  }
-
-  /**
-   * 成本排序 + 加权选择：在同优先级内，按成本排序后加权随机
-   */
-  private static selectOptimal(providers: Provider[]): Provider {
-    if (providers.length === 0) {
-      throw new Error("No providers available for selection");
-    }
-
-    if (providers.length === 1) {
-      return providers[0];
-    }
-
-    // 按成本倍率排序（倍率低的在前）
-    const sorted = [...providers].sort((a, b) => {
-      const costA = a.costMultiplier;
-      const costB = b.costMultiplier;
-      return costA - costB;
-    });
-
-    // 加权随机选择（复用现有逻辑）
-    return ProxyProviderResolver.weightedRandom(sorted);
   }
 
   /**
@@ -1685,24 +1688,10 @@ export class ProxyProviderResolver {
       };
     }
 
-    // 优先级分层
-    const topPriorityProviders = ProxyProviderResolver.selectTopPriority(
+    const { selected, priorities, candidates } = await ProxyProviderResolver.chooseManual(
       healthyProviders,
       effectiveGroupPick
     );
-
-    // 成本排序 + 加权随机选择
-    const selected = ProxyProviderResolver.selectOptimal(topPriorityProviders);
-
-    // 计算候选者概率
-    const totalWeight = topPriorityProviders.reduce((sum, p) => sum + p.weight, 0);
-    const candidates = topPriorityProviders.map((p) => ({
-      id: p.id,
-      name: p.name,
-      weight: p.weight,
-      costMultiplier: p.costMultiplier,
-      probability: totalWeight > 0 ? p.weight / totalWeight : 1 / topPriorityProviders.length,
-    }));
 
     return {
       provider: selected,
@@ -1716,17 +1705,8 @@ export class ProxyProviderResolver {
         beforeHealthCheck: typeFiltered.length,
         afterHealthCheck: healthyProviders.length,
         filteredProviders: [],
-        priorityLevels: [
-          ...new Set(
-            healthyProviders.map((p) =>
-              ProxyProviderResolver.resolveEffectivePriority(p, effectiveGroupPick ?? null)
-            )
-          ),
-        ].sort((a, b) => a - b),
-        selectedPriority: ProxyProviderResolver.resolveEffectivePriority(
-          selected,
-          effectiveGroupPick ?? null
-        ),
+        priorityLevels: priorities,
+        selectedPriority: priorities[0],
         candidatesAtPriority: candidates,
       },
     };

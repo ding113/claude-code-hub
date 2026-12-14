@@ -31,7 +31,7 @@ const getProviderTestPresetsMock = vi.hoisted(() => vi.fn());
 const fetchUpstreamModelsMock = vi.hoisted(() => vi.fn());
 const getModelSuggestionsByProviderGroupMock = vi.hoisted(() => vi.fn());
 const reclusterProviderVendorsMock = vi.hoisted(() => vi.fn());
-const addProviderMock = vi.hoisted(() => vi.fn());
+const addProviderForDisplayMock = vi.hoisted(() => vi.fn());
 const editProviderMock = vi.hoisted(() => vi.fn());
 const removeProviderMock = vi.hoisted(() => vi.fn());
 const validateAuthTokenMock = vi.hoisted(() => vi.fn());
@@ -65,7 +65,7 @@ vi.mock("@/actions/providers", () => ({
   fetchUpstreamModels: fetchUpstreamModelsMock,
   getModelSuggestionsByProviderGroup: getModelSuggestionsByProviderGroupMock,
   reclusterProviderVendors: reclusterProviderVendorsMock,
-  addProvider: addProviderMock,
+  addProviderForDisplay: addProviderForDisplayMock,
   editProvider: editProviderMock,
   removeProvider: removeProviderMock,
 }));
@@ -262,7 +262,7 @@ describe("v1 providers read endpoints", () => {
         applied: false,
       },
     });
-    addProviderMock.mockResolvedValue({ ok: true });
+    addProviderForDisplayMock.mockResolvedValue({ ok: true, data: provider() });
     editProviderMock.mockResolvedValue({
       ok: true,
       data: { undoToken: "undo-1", operationId: "op-1" },
@@ -576,15 +576,17 @@ describe("v1 providers read endpoints", () => {
   });
 
   test("creates, updates, and deletes visible providers with REST semantics", async () => {
+    const saved = provider({
+      id: 4,
+      name: "New provider",
+      providerType: "openai-compatible",
+      url: "https://new.example.com",
+      providerVendorId: 42,
+      groupPriorities: { team: 3 },
+    });
+    addProviderForDisplayMock.mockResolvedValueOnce({ ok: true, data: saved });
     getProvidersMock
-      .mockResolvedValueOnce([
-        provider({
-          id: 4,
-          name: "New provider",
-          providerType: "openai-compatible",
-          url: "https://new.example.com",
-        }),
-      ])
+      .mockResolvedValueOnce([saved])
       .mockResolvedValueOnce([provider({ id: 1, name: "Anthropic primary" })])
       .mockResolvedValueOnce([provider({ id: 1, name: "Updated provider" })]);
 
@@ -601,9 +603,20 @@ describe("v1 providers read endpoints", () => {
     });
     expect(created.response.status).toBe(201);
     expect(created.response.headers.get("Location")).toBe("/api/v1/providers/4");
-    expect(addProviderMock).toHaveBeenCalledWith(
+    expect(addProviderForDisplayMock).toHaveBeenCalledWith(
       expect.objectContaining({ provider_type: "openai-compatible" })
     );
+
+    expect(getProvidersMock).not.toHaveBeenCalled();
+    const detail = await callV1Route({
+      method: "GET",
+      pathname: "/api/v1/providers/4",
+      headers: { Authorization: "Bearer admin-token" },
+    });
+    expect(detail.response.status).toBe(200);
+    expect(created.json).toEqual(detail.json);
+    expect(created.json).toMatchObject({ providerVendorId: 42, groupPriorities: { team: 3 } });
+    expect(JSON.stringify(created.json)).not.toContain("sk-new");
 
     const updated = await callV1Route({
       method: "PATCH",
@@ -645,7 +658,7 @@ describe("v1 providers read endpoints", () => {
     expect(created.json).toMatchObject({
       errorCode: "provider.redacted_placeholder_rejected",
     });
-    expect(addProviderMock).not.toHaveBeenCalled();
+    expect(addProviderForDisplayMock).not.toHaveBeenCalled();
   });
 
   test("rejects redacted placeholders in provider key updates", async () => {
@@ -697,7 +710,7 @@ describe("v1 providers read endpoints", () => {
       },
     });
     expect(hiddenType.response.status).toBe(400);
-    expect(addProviderMock).not.toHaveBeenCalledWith(
+    expect(addProviderForDisplayMock).not.toHaveBeenCalledWith(
       expect.objectContaining({ provider_type: "claude-auth" })
     );
 
@@ -785,12 +798,15 @@ describe("v1 providers read endpoints", () => {
       method: "POST",
       pathname: "/api/v1/providers:batchUpdate",
       headers: { Authorization: "Bearer admin-token" },
-      body: { providerIds: [1], updates: { is_enabled: false } },
+      body: {
+        providerIds: [1],
+        updates: { is_enabled: false, codex_reasoning_effort_preference: "persistent" },
+      },
     });
     expect(batchUpdate.response.status).toBe(200);
     expect(batchUpdateProvidersMock).toHaveBeenCalledWith({
       providerIds: [1],
-      updates: { is_enabled: false },
+      updates: { is_enabled: false, codex_reasoning_effort_preference: "persistent" },
     });
 
     const rejectedLegacyBatchUpdate = await callV1Route({

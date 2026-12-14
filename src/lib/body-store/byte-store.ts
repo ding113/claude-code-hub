@@ -4,6 +4,7 @@ import { BufferedByteChunks } from "@/app/v1/_lib/proxy/buffered-byte-chunks";
 import { logger } from "@/lib/logger";
 import { getMemoryGovernor, LocalCapacityError, type MemoryLease } from "@/lib/memory/governor";
 import { getSpoolBudget, getSpoolRoot, spoolPrefix } from "../../../server-lib/spool-directory";
+import { SpillReservation } from "./spill-reservation";
 
 export const STORE_SCRATCH_BYTES = 128 * 1024;
 const BLOCK_BYTES = 64 * 1024;
@@ -18,6 +19,7 @@ export class ByteStore {
   private directory: string | null = null;
   private diskLimit = 0;
   private diskBytes = 0;
+  private reservation?: SpillReservation;
   private cursor = 0;
   private disposed = false;
   private pending = new Set<Promise<unknown>>();
@@ -163,6 +165,7 @@ export class ByteStore {
         this.memory.clear();
         await this.file?.close();
         this.file = null;
+        this.reservation?.close();
         if (this.directory) {
           await rm(this.directory, {
             recursive: true,
@@ -276,6 +279,7 @@ export class ByteStore {
       const stats = await statfs(root);
       this.checkActive();
       // tmpfs / ramfs 仍占用同一物理内存，不能充当溢写层。
+      const socketPath = process.env.CCH_ROUTING_SOCKET;
       if (stats.type === 0x01021994 || stats.type === 0x858458f6) {
         if (!warnedSpoolRoots.has(root)) {
           warnedSpoolRoots.add(root);
@@ -287,7 +291,9 @@ export class ByteStore {
         }
         throw new LocalCapacityError();
       }
-      const workers = Math.max(1, Number(process.env.CCH_MULTICORE_WORKER_COUNT) || 1);
+      const workers = socketPath
+        ? 1
+        : Math.max(1, Number(process.env.CCH_MULTICORE_WORKER_COUNT) || 1);
       const configured =
         this.options.maxDiskBytes ??
         Math.floor(Number(process.env.CCH_MEMORY_SPILL_MAX_BYTES || 8 * 1024 ** 3) / workers);
@@ -300,6 +306,12 @@ export class ByteStore {
       this.checkActive();
       this.file = await open(path.join(this.directory, "body"), "wx+", 0o600);
       this.checkActive();
+      if (socketPath) {
+        // An exited worker cannot leave data behind after its connection closes.
+        await rm(path.join(this.directory, "body"));
+        this.checkActive();
+        this.reservation = new SpillReservation(socketPath, this.options.ioTimeoutMs);
+      }
       for (const chunk of this.memory.take()) await this.write(chunk);
       this.lease.shrinkTo(this.scratchBytes);
     } catch (error) {
@@ -311,6 +323,10 @@ export class ByteStore {
   private async write(chunk: Uint8Array): Promise<void> {
     if (!this.file || chunk.byteLength > this.diskLimit - diskBudget.bytes)
       throw new LocalCapacityError();
+    if (this.reservation) {
+      await this.reservation.reserve(this.diskBytes + chunk.byteLength);
+      this.checkActive();
+    }
     diskBudget.bytes += chunk.byteLength;
     this.diskBytes += chunk.byteLength;
     let offset = 0;

@@ -141,6 +141,48 @@ describe("Request Filter Engine - Binding Types", () => {
     requestFilterEngine.setFiltersForTest([]);
   });
 
+  test("a reload cannot apply a new body rule to an existing projection", async () => {
+    type Session = Parameters<typeof requestFilterEngine.applyGlobal>[0];
+    const first = createSessionWithProvider(5, "team") as Session;
+    const next = createSessionWithProvider(5, "team") as Session;
+    requestFilterEngine.setFiltersForTest([
+      createGlobalFilter("header", "set", "x-global", "before"),
+      createGroupFilter(["team"], "header", "set", "x-provider", "before"),
+      createFilter({ executionPhase: "final", target: "x-final", replacement: "before" }),
+    ]);
+    expect(await requestFilterEngine.needsFullBody(first.request)).toBe(false);
+    requestFilterEngine.setFiltersForTest([
+      createGlobalFilter("body", "json_path", "first", 1),
+      createProviderFilter([5], "body", "json_path", "second", 2),
+      createFilter({
+        ...createGroupFilter(["team"], "body", "json_path", "third", 3),
+        executionPhase: "final",
+      }),
+    ]);
+    expect(await requestFilterEngine.needsFullBody(first.request)).toBe(false);
+    expect(await requestFilterEngine.needsFullBody(next.request)).toBe(true);
+    requestFilterEngine.setFiltersForTest([]);
+    for (const session of [first, next]) {
+      await requestFilterEngine.applyGlobal(session);
+      await requestFilterEngine.applyForProvider(session);
+      await requestFilterEngine.applyFinal(session, session.request.message, session.headers);
+    }
+    for (const key of ["x-global", "x-provider", "x-final"]) {
+      expect(first.headers.get(key)).toBe("before");
+      expect(next.headers.get(key)).toBeNull();
+    }
+    expect(first.request.message).toEqual(createSession().request.message);
+    expect(next.request.message).toMatchObject({ first: 1, second: 2, third: 3 });
+  });
+
+  test("advanced operations also need a full body", async () => {
+    const session = createSession() as Parameters<typeof requestFilterEngine.applyGlobal>[0];
+    requestFilterEngine.setFiltersForTest([
+      createFilter({ ruleMode: "advanced", executionPhase: "final" }),
+    ]);
+    expect(await requestFilterEngine.needsFullBody(session.request)).toBe(true);
+  });
+
   // ===========================================================================
   // 1. Global filters (applyGlobal) - 7 tests
   // ===========================================================================

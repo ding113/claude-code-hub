@@ -80,7 +80,7 @@ async function handleOwnedProxyRequest(c: Context): Promise<Response> {
         }
       );
     }
-    session = await ProxySession.fromContext(c);
+    session = await ProxySession.fromContext(c, cachedSystemSettings);
     session.setHighConcurrencyModeEnabled(cachedSystemSettings?.enableHighConcurrencyMode ?? false);
     session.setRawCrossProviderFallbackEnabled(
       cachedSystemSettings

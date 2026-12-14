@@ -16,6 +16,7 @@ import type { HedgeLoserBilling, StoredCostBreakdown } from "@/types/cost-breakd
 import type { CreateMessageRequestData, MessageRequest, ProviderChainItem } from "@/types/message";
 import { normalizeRoutingTrace, type RoutingTraceV1 } from "@/types/routing-trace";
 import type { SpecialSetting } from "@/types/special-settings";
+import { insertRequest } from "./_shared/insert-request";
 import { LEDGER_AUDIT_CONDITION, LEDGER_BILLING_CONDITION } from "./_shared/ledger-conditions";
 import { EXCLUDE_WARMUP_CONDITION } from "./_shared/message-request-conditions";
 import { toMessageRequest } from "./_shared/transformers";
@@ -329,40 +330,7 @@ export async function createMessageRequest(
     cacheReadInputTokens: data.cache_read_input_tokens,
   };
 
-  const [result] = await db.insert(messageRequest).values(dbData).returning({
-    id: messageRequest.id,
-    providerId: messageRequest.providerId,
-    userId: messageRequest.userId,
-    key: messageRequest.key,
-    model: messageRequest.model,
-    originalModel: messageRequest.originalModel, // 原始模型（重定向前）
-    durationMs: messageRequest.durationMs,
-    costUsd: messageRequest.costUsd,
-    costMultiplier: messageRequest.costMultiplier, // 新增
-    sessionId: messageRequest.sessionId, // 新增
-    sessionIdentity: messageRequest.sessionIdentity,
-    sessionIdentityKind: messageRequest.sessionIdentityKind,
-    affinityScopeTag: messageRequest.affinityScopeTag,
-    affinityFingerprint: messageRequest.affinityFingerprint,
-    affinityFingerprintChain: messageRequest.affinityFingerprintChain,
-    isReplay: messageRequest.isReplay,
-    replaySourceRequestId: messageRequest.replaySourceRequestId,
-    requestSequence: messageRequest.requestSequence, // Request Sequence
-    routingTrace: messageRequest.routingTrace,
-    userAgent: messageRequest.userAgent, // 新增
-    clientIp: messageRequest.clientIp, // 客户端 IP
-    endpoint: messageRequest.endpoint, // 新增：返回端点
-    messagesCount: messageRequest.messagesCount, // 新增
-    cacheTtlApplied: messageRequest.cacheTtlApplied,
-    cacheCreationInputTokens: messageRequest.cacheCreationInputTokens,
-    cacheCreation5mInputTokens: messageRequest.cacheCreation5mInputTokens,
-    cacheCreation1hInputTokens: messageRequest.cacheCreation1hInputTokens,
-    cacheReadInputTokens: messageRequest.cacheReadInputTokens,
-    specialSettings: messageRequest.specialSettings,
-    createdAt: messageRequest.createdAt,
-    updatedAt: messageRequest.updatedAt,
-    deletedAt: messageRequest.deletedAt,
-  });
+  const result = await insertRequest(dbData);
 
   rememberPublicStatusRequestSeed(result.id, {
     createdAt: result.createdAt!,

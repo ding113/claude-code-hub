@@ -22,6 +22,7 @@ import type { User } from "@/types/user";
 
 const state = vi.hoisted(() => {
   return {
+    applyFinal: vi.fn(async (_session: ProxySession, _body: Record<string, unknown>) => {}),
     addLoserCost: vi.fn(),
     billHedgeLosers: false,
     bodyGovernor: null as MemoryGovernor | null,
@@ -233,7 +234,7 @@ vi.mock("@/lib/rate-limit", () => ({
   },
 }));
 vi.mock("@/lib/request-filter-engine", () => ({
-  requestFilterEngine: { applyFinal: vi.fn(async () => {}) },
+  requestFilterEngine: { applyFinal: state.applyFinal },
 }));
 vi.mock("@/app/v1/_lib/proxy/response-fixer", () => ({
   ResponseFixer: { process: async (_session: ProxySession, response: Response) => response },
@@ -273,7 +274,12 @@ vi.mock("@/repository/model-price", () => ({
     createdAt: new Date(0),
     id: 1,
     modelName,
-    priceData: { input_cost_per_token: 0.001, output_cost_per_token: 0.002 },
+    priceData: {
+      input_cost_per_token: 0.001,
+      output_cost_per_token: 0.002,
+      input_cost_per_token_priority: 0.003,
+      output_cost_per_token_priority: 0.004,
+    },
     source: "litellm",
     updatedAt: new Date(0),
   })),
@@ -1539,6 +1545,186 @@ describe("proxy hedge transport/lifecycle integration (persistence and control-p
       ]);
     } finally {
       await Promise.all([initial.close(), alternative.close()]);
+    }
+  });
+
+  it("does not audit an override cancelled during request preparation", async () => {
+    const upstream = await startUpstream();
+    const client = new AbortController();
+    const preparing = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    try {
+      const provider = createProvider(1, upstream.baseUrl, 5000);
+      provider.providerType = "codex";
+      provider.codexReasoningEffortPreference = "persistent";
+      const session = await createSession(provider, "/v1/responses", client.signal);
+      state.applyFinal.mockImplementationOnce(async () => {
+        preparing.resolve();
+        await resume.promise;
+      });
+      const rejected = expect(ProxyForwarder.send(session)).rejects.toMatchObject({
+        statusCode: 499,
+      });
+      await preparing.promise;
+      client.abort();
+      await rejected;
+      expect(upstream.requestCount()).toBe(0);
+      expect(
+        session.getSpecialSettings()?.some((s) => s.type === "provider_parameter_override")
+      ).not.toBe(true);
+    } finally {
+      resume.resolve();
+      await upstream.close();
+    }
+  });
+
+  it.each([false, true])(
+    "keeps the dispatched Responses audit when the client cancels before any failure (discovery=%s)",
+    async (discovery) => {
+      const [first, second] = await Promise.all([startUpstream(), startUpstream()]);
+      const client = new AbortController();
+      const resume = Promise.withResolvers<void>();
+      try {
+        state.discoveryEnabled = discovery;
+        const initial = createProvider(1, first.baseUrl, discovery ? 0 : 50);
+        initial.providerType = "codex";
+        initial.codexReasoningEffortPreference = "high";
+        const alternative = createProvider(2, second.baseUrl, 0);
+        alternative.providerType = "codex";
+        alternative.priority = initial.priority;
+        alternative.codexReasoningEffortPreference = "persistent";
+        state.providers.push(alternative);
+        const session = await createSession(initial, "/v1/responses", client.signal);
+        if (discovery) session.sessionId = "discovery-cancel";
+        // Only the alternative has dispatched when the client disconnects.
+        state.applyFinal.mockImplementation(async (attempt) => {
+          if (attempt.provider?.id === initial.id) await resume.promise;
+        });
+        const rejected = expect(ProxyForwarder.send(session)).rejects.toMatchObject({
+          statusCode: 499,
+        });
+        await second.response;
+        expect(first.requestCount()).toBe(0);
+        client.abort();
+        await rejected;
+        const overrides = session
+          .getSpecialSettings()
+          ?.filter((setting) => setting.type === "provider_parameter_override");
+        expect(overrides).toMatchObject([{ providerId: alternative.id }]);
+        expect(overrides?.[0].changes).toContainEqual(
+          expect.objectContaining({ path: "reasoning.effort", after: "persistent" })
+        );
+      } finally {
+        state.applyFinal.mockReset();
+        resume.resolve();
+        client.abort();
+        await Promise.all([first.close(), second.close()]);
+      }
+    }
+  );
+
+  it.each([false, true])(
+    "retains the final failed shadow's Codex override audit (discovery=%s)",
+    async (discovery) => {
+      const [first, second] = await Promise.all([startUpstream(), startUpstream()]);
+      const client = new AbortController();
+      try {
+        state.discoveryEnabled = discovery;
+        state.streamGateMode = "enforce";
+        const initial = createProvider(1, first.baseUrl, discovery ? 0 : 50);
+        initial.providerType = "codex";
+        initial.codexReasoningEffortPreference = "high";
+        const alternative = createProvider(2, second.baseUrl, 0);
+        alternative.providerType = "codex";
+        alternative.priority = initial.priority;
+        alternative.codexReasoningEffortPreference = "persistent";
+        state.providers.push(alternative);
+        const session = await createSession(initial, "/v1/responses", client.signal);
+        if (discovery) session.sessionId = "integration-discovery";
+        const forwarded = ProxyForwarder.send(session).catch((error) => error);
+        await first.response;
+        await first.abort();
+        await second.response;
+        // Closing the first server socket does not guarantee that its client
+        // has observed the error before the second socket closes.
+        await vi.waitFor(
+          () => {
+            expect(session.getProviderChain()).toContainEqual(
+              expect.objectContaining({
+                id: initial.id,
+                reason: expect.stringMatching(/^(retry_failed|system_error)$/),
+              })
+            );
+          },
+          { interval: 1 }
+        );
+        await second.abort();
+        expect(await forwarded).toBeInstanceOf(Error);
+        const overrides = session
+          .getSpecialSettings()
+          ?.filter((setting) => setting.type === "provider_parameter_override");
+        expect(overrides).toMatchObject([{ providerId: alternative.id }]);
+        expect(overrides?.[0].changes).toContainEqual(
+          expect.objectContaining({ path: "reasoning.effort", after: "persistent" })
+        );
+      } finally {
+        client.abort();
+        await Promise.all([first.close(), second.close()]);
+      }
+    }
+  );
+
+  it("bills the actual priority tier when the initial Responses request finishes preparation after an alternative wins", async () => {
+    const [loser, winner] = await Promise.all([startUpstream(), startUpstream()]);
+    const client = new AbortController();
+    const preparing = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    try {
+      state.billHedgeLosers = true;
+      const initial = createProvider(1, loser.baseUrl, 50);
+      initial.providerType = "codex";
+      initial.codexReasoningEffortPreference = "persistent";
+      const alternative = createProvider(2, winner.baseUrl, 0);
+      alternative.providerType = "codex";
+      alternative.codexReasoningEffortPreference = "high";
+      alternative.codexServiceTierPreference = "default";
+      state.providers.push(alternative);
+      const session = await createSession(initial, "/v1/responses", client.signal);
+      state.applyFinal.mockImplementationOnce(async (_session, body) => {
+        preparing.resolve();
+        await resume.promise;
+        body.service_tier = "priority";
+      });
+      const agents = watchAgentReleases(2);
+      const forwarded = ProxyForwarder.send(session);
+      await preparing.promise;
+      await winner.response;
+      const reply = responsesStreamFixture("resp_winner", "msg_winner");
+      await winner.send(reply.firstContent + reply.completed);
+      const downstream = await ProxyResponseHandler.dispatch(session, await forwarded);
+      await downstream.text();
+      await settleTasks();
+      expect(loser.requestCount()).toBe(0);
+      expect(session.provider?.id).toBe(alternative.id);
+      const overrides = session
+        .getSpecialSettings()
+        ?.filter((setting) => setting.type === "provider_parameter_override");
+      expect(overrides).toMatchObject([{ providerId: alternative.id }]);
+
+      resume.resolve();
+      const late = responsesStreamFixture("resp_loser", "msg_loser");
+      await loser.send(late.firstContent + late.completed);
+      await state.loserBilled.promise;
+      await agents.released;
+      expect(state.updateWinnerCost).toHaveBeenCalledTimes(1);
+      expect(String(state.updateWinnerCost.mock.calls[0]?.[1])).toBe("0.003");
+      expect(state.addLoserCost).toHaveBeenCalledTimes(1);
+      expect(String(state.addLoserCost.mock.calls[0]?.[1])).toBe("0.007");
+      expect(session.codexAttempt?.serviceTier).toBe("default");
+    } finally {
+      resume.resolve();
+      client.abort(new Error("fixture cleanup"));
+      await Promise.all([loser.close(), winner.close()]);
     }
   });
 

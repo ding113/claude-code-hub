@@ -22,7 +22,11 @@ import {
   publishCircuitBreakerConfigInvalidation,
   resetCircuit,
 } from "@/lib/circuit-breaker";
-import { PROVIDER_GROUP, PROVIDER_TIMEOUT_DEFAULTS } from "@/lib/constants/provider.constants";
+import {
+  CODEX_REASONING_EFFORT_PREFERENCE_VALUES,
+  PROVIDER_GROUP,
+  PROVIDER_TIMEOUT_DEFAULTS,
+} from "@/lib/constants/provider.constants";
 import { normalizeCustomHeadersRecord } from "@/lib/custom-headers";
 import { logger } from "@/lib/logger";
 import { PROVIDER_ALLOWED_MODEL_RULE_INPUT_LIST_SCHEMA } from "@/lib/provider-allowed-model-schema";
@@ -254,6 +258,100 @@ function redactProviderUrlFields<T>(value: T): T {
   return copy as T;
 }
 
+// Both the read path and INSERT RETURNING supply a normalized Provider.
+// Statistics are loaded separately and merged only when requested.
+function toProviderDisplay(provider: Provider): ProviderDisplay {
+  // 安全处理 createdAt 和 updatedAt
+  let createdAtStr: string;
+  let updatedAtStr: string;
+  try {
+    createdAtStr = provider.createdAt.toISOString().split("T")[0];
+    updatedAtStr = provider.updatedAt.toISOString().split("T")[0];
+  } catch (error) {
+    logger.trace("getProviders:date_conversion_error", {
+      providerId: provider.id,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    createdAtStr = new Date().toISOString().split("T")[0];
+    updatedAtStr = createdAtStr;
+  }
+
+  return {
+    id: provider.id,
+    name: provider.name,
+    url: provider.url,
+    maskedKey: maskKey(provider.key),
+    maskedNewApiAccessToken: provider.newApiAccessToken
+      ? maskKey(provider.newApiAccessToken)
+      : null,
+    newApiUserId: provider.newApiUserId,
+    isEnabled: provider.isEnabled,
+    weight: provider.weight,
+    priority: provider.priority,
+    groupPriorities: provider.groupPriorities,
+    costMultiplier: provider.costMultiplier,
+    groupTag: provider.groupTag,
+    providerType: provider.providerType,
+    providerVendorId: provider.providerVendorId,
+    preserveClientIp: provider.preserveClientIp,
+    disableSessionReuse: provider.disableSessionReuse,
+    modelRedirects: provider.modelRedirects,
+    activeTimeStart: provider.activeTimeStart,
+    activeTimeEnd: provider.activeTimeEnd,
+    allowedModels: provider.allowedModels,
+    allowedClients: provider.allowedClients,
+    blockedClients: provider.blockedClients,
+    mcpPassthroughType: provider.mcpPassthroughType,
+    mcpPassthroughUrl: provider.mcpPassthroughUrl,
+    limit5hUsd: provider.limit5hUsd,
+    limit5hResetMode: provider.limit5hResetMode,
+    limitDailyUsd: provider.limitDailyUsd,
+    dailyResetMode: provider.dailyResetMode,
+    dailyResetTime: provider.dailyResetTime,
+    limitWeeklyUsd: provider.limitWeeklyUsd,
+    limitMonthlyUsd: provider.limitMonthlyUsd,
+    limitTotalUsd: provider.limitTotalUsd,
+    totalCostResetAt: provider.totalCostResetAt,
+    limitConcurrentSessions: provider.limitConcurrentSessions,
+    maxRetryAttempts: provider.maxRetryAttempts,
+    circuitBreakerFailureThreshold: provider.circuitBreakerFailureThreshold,
+    circuitBreakerOpenDuration: provider.circuitBreakerOpenDuration,
+    circuitBreakerHalfOpenSuccessThreshold: provider.circuitBreakerHalfOpenSuccessThreshold,
+    proxyUrl: provider.proxyUrl,
+    proxyFallbackToDirect: provider.proxyFallbackToDirect,
+    customHeaders: provider.customHeaders,
+    firstByteTimeoutStreamingMs: provider.firstByteTimeoutStreamingMs,
+    streamingIdleTimeoutMs: provider.streamingIdleTimeoutMs,
+    requestTimeoutNonStreamingMs: provider.requestTimeoutNonStreamingMs,
+    websiteUrl: provider.websiteUrl,
+    faviconUrl: provider.faviconUrl,
+    cacheTtlPreference: provider.cacheTtlPreference,
+    swapCacheTtlBilling: provider.swapCacheTtlBilling,
+    context1mPreference: provider.context1mPreference,
+    codexReasoningEffortPreference: provider.codexReasoningEffortPreference,
+    codexReasoningSummaryPreference: provider.codexReasoningSummaryPreference,
+    codexTextVerbosityPreference: provider.codexTextVerbosityPreference,
+    codexParallelToolCallsPreference: provider.codexParallelToolCallsPreference,
+    codexImageGenerationPreference: provider.codexImageGenerationPreference,
+    codexServiceTierPreference: provider.codexServiceTierPreference ?? null,
+    anthropicMaxTokensPreference: provider.anthropicMaxTokensPreference,
+    anthropicThinkingBudgetPreference: provider.anthropicThinkingBudgetPreference,
+    anthropicAdaptiveThinking: provider.anthropicAdaptiveThinking,
+    geminiGoogleSearchPreference: provider.geminiGoogleSearchPreference,
+    tpm: provider.tpm,
+    rpm: provider.rpm,
+    rpd: provider.rpd,
+    cc: provider.cc,
+    createdAt: createdAtStr,
+    updatedAt: updatedAtStr,
+    // 统计数据（可能为空）
+    todayTotalCostUsd: "0",
+    todayCallCount: 0,
+    lastCallTime: null,
+    lastCallModel: null,
+  };
+}
+
 // 获取服务商数据
 export async function getProviders(): Promise<ProviderDisplay[]> {
   try {
@@ -273,138 +371,7 @@ export async function getProviders(): Promise<ProviderDisplay[]> {
 
     // 仅获取供应商列表，统计数据由前端异步获取
     const providers = await findAllProvidersFresh();
-    // 空统计数组，保持后续合并逻辑兼容
-    const statistics: Awaited<ReturnType<typeof getProviderStatistics>> = [];
-
-    logger.trace("getProviders:raw_data", {
-      providerCount: providers.length,
-      statisticsCount: statistics.length,
-      providerIds: providers.map((p) => p.id),
-    });
-
-    // 将统计数据按 provider_id 索引
-    const statsMap = new Map(statistics.map((stat) => [stat.id, stat]));
-
-    const result = providers.map((provider) => {
-      const stats = statsMap.get(provider.id);
-
-      // 安全处理 last_call_time: 可能是 Date 对象、字符串或其他类型
-      let lastCallTimeStr: string | null = null;
-      try {
-        if (stats?.last_call_time) {
-          if (stats.last_call_time instanceof Date) {
-            lastCallTimeStr = stats.last_call_time.toISOString();
-          } else if (typeof stats.last_call_time === "string") {
-            // 原生 SQL 查询返回的是字符串,直接使用
-            lastCallTimeStr = stats.last_call_time;
-          } else {
-            // 尝试将其他类型转换为 Date
-            const date = new Date(stats.last_call_time as string | number);
-            if (!Number.isNaN(date.getTime())) {
-              lastCallTimeStr = date.toISOString();
-            }
-          }
-        }
-      } catch (error) {
-        logger.trace("getProviders:last_call_time_conversion_error", {
-          providerId: provider.id,
-          rawValue: stats?.last_call_time,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        // 转换失败时保持 null,不影响整体数据返回
-        lastCallTimeStr = null;
-      }
-
-      // 安全处理 createdAt 和 updatedAt
-      let createdAtStr: string;
-      let updatedAtStr: string;
-      try {
-        createdAtStr = provider.createdAt.toISOString().split("T")[0];
-        updatedAtStr = provider.updatedAt.toISOString().split("T")[0];
-      } catch (error) {
-        logger.trace("getProviders:date_conversion_error", {
-          providerId: provider.id,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        createdAtStr = new Date().toISOString().split("T")[0];
-        updatedAtStr = createdAtStr;
-      }
-
-      return {
-        id: provider.id,
-        name: provider.name,
-        url: provider.url,
-        maskedKey: maskKey(provider.key),
-        maskedNewApiAccessToken: provider.newApiAccessToken
-          ? maskKey(provider.newApiAccessToken)
-          : null,
-        newApiUserId: provider.newApiUserId,
-        isEnabled: provider.isEnabled,
-        weight: provider.weight,
-        priority: provider.priority,
-        groupPriorities: provider.groupPriorities,
-        costMultiplier: provider.costMultiplier,
-        groupTag: provider.groupTag,
-        providerType: provider.providerType,
-        providerVendorId: provider.providerVendorId,
-        preserveClientIp: provider.preserveClientIp,
-        disableSessionReuse: provider.disableSessionReuse,
-        modelRedirects: provider.modelRedirects,
-        activeTimeStart: provider.activeTimeStart,
-        activeTimeEnd: provider.activeTimeEnd,
-        allowedModels: provider.allowedModels,
-        allowedClients: provider.allowedClients,
-        blockedClients: provider.blockedClients,
-        mcpPassthroughType: provider.mcpPassthroughType,
-        mcpPassthroughUrl: provider.mcpPassthroughUrl,
-        limit5hUsd: provider.limit5hUsd,
-        limit5hResetMode: provider.limit5hResetMode,
-        limitDailyUsd: provider.limitDailyUsd,
-        dailyResetMode: provider.dailyResetMode,
-        dailyResetTime: provider.dailyResetTime,
-        limitWeeklyUsd: provider.limitWeeklyUsd,
-        limitMonthlyUsd: provider.limitMonthlyUsd,
-        limitTotalUsd: provider.limitTotalUsd,
-        totalCostResetAt: provider.totalCostResetAt,
-        limitConcurrentSessions: provider.limitConcurrentSessions,
-        maxRetryAttempts: provider.maxRetryAttempts,
-        circuitBreakerFailureThreshold: provider.circuitBreakerFailureThreshold,
-        circuitBreakerOpenDuration: provider.circuitBreakerOpenDuration,
-        circuitBreakerHalfOpenSuccessThreshold: provider.circuitBreakerHalfOpenSuccessThreshold,
-        proxyUrl: provider.proxyUrl,
-        proxyFallbackToDirect: provider.proxyFallbackToDirect,
-        customHeaders: provider.customHeaders,
-        firstByteTimeoutStreamingMs: provider.firstByteTimeoutStreamingMs,
-        streamingIdleTimeoutMs: provider.streamingIdleTimeoutMs,
-        requestTimeoutNonStreamingMs: provider.requestTimeoutNonStreamingMs,
-        websiteUrl: provider.websiteUrl,
-        faviconUrl: provider.faviconUrl,
-        cacheTtlPreference: provider.cacheTtlPreference,
-        swapCacheTtlBilling: provider.swapCacheTtlBilling,
-        context1mPreference: provider.context1mPreference,
-        codexReasoningEffortPreference: provider.codexReasoningEffortPreference,
-        codexReasoningSummaryPreference: provider.codexReasoningSummaryPreference,
-        codexTextVerbosityPreference: provider.codexTextVerbosityPreference,
-        codexParallelToolCallsPreference: provider.codexParallelToolCallsPreference,
-        codexImageGenerationPreference: provider.codexImageGenerationPreference,
-        codexServiceTierPreference: provider.codexServiceTierPreference ?? null,
-        anthropicMaxTokensPreference: provider.anthropicMaxTokensPreference,
-        anthropicThinkingBudgetPreference: provider.anthropicThinkingBudgetPreference,
-        anthropicAdaptiveThinking: provider.anthropicAdaptiveThinking,
-        geminiGoogleSearchPreference: provider.geminiGoogleSearchPreference,
-        tpm: provider.tpm,
-        rpm: provider.rpm,
-        rpd: provider.rpd,
-        cc: provider.cc,
-        createdAt: createdAtStr,
-        updatedAt: updatedAtStr,
-        // 统计数据（可能为空）
-        todayTotalCostUsd: stats?.today_cost ?? "0",
-        todayCallCount: stats?.today_calls ?? 0,
-        lastCallTime: lastCallTimeStr,
-        lastCallModel: stats?.last_call_model ?? null,
-      };
-    });
+    const result = providers.map(toProviderDisplay);
 
     logger.trace("getProviders:final_result", { count: result.length });
     return result;
@@ -538,7 +505,7 @@ export async function getProviderGroupsWithCount(): Promise<
 }
 
 // 添加服务商
-export async function addProvider(data: {
+type AddProviderInput = {
   name: string;
   url: string;
   key: string;
@@ -595,7 +562,23 @@ export async function addProvider(data: {
   rpm: number | null;
   rpd: number | null;
   cc: number | null;
-}): Promise<ActionResult<{ id: number }>> {
+};
+
+export async function addProvider(data: AddProviderInput): Promise<ActionResult<{ id: number }>> {
+  const result = await createProviderRecord(data);
+  return result.ok ? { ok: true, data: { id: result.data.id } } : result;
+}
+
+// Avoid a second read of every provider after a successful commit. A busy
+// control pool could otherwise turn a successful creation into a 500.
+export async function addProviderForDisplay(
+  data: AddProviderInput
+): Promise<ActionResult<ProviderDisplay>> {
+  const result = await createProviderRecord(data);
+  return result.ok ? { ok: true, data: toProviderDisplay(result.data) } : result;
+}
+
+async function createProviderRecord(data: AddProviderInput): Promise<ActionResult<Provider>> {
   try {
     const session = await getSession();
     if (session?.user.role !== "admin") {
@@ -732,7 +715,7 @@ export async function addProvider(data: {
       },
       success: true,
     });
-    return { ok: true, data: { id: provider.id } };
+    return { ok: true, data: provider };
   } catch (error) {
     logger.trace("addProvider:error", {
       message: error instanceof Error ? error.message : String(error),
@@ -2592,7 +2575,7 @@ export async function undoProviderPatch(
           revertedCount: await (async () => {
             let count = 0;
             for (const { ids, updates } of preimageGroups.values()) {
-              count += await updateProvidersBatch(ids, updates);
+              count += await updateProvidersBatch(ids, updates, "restore");
             }
             return count;
           })(),
@@ -2728,6 +2711,7 @@ export interface BatchUpdateProvidersParams {
     limit_daily_usd?: number | null;
     daily_reset_mode?: "fixed" | "rolling";
     daily_reset_time?: string;
+    codex_reasoning_effort_preference?: CodexReasoningEffortPreference | null;
     codex_service_tier_preference?: CodexServiceTierPreference | null;
     codex_image_generation_preference?: CodexImageGenerationPreference | null;
     anthropic_thinking_budget_preference?: AnthropicThinkingBudgetPreference | null;
@@ -2827,6 +2811,18 @@ export async function batchUpdateProviders(
     }
     if (updates.daily_reset_time !== undefined) {
       repositoryUpdates.dailyResetTime = updates.daily_reset_time;
+    }
+    if (updates.codex_reasoning_effort_preference !== undefined) {
+      const effort = updates.codex_reasoning_effort_preference;
+      if (effort !== null && !CODEX_REASONING_EFFORT_PREFERENCE_VALUES.includes(effort)) {
+        return {
+          ok: false,
+          error: "INVALID_FORMAT",
+          errorCode: "INVALID_FORMAT",
+          errorParams: { field: "codex_reasoning_effort_preference" },
+        };
+      }
+      repositoryUpdates.codexReasoningEffortPreference = effort;
     }
     if (updates.codex_image_generation_preference !== undefined) {
       repositoryUpdates.codexImageGenerationPreference = updates.codex_image_generation_preference;

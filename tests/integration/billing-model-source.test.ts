@@ -106,6 +106,7 @@ vi.mock("@/lib/proxy-status-tracker", () => ({
 
 import { finalizeRequestStats, ProxyResponseHandler } from "@/app/v1/_lib/proxy/response-handler";
 import { ProxySession } from "@/app/v1/_lib/proxy/session";
+import { DbPoolAdmissionError } from "@/drizzle/admitted-client";
 import { AsyncTaskManager } from "@/lib/async-task-manager";
 import { getCachedSystemSettings, invalidateSystemSettingsCache } from "@/lib/config";
 import { SessionManager } from "@/lib/session-manager";
@@ -1269,7 +1270,8 @@ describe("Billing model source - Redis session cost vs DB cost", () => {
 
 describe("模型重定向后的图片按次计费", () => {
   async function runImageEditPerRequestScenario(
-    billingModelSource: SystemSettings["billingModelSource"]
+    billingModelSource: SystemSettings["billingModelSource"],
+    recoverMissingOriginalPrice = false
   ): Promise<{
     dbCostCalls: number;
     dbCostUsd: string;
@@ -1287,9 +1289,16 @@ describe("模型重定向后的图片按次计费", () => {
     const groupCostMultiplier = 3;
 
     vi.mocked(getSystemSettings).mockResolvedValue(makeSystemSettings(billingModelSource));
+    if (recoverMissingOriginalPrice) {
+      vi.mocked(findLatestPriceByModel).mockRejectedValueOnce(
+        new Error("price lookup rejected", { cause: new DbPoolAdmissionError("data", 32) })
+      );
+    }
     vi.mocked(findLatestPriceByModel).mockImplementation(async (modelName: string) => {
       if (modelName === originalModel) {
-        return makePriceRecord(modelName, { input_cost_per_request: 0.01 }, "manual");
+        return recoverMissingOriginalPrice
+          ? null
+          : makePriceRecord(modelName, { input_cost_per_request: 0.01 }, "manual");
       }
       if (modelName === redirectedModel) {
         return makePriceRecord(modelName, { input_cost_per_request: 0.02 }, "manual");
@@ -1394,6 +1403,26 @@ describe("模型重定向后的图片按次计费", () => {
       group_multiplier: 3,
       total: "0.12",
     });
+  });
+
+  it("recovers the redirected image charge after a transient primary price admission error", async () => {
+    const result = await runImageEditPerRequestScenario("original", true);
+
+    expect(result).toMatchObject({
+      dbCostCalls: 1,
+      dbCostUsd: "0.12",
+      rateLimitCalls: 1,
+      rateLimitCost: 0.12,
+      sessionCostCalls: 1,
+      sessionCostUsd: "0.12",
+      storedBreakdown: { input: "0.02", total: "0.12" },
+    });
+    expect(vi.mocked(findLatestPriceByModel).mock.calls).toEqual([
+      ["gpt-image-2"],
+      ["gpt-image-2"],
+      ["gpt-image-2-all"],
+    ]);
+    expect(cloudPriceSyncRequests).toEqual([]);
   });
 
   it("按次价格为 0 时不进入空 usage 计费写入路径", async () => {

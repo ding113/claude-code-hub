@@ -26,6 +26,7 @@ export type CodexSessionCompletionResult = {
 };
 
 type CompleteArgs = {
+  initialTextHash?: string;
   keyId: number;
   headers: Headers;
   requestBody: Record<string, unknown>;
@@ -135,7 +136,8 @@ export function generateUuidV7(): string {
 function calculateFingerprintHash(args: CompleteArgs): string | null {
   const ip = extractClientIp(args.headers) ?? "unknown";
   const ua = args.userAgent ?? args.headers.get("user-agent") ?? "unknown";
-  const messageHash = extractInitialMessageTextHash(args.requestBody) ?? "unknown";
+  const messageHash =
+    (args.initialTextHash ?? extractInitialMessageTextHash(args.requestBody)) || "unknown";
 
   const fingerprint = `v1|key:${args.keyId}|ip:${ip}|ua:${ua}|m:${messageHash}`;
   return crypto.createHash("sha256").update(fingerprint, "utf8").digest("hex");

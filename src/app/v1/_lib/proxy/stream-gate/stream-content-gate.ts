@@ -221,6 +221,8 @@ export interface StreamGateOptions extends StreamGateCaps {
   captureCommitMarker?: boolean;
   /** 进程级共享前缀预算；生产路径必须传入，单元测试可省略。 */
   prebufferBudget?: StreamGatePrebufferBudget;
+  /** Go owns the prefix and replays it after the gate commits. */
+  externalPrefix?: boolean;
   prebufferLease?: StreamGatePrebufferLease;
   /** 等待共享预算时使用与上游请求相同的取消信号。 */
   abortSignal?: AbortSignal;
@@ -271,9 +273,13 @@ export async function runStreamContentGate(
   let prebufferLease: StreamGatePrebufferLease | null = null;
   let leaseTransferred = false;
   let parserDepthBytes = 16 * 1024;
+  let parserLease: StreamGatePrebufferLease | null = null;
   const parser = new ProbedSseFrames(options.family, options.prebufferByteCap, (bytes) => {
     if (bytes <= parserDepthBytes) return;
     if (store && !store.growScratchBy(bytes - parserDepthBytes)) throw new LocalCapacityError();
+    if (parserLease && !parserLease.tryGrow(parserLease.reservedBytes + bytes - parserDepthBytes)) {
+      throw new LocalCapacityError();
+    }
     parserDepthBytes = bytes;
   });
   let store: ByteStore | null = null;
@@ -289,12 +295,13 @@ export async function runStreamContentGate(
     frameData?: string,
     terminalBeforeContent = false
   ): StreamGateResult => {
+    const workingLease = parserLease ?? prebufferLease;
     const inferenceText = reason === "gate_error" ? parser.lastFrame?.inferenceText : undefined;
     if (
       inferenceText &&
       inferenceText.length > 2000 &&
-      prebufferLease &&
-      !prebufferLease.tryGrow(prebufferLease.reservedBytes + inferenceText.length * 16)
+      workingLease &&
+      !workingLease.tryGrow(workingLease.reservedBytes + inferenceText.length * 16)
     ) {
       return { committed: false, error: new LocalCapacityError() };
     }
@@ -360,7 +367,24 @@ export async function runStreamContentGate(
   };
 
   try {
-    if (options.prebufferLease) {
+    if (options.externalPrefix) {
+      // Go owns the bytes, but Node still owns the JSON probe and error preview.
+      const governor = getMemoryGovernor();
+      parserLease = options.prebufferLease ?? governor.tryLease(STORE_SCRATCH_BYTES, "gate");
+      if (!parserLease) {
+        options.onBudgetWaitStart?.();
+        try {
+          parserLease = await governor.acquire(
+            STORE_SCRATCH_BYTES,
+            options.abortSignal,
+            20_000,
+            "gate"
+          );
+        } finally {
+          options.onBudgetWaitEnd?.();
+        }
+      }
+    } else if (options.prebufferLease) {
       prebufferLease = options.prebufferLease;
       store = new ByteStore(prebufferLease, { signal: options.abortSignal });
     } else if (options.prebufferBudget) {
@@ -470,14 +494,20 @@ export async function runStreamContentGate(
         return failure("prebuffer_overflow");
       }
       if (store) await store.append(chunk);
-      else buffered.append(chunk);
+      else if (!options.externalPrefix) buffered.append(chunk);
       bufferedBytes += chunk.byteLength;
-      await store?.reserveScratch(
+      const scratchBytes =
         STORE_SCRATCH_BYTES +
-          Math.max(0, Math.min(bufferedBytes, 64 * 1024) - 8192) * 2 +
-          parserDepthBytes -
-          16 * 1024
-      );
+        Math.max(0, Math.min(bufferedBytes, 64 * 1024) - 8192) * 2 +
+        parserDepthBytes -
+        16 * 1024;
+      if (store) await store.reserveScratch(scratchBytes);
+      if (parserLease && scratchBytes > parserLease.reservedBytes) {
+        const grown = parserLease.tryGrowAsync
+          ? await parserLease.tryGrowAsync(scratchBytes, options.abortSignal)
+          : parserLease.tryGrow(scratchBytes);
+        if (!grown) throw new LocalCapacityError();
+      }
 
       let frameResult: StreamGateResult | null = null;
       try {
@@ -534,7 +564,8 @@ export async function runStreamContentGate(
   } catch (error) {
     return { committed: false, error: error instanceof Error ? error : new Error(String(error)) };
   } finally {
-    if (options.prebufferBudget || options.prebufferLease)
+    parserLease?.release();
+    if (parserLease || options.prebufferBudget || options.prebufferLease)
       getMemoryGovernor().observe("gate", performance.now() - gateStarted, bufferedBytes);
     if (!leaseTransferred) {
       buffered.clear();

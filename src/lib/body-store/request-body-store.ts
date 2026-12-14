@@ -27,6 +27,72 @@ export function retainRequestMemory(owner: object, lease: MemoryLease): void {
   if (!attachRequestMemory(lease)) allocations.register(owner, lease);
 }
 
+function checkMaterializationCapacity(bytes: number) {
+  if (!getMemoryGovernor().enabled) return;
+  const heap = getHeapStatistics();
+  if (bytes > (heap.heap_size_limit - heap.used_heap_size) * 0.5) {
+    throw new LocalCapacityError();
+  }
+}
+
+// The gateway already owns an immutable, decoded spool. Read straight into
+// the final buffer, without making a second temporary file in the same quota.
+export async function loadStoredBody(
+  source: AsyncIterable<Uint8Array>,
+  length: number,
+  signal?: AbortSignal | null
+): ReturnType<typeof loadRequestBody> {
+  if (!Number.isSafeInteger(length) || length < 0) throw new Error("Invalid stored body length");
+  const governor = getMemoryGovernor();
+  const started = performance.now();
+  const initial = AllocationEstimate.baseCapacity(length);
+  const lease = await governor.acquire(
+    initial + STORE_SCRATCH_BYTES,
+    signal ?? undefined,
+    20_000,
+    "body_materialize"
+  );
+  try {
+    checkMaterializationCapacity(initial);
+    const bytes = new Uint8Array(length);
+    const estimate = new AllocationEstimate();
+    let offset = 0;
+    for await (const chunk of source) {
+      signal?.throwIfAborted();
+      bytes.set(chunk, offset);
+      estimate.feed(chunk);
+      offset += chunk.byteLength;
+    }
+    signal?.throwIfAborted();
+    if (offset !== length) throw new Error("Truncated stored body");
+    // Dense JSON may need additional credits for the parsed object graph.
+    // Never wait in the admission queue while holding a partially funded body.
+    if (estimate.capacityBytes > lease.reservedBytes) {
+      checkMaterializationCapacity(estimate.capacityBytes);
+      const granted = lease.tryGrowAsync
+        ? await lease.tryGrowAsync(
+            estimate.capacityBytes,
+            signal ?? undefined,
+            Math.max(0, 20_000 - (performance.now() - started))
+          )
+        : lease.tryGrow(estimate.capacityBytes);
+      if (!granted) throw new LocalCapacityError();
+    }
+    lease.shrinkTo(estimate.capacityBytes);
+    governor.observe("body_materialize", performance.now() - started, length);
+    return {
+      buffer: bytes.buffer,
+      originalByteLength: length,
+      encoding: null,
+      lease,
+      retainedBytes: estimate.retainedBytes,
+    };
+  } catch (error) {
+    lease.release();
+    throw error;
+  }
+}
+
 /** 入站流只有一个消费者；大正文可重读落盘，解压逐块校验输出上限。 */
 export async function loadRequestBody(
   request: Request,
@@ -194,13 +260,7 @@ export async function loadRequestBody(
       materializedLease.shrinkTo(estimate.capacityBytes);
       source.restoreMemoryAfterAdmission();
     }
-    const heap = getHeapStatistics();
-    if (
-      governor.enabled &&
-      estimate.capacityBytes > (heap.heap_size_limit - heap.used_heap_size) * 0.5
-    ) {
-      throw new LocalCapacityError();
-    }
+    checkMaterializationCapacity(estimate.capacityBytes);
     const buffer = await source.arrayBuffer();
     materializedLease.shrinkTo(estimate.capacityBytes);
     governor.observe("body_materialize", performance.now() - materializeStarted, source.byteLength);

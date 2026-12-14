@@ -238,7 +238,7 @@
         }
       },
       "reasoningEffort": {
-        "help": "Controls how much reasoning effort the model uses before answering. \"inherit\" follows the client request; other values force override reasoning.effort. Available levels are model-dependent; unsupported values cause an upstream error.",
+        "help": "Follow the client to keep its settings. An effort level replaces any persistent mode. For Responses, persistent adds the clock tool and uses a 24-hour deadline unless the client specifies one. Model support varies.",
         "label": "Reasoning Effort Override",
         "options": {
           "high": "high",
@@ -248,6 +248,7 @@
           "medium": "medium (default)",
           "minimal": "minimal",
           "none": "none",
+          "persistent": "persistent (continuous reasoning)",
           "xhigh": "xhigh"
         }
       },

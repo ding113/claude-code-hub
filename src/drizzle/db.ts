@@ -1,11 +1,13 @@
 import "server-only";
 
-import { AsyncLocalStorage } from "node:async_hooks";
 import { drizzle, type PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 import { getEnvConfig } from "@/lib/config/env.schema";
 import { createAdmittedSqlClient } from "./admitted-client";
+import { inDataDbScope } from "./db-scope";
 import * as schema from "./schema";
+
+export { runWithDataDbScope, withDataDbScope } from "./db-scope";
 
 type DbLane = "data" | "control" | "writer";
 type DbPoolLifecycleState = "open" | "closing" | "closed";
@@ -29,13 +31,11 @@ const APPLICATION_NAMES: Record<DbLane, string> = {
   writer: "claude-code-hub:writer",
 };
 const MIN_OUTSTANDING_PER_POOL = 32;
+// A worker may have just one control connection. A burst of admin writes
+// overlaps cache refreshes on that worker, even with spare data capacity.
+const MIN_CONTROL_OUTSTANDING = 64;
 const OUTSTANDING_PER_CONNECTION = 8;
-
-const globalForDbScope = globalThis as typeof globalThis & {
-  __CCH_DATA_DB_SCOPE__?: AsyncLocalStorage<DbLane>;
-};
-const dataDbScope = globalForDbScope.__CCH_DATA_DB_SCOPE__ ?? new AsyncLocalStorage<DbLane>();
-globalForDbScope.__CCH_DATA_DB_SCOPE__ = dataDbScope;
+const CONTROL_OUTSTANDING_PER_CONNECTION = 32;
 
 let poolInstances: Partial<Record<DbLane, PoolInstance>> = {};
 let closePromise: Promise<void> | null = null;
@@ -82,7 +82,10 @@ function createDbInstance(lane: DbLane, max: number): PoolInstance {
   });
   const admittedClient = createAdmittedSqlClient(client, {
     pool: lane,
-    maxOutstanding: Math.max(MIN_OUTSTANDING_PER_POOL, max * OUTSTANDING_PER_CONNECTION),
+    maxOutstanding:
+      lane === "control"
+        ? Math.max(MIN_CONTROL_OUTSTANDING, max * CONTROL_OUTSTANDING_PER_CONNECTION)
+        : Math.max(MIN_OUTSTANDING_PER_POOL, max * OUTSTANDING_PER_CONNECTION),
   });
 
   return {
@@ -106,18 +109,8 @@ function getPool(lane: DbLane): DatabaseInstance {
   return created.db;
 }
 
-export function runWithDataDbScope<T>(callback: () => T): T {
-  return dataDbScope.run("data", callback);
-}
-
-export function withDataDbScope<TArgs extends unknown[], TResult>(
-  handler: (...args: TArgs) => TResult
-): (...args: TArgs) => TResult {
-  return (...args) => runWithDataDbScope(() => handler(...args));
-}
-
 export function getDb(): DatabaseInstance {
-  return getPool(dataDbScope.getStore() === "data" ? "data" : "control");
+  return getPool(inDataDbScope() ? "data" : "control");
 }
 
 export function getMessageWriterDb(): DatabaseInstance {

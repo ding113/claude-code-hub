@@ -12,6 +12,7 @@
  * - DB 读取失败时优先复用旧缓存，否则回退到保守默认值
  */
 
+import { inDataDbScope } from "@/drizzle/db-scope";
 import { logger } from "@/lib/logger";
 import {
   CHANNEL_SYSTEM_SETTINGS_UPDATED,
@@ -32,6 +33,7 @@ const SUBSCRIPTION_RETRY_MS = 60 * 1000;
 let cachedSettings: SystemSettings | null = null;
 let cachedAt: number = 0;
 let cacheVersion = 0;
+const refreshing = new Map<"data" | "control", Promise<SystemSettings>>();
 let subscriptionInitialized = false;
 let subscriptionInitPromise: Promise<boolean> | null = null;
 let subscriptionNextAttemptAt = 0;
@@ -191,6 +193,19 @@ export async function getCachedSystemSettings(): Promise<SystemSettings> {
     return cachedSettings;
   }
 
+  const scope = inDataDbScope() ? "data" : "control";
+  const pending = refreshing.get(scope);
+  if (pending) return pending;
+  const request = refreshSystemSettings(now);
+  refreshing.set(scope, request);
+  try {
+    return await request;
+  } finally {
+    if (refreshing.get(scope) === request) refreshing.delete(scope);
+  }
+}
+
+async function refreshSystemSettings(now: number): Promise<SystemSettings> {
   try {
     const expectedVersion = cacheVersion;
     // Fetch fresh settings from database
@@ -198,7 +213,7 @@ export async function getCachedSystemSettings(): Promise<SystemSettings> {
 
     // 更新事件可能发生在查询等待期间。版本已变化时仍允许当前请求使用其查询结果，
     // 但不能让旧快照重新污染后续请求的进程缓存。
-    if (cacheVersion === expectedVersion) {
+    if (cacheVersion === expectedVersion && now >= cachedAt) {
       cachedSettings = settings;
       cachedAt = now;
 
@@ -280,7 +295,8 @@ export async function getCachedSystemSettings(): Promise<SystemSettings> {
       quotaLeasePercentMonthly: 0.05,
       quotaLeaseCapUsd: null,
       ipExtractionConfig: null,
-      ipGeoLookupEnabled: true,
+      // Never initiate external IP lookups on a cold-cache read failure.
+      ipGeoLookupEnabled: false,
       createdAt: new Date(),
       updatedAt: new Date(),
     } satisfies SystemSettings;
@@ -320,6 +336,7 @@ export async function isOpenaiResponsesWebsocketEnabled(): Promise<boolean> {
  * the next request gets fresh settings.
  */
 function invalidateSystemSettingsCacheLocal(): void {
+  refreshing.clear();
   cachedSettings = null;
   cachedAt = 0;
   cacheVersion++;

@@ -166,7 +166,7 @@
       "desc": "在供应商级别覆写 Codex (Responses API) 请求参数",
       "reasoningEffort": {
         "label": "推理等级覆写",
-        "help": "控制模型在输出前用于推理的强度（推理 token 数量）。选择“跟随客户端”表示不改写请求；选择其他值则强制覆写 reasoning.effort。可用档位因模型而异，模型不支持会返回错误。",
+        "help": "选择“跟随客户端”可保留请求设置。指定推理等级会关闭持续推理。对 Responses 请求，persistent 会添加 clock 工具，默认时限为 24 小时，客户端已指定时限时沿用该值。请确认模型支持所选模式。",
         "options": {
           "inherit": "不覆写（跟随客户端）",
           "minimal": "minimal（更省、更快）",
@@ -175,7 +175,8 @@
           "high": "high（更强推理）",
           "xhigh": "xhigh",
           "max": "max（最高强度）",
-          "none": "none"
+          "none": "none",
+          "persistent": "persistent（持续推理）"
         }
       },
       "reasoningSummary": {

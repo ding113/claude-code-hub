@@ -93,6 +93,7 @@ import { bindClientAbortListener } from "./client-abort-listener";
 import {
   CLIENT_ABORT_METER_MAX_RETAINED_BYTES,
   createClientAbortMeteringObserver,
+  mapClientFormatToProtocolFamily,
 } from "./client-abort-metering";
 import { deriveClientSafeUpstreamErrorMessage } from "./client-error-message";
 import { combineAbortSignals } from "./combine-abort-signals";
@@ -101,6 +102,7 @@ import { type DiscoveryAction, DiscoveryCoordinator } from "./discovery-coordina
 import { startDiscoveryLeaseHeartbeat } from "./discovery-lease-heartbeat";
 import { type DiscoveryProtocol, DiscoveryValidityParser } from "./discovery-validity";
 import { isStandardProxyEndpointPath } from "./endpoint-family-catalog";
+import { normalizeEndpointPath, V1_ENDPOINT_PATHS } from "./endpoint-paths";
 import { resolveEndpointPolicy, shouldEnforceStrictEndpointPoolPolicy } from "./endpoint-policy";
 import {
   ALL_PROVIDERS_UNAVAILABLE_MESSAGE,
@@ -115,6 +117,7 @@ import {
   isProviderLocalModelUnavailableError,
   isRetryableUpstreamStorageCapacityError,
   isSSLCertificateError,
+  LocalRequestError,
   ProxyError,
   sanitizeUrl,
 } from "./errors";
@@ -139,11 +142,24 @@ import {
 import { ProxyProviderResolver } from "./provider-selector";
 import { abortReplayOwnership, releaseReplayOwnership } from "./replay/replay-spool";
 import { isJsonResponseContentType, isMalformedJsonResponseBody } from "./response-content-type";
+import { getStreamFixerConfig } from "./response-fixer";
 import {
   finalizeHedgeLoserBilling,
+  getRequestedCodexServiceTier,
   isCodexResponsesStreamRequest,
   shouldForceCodexResponsesStreamHandling,
 } from "./response-handler";
+import {
+  expandBody,
+  forwardWithCore,
+  gateResponse,
+  isControlHeader,
+  isCoreStream,
+  ROUTING_BODY_HEADER,
+  rejectCoreStream,
+  routingSocket,
+  snapshotBody,
+} from "./routing-core";
 import type { ProxySession } from "./session";
 import {
   type DeferredStreamingHedgeBindingAuthority,
@@ -661,6 +677,25 @@ type StreamingHedgeAttempt = {
   } | null;
 };
 
+function captureLoserBillingContext(
+  session: ProxySession,
+  provider: Provider
+): NonNullable<StreamingHedgeAttempt["billingSnapshot"]> {
+  // Legacy hedging can pick a winner before the first request finishes its
+  // final filters. Keep the initial attempt's own tier until billing drains it.
+  const initialAttempt = session.codexAttempt;
+  const initialTier = getRequestedCodexServiceTier(session, provider);
+  return {
+    originalModel: session.getOriginalModel(),
+    redirectedModel: session.getCurrentModel(),
+    get requestedServiceTier() {
+      return initialAttempt ? initialAttempt.serviceTier : initialTier;
+    },
+    context1mApplied: session.getContext1mApplied(),
+    groupCostMultiplier: session.getGroupCostMultiplier(),
+  };
+}
+
 type ReactiveRectifierRetryState = {
   thinkingSignatureRetried: boolean;
   thinkingBudgetRetried: boolean;
@@ -675,6 +710,7 @@ type ReactiveRectifierType =
   | "gemini_function_id_rectifier";
 
 type ReactiveRectifierResult =
+  | { expansionError: Error; aborted: boolean }
   | { matched: false }
   | {
       matched: true;
@@ -1438,6 +1474,7 @@ async function tryApplyReactiveRectifier(params: {
   retryState: ReactiveRectifierRetryState;
 }): Promise<ReactiveRectifierResult> {
   if (
+    params.error instanceof LocalRequestError ||
     isProviderLocalModelUnavailableError(params.error) ||
     isRetryableUpstreamStorageCapacityError(params.error)
   ) {
@@ -1489,6 +1526,23 @@ async function tryApplyReactiveRectifier(params: {
       };
     }
 
+    if (requestSession.request.coreBody) {
+      try {
+        await expandBody(requestSession.request, requestSession.clientAbortSignal);
+      } catch (cause) {
+        const aborted =
+          requestSession.clientAbortSignal?.aborted === true ||
+          (cause instanceof Error && isClientAbortError(cause));
+        return {
+          aborted,
+          expansionError: aborted
+            ? new ProxyError("Request aborted by client", 499, undefined, true)
+            : cause instanceof Error
+              ? cause
+              : new Error("Request body expansion failed", { cause }),
+        };
+      }
+    }
     const requestDetailsBeforeRectify = buildRequestDetails(requestSession);
     const mutableMessage = structuredClone(
       requestSession.request.message as Record<string, unknown>
@@ -1672,13 +1726,33 @@ function applyClaudeMetadataUserIdInjectionWithAudit(
   };
 }
 
+interface UndiciFetchOptions extends RequestInit {
+  dispatcher?: Dispatcher;
+  routingHttp2?: boolean;
+  preserveUnderscores?: boolean;
+}
+
 export class ProxyForwarder {
   static async send(session: ProxySession): Promise<Response> {
+    let audit: ProxySession["lastFailedCodexAudit"];
     try {
-      return await ProxyForwarder.sendInternal(session);
+      const response = await ProxyForwarder.sendInternal(session);
+      // A parallel winner has already been synchronized onto the parent.
+      audit = session.codexAttempt?.audit;
+      return response;
     } catch (error) {
+      // An explicit null means the last failed provider inherited the request.
+      audit =
+        session.lastFailedCodexAudit === undefined
+          ? session.lastDispatchedCodexAudit
+          : session.lastFailedCodexAudit;
       await abortReplayOwnership(session, "forward_failed");
       throw error;
+    } finally {
+      if (audit) {
+        session.addSpecialSetting(audit);
+        await persistSpecialSettings(session);
+      }
     }
   }
 
@@ -2041,8 +2115,10 @@ export class ProxyForwarder {
             session,
             response
           );
+          const isHead = session.method === "HEAD";
           const isSSE =
-            normalizedContentType.includes("text/event-stream") || forceCodexResponsesStream;
+            !isHead &&
+            (normalizedContentType.includes("text/event-stream") || forceCodexResponsesStream);
           const isHtml =
             normalizedContentType.includes("text/html") ||
             normalizedContentType.includes("application/xhtml+xml");
@@ -2108,7 +2184,10 @@ export class ProxyForwarder {
                     // 门控等待期沿用供应商静默超时（与提交后 response-handler 的行为对齐）
                     idleTimeoutMs: currentProvider.streamingIdleTimeoutMs,
                     captureCommitMarker: !session.isHighConcurrencyModeEnabled(),
-                    prebufferBudget: getStreamGatePrebufferBudget(),
+                    externalPrefix: isCoreStream(response),
+                    prebufferBudget: isCoreStream(response)
+                      ? undefined
+                      : getStreamGatePrebufferBudget(),
                     prebufferLease: takePreparedGateLease(response),
                     onBudgetWaitStart: () => {
                       runtime.pauseResponseTimeout?.();
@@ -2134,6 +2213,7 @@ export class ProxyForwarder {
                     runtime.responseController?.signal.aborted === true &&
                     session.clientAbortSignal?.aborted !== true;
 
+                  rejectCoreStream(response);
                   void gateReader.cancel("stream_gate_precommit").catch(() => undefined);
                   // response-handler 不会接手该响应：本层负责清理计时器与 agent 引用
                   runtime.clearResponseTimeout?.();
@@ -2194,18 +2274,22 @@ export class ProxyForwarder {
                     : {}),
                 });
 
-                streamingResponse = new Response(
-                  ProxyForwarder.buildBufferedPrefixStream(
-                    gate.prefixChunks,
-                    gateReader,
-                    gate.prebufferLease
-                  ),
-                  {
-                    status: response.status,
-                    statusText: response.statusText,
-                    headers: response.headers,
-                  }
-                );
+                if (isCoreStream(response)) {
+                  gateReader.releaseLock();
+                } else {
+                  streamingResponse = new Response(
+                    ProxyForwarder.buildBufferedPrefixStream(
+                      gate.prefixChunks,
+                      gateReader,
+                      gate.prebufferLease
+                    ),
+                    {
+                      status: response.status,
+                      statusText: response.statusText,
+                      headers: response.headers,
+                    }
+                  );
+                }
               }
             }
 
@@ -2261,7 +2345,7 @@ export class ProxyForwarder {
           const hasValidContentLength = contentLengthBytes !== null;
 
           // 检测 Content-Length: 0 的情况
-          if (contentLengthBytes === 0) {
+          if (!isHead && contentLengthBytes === 0) {
             throw new EmptyResponseError(currentProvider.id, currentProvider.name, "empty_body");
           }
 
@@ -2274,7 +2358,8 @@ export class ProxyForwarder {
           let inspectedTruncated = false;
           // Replay owner 的 buffered JSON 必须在提交前完整验证，确保 malformed body 能进入
           // 现有 provider fallback，且不会被 ResponseHandler 持久化为 completed Replay。
-          const shouldStrictValidateReplayJson = isJson && session.replayState?.role === "owner";
+          const shouldStrictValidateReplayJson =
+            !isHead && isJson && session.replayState?.role === "owner";
           let replayJsonValidationExceededLimit = false;
           // 普通非 Replay 请求仍不会对“大体积 JSON”做假 200 检测（例如 Content-Length > 32KiB）。
           // 原因：
@@ -2287,7 +2372,8 @@ export class ProxyForwarder {
             contentLengthBytes <= NON_STREAM_BODY_INSPECTION_MAX_BYTES;
           // Fake-200 detection is a core failover guard, so it remains active in
           // high-concurrency mode even though optional diagnostics are disabled.
-          const shouldInspectBody = isHtml || !hasValidContentLength || shouldInspectJson;
+          const shouldInspectBody =
+            !isHead && (isHtml || !hasValidContentLength || shouldInspectJson);
           if (shouldStrictValidateReplayJson) {
             const validationLimit = getEnvConfig().REPLAY_MAX_PAYLOAD_BYTES;
             if (contentLengthBytes !== null && contentLengthBytes > validationLimit) {
@@ -2373,7 +2459,11 @@ export class ProxyForwarder {
 
           // 对于缺失或非法 Content-Length 的情况，需要 clone 并检查响应体
           // 注意：这会增加一定的性能开销，但对于非流式响应是可接受的
-          if ((!contentLength || !hasValidContentLength) && !replayJsonValidationExceededLimit) {
+          if (
+            !isHead &&
+            (!contentLength || !hasValidContentLength) &&
+            !replayJsonValidationExceededLimit
+          ) {
             const responseText = inspectedText ?? "";
 
             if (!responseText || responseText.trim() === "") {
@@ -2537,6 +2627,7 @@ export class ProxyForwarder {
           return response; // ⭐ 成功：立即返回，结束所有循环
         } catch (error) {
           lastError = error as Error;
+          if (attemptDispatched) session.lastFailedCodexAudit = session.codexAttempt?.audit ?? null;
 
           // ⭐ 1. 分类错误（供应商错误 vs 系统错误 vs 客户端中断）
           // 使用异步版本确保错误规则已加载
@@ -2656,7 +2747,11 @@ export class ProxyForwarder {
               },
             });
 
-            throw lastError;
+            // The content gate can observe a raw AbortError after the
+            // transport has already returned its headers.
+            throw lastError instanceof ProxyError
+              ? lastError
+              : new ProxyError("Request aborted by client", 499, undefined, true);
           }
 
           if (databaseError) {
@@ -2704,6 +2799,9 @@ export class ProxyForwarder {
             retryState: reactiveRectifierRetryState,
           });
 
+          if ("expansionError" in reactiveRectifierResult) {
+            throw reactiveRectifierResult.expansionError;
+          }
           if (reactiveRectifierResult.matched) {
             if (!reactiveRectifierResult.applied) {
               if (reactiveRectifierResult.reason === "not_applicable") {
@@ -3310,7 +3408,9 @@ export class ProxyForwarder {
     };
     try {
       const response = await ProxyForwarder.doForwardPrepared(...preparedArgs);
+      // The response encoding determines whether Go can own this stream.
       if (
+        isCoreStream(response) ||
         !response.body ||
         (!response.headers.get("content-type")?.toLowerCase().includes("text/event-stream") &&
           !shouldForceCodexResponsesStreamHandling(session, response))
@@ -3340,8 +3440,16 @@ export class ProxyForwarder {
     if (!provider) {
       throw new Error("Provider is required");
     }
-    const retainForwardedBody = session.shouldPersistSessionDebugArtifacts() || isLangfuseEnabled();
-
+    // Do not reuse another provider's reasoning, tools or tier on a retry. The
+    // initial attempt may still be preparing when a parallel attempt wins.
+    const codexAttempt: ProxySession["codexAttempt"] =
+      provider.providerType === "codex" &&
+      session.method === "POST" &&
+      !ProxyForwarder.getEndpointPolicy(session).bypassForwarderPreprocessing &&
+      normalizeEndpointPath(session.requestUrl.pathname) === V1_ENDPOINT_PATHS.RESPONSES
+        ? { audit: null, serviceTier: null }
+        : undefined;
+    session.codexAttempt = codexAttempt;
     const resolvedCacheTtl = resolveCacheTtlPreference(
       session.authState?.key?.cacheTtlPreference,
       provider.cacheTtlPreference
@@ -3351,6 +3459,22 @@ export class ProxyForwarder {
     // 1M context: GA, no longer needs beta header. Just record if client sent the header.
     const isAnthropicProvider =
       provider.providerType === "claude" || provider.providerType === "claude-auth";
+    if (session.request.coreBody) {
+      const { requestFilterEngine } = await import("@/lib/request-filter-engine");
+      if (
+        provider.proxyUrl?.trim() ||
+        (isAnthropicProvider && resolvedCacheTtl) ||
+        (provider.codexImageGenerationPreference &&
+          provider.codexImageGenerationPreference !== "inherit") ||
+        (!session.getEndpointPolicy().bypassRequestFilters &&
+          (await requestFilterEngine.needsFullBody(session.request)))
+      ) {
+        await expandBody(session.request, session.clientAbortSignal);
+      }
+    }
+    const retainForwardedBody =
+      !session.request.coreBody &&
+      (session.shouldPersistSessionDebugArtifacts() || isLangfuseEnabled());
     if (isAnthropicProvider && session.clientRequestsContext1m()) {
       session.setContext1mApplied(true);
     }
@@ -3371,8 +3495,9 @@ export class ProxyForwarder {
     let proxyUrl: string;
     let isApiKey = false;
 
-    // --- GEMINI HANDLING ---
-    if (provider.providerType === "gemini" || provider.providerType === "gemini-cli") {
+    // Keep the body policy local to this attempt, including HTTP/1.1 retries.
+    const isGemini = provider.providerType === "gemini" || provider.providerType === "gemini-cli";
+    if (isGemini) {
       // 1. 直接透传请求体（不转换）- 仅对有 body 的请求
       const hasBody = session.method !== "GET" && session.method !== "HEAD";
       if (hasBody) {
@@ -3527,46 +3652,6 @@ export class ProxyForwarder {
     } else {
       // --- STANDARD HANDLING ---
       if (!ProxyForwarder.getEndpointPolicy(session).bypassForwarderPreprocessing) {
-        // Codex 供应商级参数覆写（默认 inherit=遵循客户端）
-        if (provider.providerType === "codex") {
-          const { request: overridden, audit } = applyCodexProviderOverridesWithAudit(
-            provider,
-            session.request.message as Record<string, unknown>
-          );
-          session.request.message = overridden;
-
-          if (audit) {
-            session.addSpecialSetting(audit);
-            const specialSettings = session.getSpecialSettings();
-
-            if (session.sessionId && session.shouldPersistSessionDebugArtifacts()) {
-              // 这里用 await：避免后续响应侧写入（ResponseFixer 等）先完成后，被本次旧快照覆写
-              await SessionManager.storeSessionSpecialSettings(
-                session.sessionId,
-                specialSettings,
-                session.requestSequence
-              ).catch((err) => {
-                logger.error("[ProxyForwarder] Failed to store special settings", {
-                  error: err,
-                  sessionId: session.sessionId,
-                });
-              });
-            }
-
-            if (session.messageContext?.id) {
-              // 同上：确保 special_settings 的"旧值"不会在并发下覆盖"新值"
-              await updateMessageRequestDetails(session.messageContext.id, {
-                specialSettings,
-              }).catch((err) => {
-                logger.error("[ProxyForwarder] Failed to persist special settings", {
-                  error: err,
-                  messageRequestId: session.messageContext?.id,
-                });
-              });
-            }
-          }
-        }
-
         // Anthropic 供应商级参数覆写（默认 inherit=遵循客户端）
         // 说明：允许管理员在供应商层面强制覆写 max_tokens 和 thinking.budget_tokens
         if (provider.providerType === "claude" || provider.providerType === "claude-auth") {
@@ -3755,10 +3840,10 @@ export class ProxyForwarder {
       if (hasBody) {
         if (
           ProxyForwarder.getEndpointPolicy(session).bypassForwarderPreprocessing &&
-          session.request.buffer
+          (session.request.coreBody || session.request.buffer)
         ) {
           // Raw passthrough: preserve original request body bytes as-is
-          requestBody = session.request.buffer;
+          requestBody = session.request.coreBody ? undefined : session.request.buffer;
           session.forwardedRequestBody = retainForwardedBody ? session.request.log : null;
 
           try {
@@ -3816,7 +3901,23 @@ export class ProxyForwarder {
             });
           }
         } else {
-          const filteredMessage = filterPrivateParameters(session.request.message) as Record<
+          let attemptMessage = session.request.message;
+          if (codexAttempt) {
+            if (
+              provider.codexReasoningEffortPreference === "persistent" &&
+              attemptMessage.tools != null &&
+              !Array.isArray(attemptMessage.tools)
+            ) {
+              throw new LocalRequestError("Invalid request: tools must be an array.");
+            }
+            const { request, audit } = applyCodexProviderOverridesWithAudit(
+              provider,
+              attemptMessage
+            );
+            attemptMessage = request;
+            codexAttempt.audit = audit;
+          }
+          const filteredMessage = filterPrivateParameters(attemptMessage) as Record<
             string,
             unknown
           >;
@@ -3860,9 +3961,19 @@ export class ProxyForwarder {
             throw new ProxyError(validation.message ?? "Invalid request.", 400);
           }
 
+          if (codexAttempt) {
+            codexAttempt.serviceTier =
+              typeof messageToSend.service_tier === "string" ? messageToSend.service_tier : null;
+          }
           const bodyString = JSON.stringify(messageToSend);
           requestBody = bodyString;
-          session.forwardedRequestBody = retainForwardedBody ? bodyString : null;
+          session.forwardedRequestBody = session.request.coreBody?.artifact
+            ? JSON.stringify(
+                filterPrivateParameters(snapshotBody(session.request.coreBody, messageToSend))
+              )
+            : retainForwardedBody
+              ? bodyString
+              : null;
           isStreaming = messageToSend.stream === true;
 
           if (process.env.NODE_ENV === "development") {
@@ -3923,10 +4034,6 @@ export class ProxyForwarder {
       }
     }
 
-    // ⭐ 扩展 RequestInit 类型以支持 undici dispatcher
-    interface UndiciFetchOptions extends RequestInit {
-      dispatcher?: Dispatcher;
-    }
     const fetchWithDispatch = async (url: string, requestInit: UndiciFetchOptions) => {
       onUpstreamDispatch?.();
       return await fetchWithDispatcher(url, requestInit);
@@ -4069,6 +4176,7 @@ export class ProxyForwarder {
 
     const init: UndiciFetchOptions = {
       method: session.method,
+      preserveUnderscores: isGemini,
       headers: processedHeaders,
       signal: transportController.signal, // 使用组合信号
       ...(requestBody ? { body: requestBody } : {}),
@@ -4118,6 +4226,8 @@ export class ProxyForwarder {
           targetUrl: new URL(proxyUrl).origin,
           http2Enabled: proxyConfig.http2Enabled,
         });
+      } else if (enableHttp2 && routingSocket()) {
+        init.routingHttp2 = true;
       } else if (enableHttp2) {
         // 直连场景：使用 Agent Pool 获取缓存的 HTTP/2 Agent（避免内存泄漏）
         const pool = getGlobalAgentPool();
@@ -4496,6 +4606,7 @@ export class ProxyForwarder {
         }
 
         // 如果使用了代理，创建不支持 HTTP/2 的代理 Agent
+        http1FallbackInit.routingHttp2 = false;
         let http1ProxyConfig: typeof proxyConfig = null;
         if (proxyConfig) {
           http1ProxyConfig = await getProxyAgentForProvider(provider, proxyUrl, false);
@@ -5460,6 +5571,7 @@ export class ProxyForwarder {
       const markUpstreamDispatch = () => {
         if (dispatchMarked) return;
         dispatchMarked = true;
+        session.lastDispatchedCodexAudit = attempt.session.codexAttempt?.audit;
         attempt.dispatched = true;
         attempt.startedAtMonotonic = performance.now();
         attempt.healthPausedAtMonotonic = null;
@@ -5703,6 +5815,8 @@ export class ProxyForwarder {
       attempt.healthSettlementClaimed = true;
       attempt.healthOutcome = "other_failure";
       lastError = error;
+      if (attempt.dispatched)
+        session.lastFailedCodexAudit = attempt.session.codexAttempt?.audit ?? null;
 
       let errorCategory = await categorizeErrorAsync(error);
       lastErrorCategory = errorCategory;
@@ -5815,6 +5929,13 @@ export class ProxyForwarder {
         retryState: attempt.reactiveRectifierRetryState,
       });
 
+      if ("expansionError" in reactiveRectifierResult) {
+        if (settled || winnerCommitted || attempt.settled) return;
+        const { aborted, expansionError } = reactiveRectifierResult;
+        abortAllAttempts(undefined, aborted ? "client_abort" : "local_capacity_exceeded");
+        await settleFailure(expansionError);
+        return;
+      }
       if (reactiveRectifierResult.matched) {
         if (!reactiveRectifierResult.applied) {
           if (reactiveRectifierResult.reason === "not_applicable") {
@@ -6032,15 +6153,7 @@ export class ProxyForwarder {
         // loser's own billing context FIRST so it is priced against its own model, not the winner's.
         for (const other of attempts) {
           if (other !== attempt && other.session === session && other.billAsLoser) {
-            const loserRequest = session.request.message as Record<string, unknown>;
-            other.billingSnapshot = {
-              originalModel: session.getOriginalModel(),
-              redirectedModel: session.getCurrentModel(),
-              requestedServiceTier:
-                typeof loserRequest.service_tier === "string" ? loserRequest.service_tier : null,
-              context1mApplied: session.getContext1mApplied(),
-              groupCostMultiplier: session.getGroupCostMultiplier(),
-            };
+            other.billingSnapshot = captureLoserBillingContext(session, other.provider);
           }
         }
         ProxyForwarder.syncWinningAttemptSession(session, attempt.session);
@@ -7079,15 +7192,7 @@ export class ProxyForwarder {
           ) {
             other.billAsLoser = true;
             if (other.session === session && !other.billingSnapshot) {
-              const loserRequest = session.request.message as Record<string, unknown>;
-              other.billingSnapshot = {
-                originalModel: session.getOriginalModel(),
-                redirectedModel: session.getCurrentModel(),
-                requestedServiceTier:
-                  typeof loserRequest.service_tier === "string" ? loserRequest.service_tier : null,
-                context1mApplied: session.getContext1mApplied(),
-                groupCostMultiplier: session.getGroupCostMultiplier(),
-              };
+              other.billingSnapshot = captureLoserBillingContext(session, other.provider);
             }
           }
         }
@@ -7518,6 +7623,7 @@ export class ProxyForwarder {
         providerSessionRefRetainOnSuccess,
         providerSessionRefReleased: false,
         cancellationKind: null,
+        dispatched: false,
         provider,
         session: attemptSession,
         baseUrl: endpoint.baseUrl,
@@ -7637,7 +7743,10 @@ export class ProxyForwarder {
         attempt.requestAttemptCount,
         true,
         controller.signal,
-        undefined,
+        () => {
+          attempt.dispatched = true;
+          session.lastDispatchedCodexAudit = attempt.session.codexAttempt?.audit;
+        },
         onLocalAdmissionWait
       )
         .then(async (response) => {
@@ -7782,6 +7891,8 @@ export class ProxyForwarder {
                   : null
               : null;
           if (stickyWaveForFallback) stickyWaveForFallback.slots = concurrency;
+          if (attempt.dispatched)
+            session.lastFailedCodexAudit = attempt.session.codexAttempt?.audit ?? null;
           lastError = error instanceof Error ? error : new Error(String(error));
           lastErrorCategory = await categorizeErrorAsync(lastError);
           const errorMessage =
@@ -7872,6 +7983,26 @@ export class ProxyForwarder {
             retryAttemptNumber: attempt.requestAttemptCount + 1,
             retryState: attempt.reactiveRectifierRetryState,
           });
+          if (committed || settled || !attempt.pending) return;
+          if ("expansionError" in rectifier) {
+            const { aborted, expansionError } = rectifier;
+            if (aborted) {
+              attempt.pending = false;
+              coordinator.cancelRequest();
+              cleanupAttempt(attempt, "client_abort");
+              await settleFailure(expansionError, {
+                preserveBinding: true,
+                cancellationKind: "client_abort",
+              });
+            } else {
+              cleanupAttempt(attempt, null, {
+                statusCode: isLocalCapacityError(expansionError) ? 429 : 500,
+                reason: "local_overload",
+              });
+              await settleFailure(expansionError, { preserveBinding: true });
+            }
+            return;
+          }
           if (rectifier.matched && rectifier.applied) {
             const reservationEpoch = coordinator.epochs;
             const retrySetupReservation: DiscoveryRetrySetupReservation = {
@@ -8958,6 +9089,7 @@ export class ProxyForwarder {
     shadow.setCacheTtlResolved(session.getCacheTtlResolved());
     shadow.setContext1mApplied(session.getContext1mApplied());
     shadow.forwardedRequestBody = null;
+    shadow.codexAttempt = undefined;
     shadow.sessionId = null;
     shadow.messageContext = null;
     shadow.setProvider(provider);
@@ -8966,6 +9098,7 @@ export class ProxyForwarder {
   }
 
   private static syncWinningAttemptSession(target: ProxySession, source: ProxySession): void {
+    target.request.coreBody = source.request.coreBody;
     target.request.message = source.request.message;
     target.request.buffer = source.request.buffer;
     const logDescriptor = Object.getOwnPropertyDescriptor(source.request, "log");
@@ -8977,6 +9110,7 @@ export class ProxyForwarder {
     );
     target.requestUrl = new URL(source.requestUrl.toString());
     target.forwardedRequestBody = source.forwardedRequestBody;
+    target.codexAttempt = source.codexAttempt;
     target.setCacheTtlResolved(source.getCacheTtlResolved());
     target.setContext1mApplied(source.getContext1mApplied());
 
@@ -9443,7 +9577,7 @@ export class ProxyForwarder {
    */
   private static async fetchWithoutAutoDecode(
     url: string,
-    init: RequestInit & { dispatcher?: Dispatcher },
+    init: UndiciFetchOptions,
     providerId: number,
     providerName: string,
     session?: ProxySession,
@@ -9487,15 +9621,54 @@ export class ProxyForwarder {
     };
 
     onUpstreamDispatch?.();
-    const undiciRes = await undiciRequest(url, {
-      method: init.method as string,
-      headers: headersObj,
-      body: toUndiciBody(init.body),
-      signal: init.signal,
-      dispatcher: init.dispatcher,
-      bodyTimeout,
-      headersTimeout,
-    });
+    const viaCore = routingSocket() && !init.dispatcher;
+    const owner =
+      viaCore &&
+      !deferDetailSnapshotPersistence &&
+      session?.messageContext &&
+      !session.isStreamingHedgeDisabled() &&
+      !isWebsocketClientRequest(session.headers) &&
+      session.getEndpointPolicy().kind === "default" &&
+      mapProviderTypeToFamily(session.provider?.providerType) ===
+        mapClientFormatToProtocolFamily(session.originalFormat)
+        ? session.context.req.header(ROUTING_BODY_HEADER)
+        : undefined;
+    const stream =
+      owner &&
+      session &&
+      (session.request.message.stream === true ||
+        session.requestUrl.pathname.endsWith(":streamGenerateContent"))
+        ? {
+            owner,
+            format: session.originalFormat,
+            idleTimeoutMs: session.provider?.streamingIdleTimeoutMs ?? 0,
+            fixer: session.getEndpointPolicy().bypassResponseRectifier
+              ? null
+              : await getStreamFixerConfig(),
+          }
+        : undefined;
+    const direct = viaCore
+      ? await forwardWithCore(
+          url,
+          init,
+          headersObj,
+          init.routingHttp2 === true,
+          session?.request.coreBody,
+          session?.getEndpointPolicy().bypassForwarderPreprocessing,
+          stream
+        )
+      : null;
+    const undiciRes =
+      direct ??
+      (await undiciRequest(url, {
+        method: init.method as string,
+        headers: headersObj,
+        body: toUndiciBody(init.body),
+        signal: init.signal,
+        dispatcher: init.dispatcher,
+        bodyTimeout,
+        headersTimeout,
+      }));
 
     // ⭐ 立即为 undici body 添加错误处理，防止 uncaughtException
     // 必须在任何其他操作之前设置，否则 ECONNRESET 等错误会导致 uncaughtException
@@ -9533,7 +9706,7 @@ export class ProxyForwarder {
     // 构建响应头
     const responseHeaders = new Headers();
     for (const [key, value] of Object.entries(undiciRes.headers)) {
-      if (value === undefined) continue;
+      if (value === undefined || isControlHeader(key)) continue;
       if (Array.isArray(value)) {
         value.forEach((v) => responseHeaders.append(key, v));
       } else {
@@ -9576,6 +9749,19 @@ export class ProxyForwarder {
     }
 
     // 检测响应是否为 gzip 压缩
+    if (direct && stream) {
+      const parked = gateResponse(
+        direct.body,
+        {
+          status: direct.statusCode,
+          headers: responseHeaders,
+        },
+        init.signal,
+        session?.clientAbortSignal
+      );
+      if (parked) return parked;
+    }
+
     const encoding = responseHeaders.get("content-encoding")?.toLowerCase() || "";
     let bodyStream: ReadableStream<Uint8Array>;
 

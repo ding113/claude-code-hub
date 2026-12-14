@@ -375,6 +375,7 @@ describe("provider patch contract", () => {
       ["codex_reasoning_effort_preference", "high"],
       ["codex_reasoning_effort_preference", "xhigh"],
       ["codex_reasoning_effort_preference", "max"],
+      ["codex_reasoning_effort_preference", "persistent"],
     ] as const)("accepts valid %s value: %s", (field, value) => {
       const result = prepareProviderBatchApplyUpdates({
         [field]: { set: value },

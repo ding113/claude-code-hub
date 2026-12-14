@@ -1,8 +1,9 @@
+import type { IncomingMessage } from "node:http";
 import {
   isThinkingEnabled,
   resolveAnthropicStreamActualResponseModel,
 } from "@/app/v1/_lib/proxy/anthropic-actual-response-model";
-import { ResponseFixer } from "@/app/v1/_lib/proxy/response-fixer";
+import { ResponseFixer, recordStreamFixerAudit } from "@/app/v1/_lib/proxy/response-fixer";
 import { findSafeDatabaseError } from "@/drizzle/admitted-client";
 import { AsyncTaskManager } from "@/lib/async-task-manager";
 import { computeCacheScoreFields } from "@/lib/cache-effectiveness/gate";
@@ -54,6 +55,7 @@ import { GeminiAdapter } from "../gemini/adapter";
 import type { GeminiResponse } from "../gemini/types";
 import { extractActualResponseModelForProvider, extractJsonChunks } from "./actual-response-model";
 import { recordAffinityWinner, tombstoneAffinityOnFailure } from "./affinity/affinity-recorder";
+import { BufferedByteChunks } from "./buffered-byte-chunks";
 import { bindClientAbortListener } from "./client-abort-listener";
 import {
   CLIENT_ABORT_METER_MAX_RETAINED_BYTES,
@@ -73,12 +75,15 @@ import {
 } from "./detached-stream-budget";
 import { isDiscoveryProtocolErrorPayload } from "./discovery-validity";
 import { isClientAbortError, isTransportError } from "./errors";
+import { nodeStreamToWebStreamSafe } from "./node-stream-to-web";
 import {
   abortReplayOwnership,
   createReplaySpoolIfOwner,
+  type ReplaySpool,
   releaseReplayOwnership,
 } from "./replay/replay-spool";
 import { isJsonResponseContentType, isMalformedJsonResponseBody } from "./response-content-type";
+import { checkCoreStreamEnd, handoffStream, isCoreStream } from "./routing-core";
 import type { ProxySession } from "./session";
 import {
   consumeDeferredStreamingFinalization,
@@ -97,6 +102,7 @@ import {
 const CLIENT_ABORT_DRAIN_MAX_MS = 60_000;
 const CLIENT_ABORT_DRAIN_FIXED_OVERHEAD_BYTES = 3 * 1024 * 1024;
 const REPLAY_DRAIN_FIXED_OVERHEAD_BYTES = 5 * 1024 * 1024;
+const REPLAY_RECONSTRUCTION_FACTOR = 3;
 const GEMINI_STREAM_TRANSFORM_MAX_BUFFER_CHARACTERS = 1024 * 1024;
 const STREAM_STATS_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
 const STREAM_STATS_HEAD_BYTES = 1024 * 1024;
@@ -144,20 +150,42 @@ function protocolObservationFromMetering(
   };
 }
 
-function resolveMeteringDrainReservationBytes(observer: ClientAbortMeteringObserver): number {
-  return (
-    CLIENT_ABORT_DRAIN_FIXED_OVERHEAD_BYTES +
-    CLIENT_ABORT_METER_MAX_RETAINED_BYTES +
-    observer.maxInFlightFrameBytes
-  );
+function acquireMeteringLease(observer: ClientAbortMeteringObserver) {
+  const fixedBytes =
+    CLIENT_ABORT_DRAIN_FIXED_OVERHEAD_BYTES + CLIENT_ABORT_METER_MAX_RETAINED_BYTES;
+  const acquire = () =>
+    acquireDetachedStreamLease("metering", fixedBytes + observer.maxInFlightFrameBytes);
+  const initial = acquire();
+  if (initial.acquired || initial.reason !== "memory_budget_exhausted") return initial;
+
+  // Workers share the container's memory budget. An unfinished event can
+  // have a higher ceiling than one worker's entire allowance. Keep as much
+  // of that ceiling as fits without cutting any bytes already buffered.
+  const { limits, reservedBytes } = getDetachedStreamBudgetSnapshot();
+  const available = limits.maxReservedBytes - reservedBytes - fixedBytes;
+  return observer.limitInFlightFrameBytes(available) ? acquire() : initial;
 }
 
-function resolveReplayMeteringReservationBytes(observer: ClientAbortMeteringObserver): number {
-  return (
-    resolveReplayDrainReservationBytes() +
-    CLIENT_ABORT_METER_MAX_RETAINED_BYTES +
-    observer.maxInFlightFrameBytes
+function acquireReplayLease(observer: ClientAbortMeteringObserver, spool: ReplaySpool) {
+  const meterBytes = CLIENT_ABORT_METER_MAX_RETAINED_BYTES + observer.maxInFlightFrameBytes;
+  const full = resolveReplayDrainReservationBytes() + meterBytes;
+  const initial = acquireDetachedStreamLease("replay", full);
+  if (initial.acquired || initial.reason === "concurrency_exhausted") return initial;
+
+  // The cluster splits the detached budget across workers. Even an empty
+  // worker may be unable to fund the configured maximum replay. Bound the
+  // payload itself in that case, leaving room for a downgrade to metering.
+  const { limits } = getDetachedStreamBudgetSnapshot();
+  const ceiling = limits.maxReservedBytes - limits.meteringReserveBytes;
+  if (full <= ceiling) return initial;
+  const available = Math.min(
+    ceiling,
+    limits.maxReservedBytes - CLIENT_ABORT_DRAIN_FIXED_OVERHEAD_BYTES - meterBytes
   );
+  const overhead = REPLAY_DRAIN_FIXED_OVERHEAD_BYTES + meterBytes;
+  const payload = Math.floor((available - overhead) / REPLAY_RECONSTRUCTION_FACTOR);
+  if (payload < 64 * 1024 || !spool.limitDetachedPayload(payload)) return initial;
+  return acquireDetachedStreamLease("replay", overhead + payload * REPLAY_RECONSTRUCTION_FACTOR);
 }
 
 function getSessionRequestOwnerKeyId(session: ProxySession): number | undefined {
@@ -177,7 +205,7 @@ export function resolveReplayDrainReservationBytes(
   // ReplaySpool keeps bounded write-back state, then terminal persistence reads
   // the Redis chunks and joins one payload string. Reserve the payload three
   // times for chunk strings, the joined string, and UTF-16 expansion.
-  return REPLAY_DRAIN_FIXED_OVERHEAD_BYTES + payloadBytes * 3;
+  return REPLAY_DRAIN_FIXED_OVERHEAD_BYTES + payloadBytes * REPLAY_RECONSTRUCTION_FACTOR;
 }
 
 type BoundedStreamTextSnapshot = {
@@ -748,7 +776,7 @@ async function runPostTerminalSideEffects(
  * 这里把所有输入重新装入 64 KiB slab；tail 模式使用一个额外 scratch slab 完成
  * 环形淘汰，因此存活对象数只由容量决定，与上游 chunk 数量无关。
  */
-class BoundedByteSlabWindow {
+class StreamTailWindow {
   private readonly maxSlabs: number;
   private readonly slabs: Array<Uint8Array | undefined>;
   private startSlot = 0;
@@ -757,12 +785,8 @@ class BoundedByteSlabWindow {
   private endOffset = 0;
   private retainedBytes = 0;
 
-  constructor(
-    private readonly capacity: number,
-    private readonly retainTail: boolean
-  ) {
-    const capacitySlabs = Math.ceil(capacity / STREAM_STATS_SLAB_BYTES);
-    this.maxSlabs = capacitySlabs + (retainTail ? 1 : 0);
+  constructor(private readonly capacity: number) {
+    this.maxSlabs = Math.ceil(capacity / STREAM_STATS_SLAB_BYTES) + 1;
     this.slabs = new Array(this.maxSlabs);
   }
 
@@ -770,21 +794,14 @@ class BoundedByteSlabWindow {
     return this.retainedBytes;
   }
 
-  append(value: Uint8Array): number {
-    if (value.byteLength === 0 || this.capacity === 0) return 0;
-
+  append(value: Uint8Array): void {
     let sourceOffset = 0;
-    if (this.retainTail && value.byteLength >= this.capacity) {
+    if (value.byteLength >= this.capacity) {
       sourceOffset = value.byteLength - this.capacity;
       this.clear();
     }
 
-    const availableForHead = this.retainTail
-      ? value.byteLength
-      : this.capacity - this.retainedBytes;
-    const sourceEnd = Math.min(value.byteLength, sourceOffset + Math.max(0, availableForHead));
-    const appendedBytes = sourceEnd - sourceOffset;
-
+    const sourceEnd = value.byteLength;
     while (sourceOffset < sourceEnd) {
       const slab = this.ensureWritableSlab();
       const writable = Math.min(STREAM_STATS_SLAB_BYTES - this.endOffset, sourceEnd - sourceOffset);
@@ -793,12 +810,10 @@ class BoundedByteSlabWindow {
       this.retainedBytes += writable;
       sourceOffset += writable;
 
-      if (this.retainTail && this.retainedBytes > this.capacity) {
+      if (this.retainedBytes > this.capacity) {
         this.discardPrefix(this.retainedBytes - this.capacity);
       }
     }
-
-    return appendedBytes;
   }
 
   clear(): void {
@@ -867,14 +882,13 @@ class BoundedByteSlabWindow {
   }
 }
 
-// 流式统计只需要头部元信息和尾部 usage/final event。网络 chunk 被重装进
-// 固定 slab，既避免对象数无界，也避免 subarray 持有超大原始 ArrayBuffer。
+// Start small for the common case (a few KiB per long-lived connection).
+// Only streams beyond the head limit need the circular tail buffer.
 export class BoundedStreamTextAccumulator {
-  private readonly head = new BoundedByteSlabWindow(STREAM_STATS_HEAD_BYTES, false);
-  private readonly tail = new BoundedByteSlabWindow(STREAM_STATS_TAIL_BYTES, true);
+  private readonly head = new BufferedByteChunks();
+  private tail?: StreamTailWindow;
   private headBufferedBytes = 0;
   private tailBufferedBytes = 0;
-  private tailMode = false;
   private truncated = false;
   private totalBytes = 0;
   private chunksSeen = 0;
@@ -905,21 +919,12 @@ export class BoundedStreamTextAccumulator {
     this.chunksSeen += 1;
     this.totalBytes += value.byteLength;
 
-    if (!this.tailMode && this.headBufferedBytes < STREAM_STATS_HEAD_BYTES) {
-      const remainingHeadBytes = STREAM_STATS_HEAD_BYTES - this.headBufferedBytes;
-      if (value.byteLength <= remainingHeadBytes) {
-        this.headBufferedBytes += this.head.append(value);
-        return;
-      }
-
-      this.headBufferedBytes += this.head.append(value.subarray(0, remainingHeadBytes));
-      this.tailMode = true;
-      this.pushTailBytes(value.subarray(remainingHeadBytes));
-      return;
+    const headBytes = Math.min(value.byteLength, STREAM_STATS_HEAD_BYTES - this.headBufferedBytes);
+    if (headBytes > 0) {
+      this.head.append(headBytes === value.byteLength ? value : value.subarray(0, headBytes));
+      this.headBufferedBytes += headBytes;
     }
-
-    this.tailMode = true;
-    this.pushTailBytes(value);
+    if (value.byteLength > headBytes) this.pushTailBytes(value.subarray(headBytes));
   }
 
   finish(): BoundedStreamTextSnapshot {
@@ -941,32 +946,30 @@ export class BoundedStreamTextAccumulator {
   }
 
   discardRetainedBytes(): void {
-    this.head.clear();
-    this.tail.clear();
+    this.releaseRetainedBytes();
     this.headBufferedBytes = 0;
     this.tailBufferedBytes = 0;
-    this.tailMode = false;
     this.finishedSnapshot = null;
   }
 
   /** 终态文本已生成后释放底层字节，但保留幂等 snapshot 供错误兜底复用。 */
   releaseRetainedBytes(): void {
     this.head.clear();
-    this.tail.clear();
+    this.tail = undefined;
   }
 
   private createSnapshotText(): string {
-    if (!this.tailMode) {
-      return this.decodeWindows([this.head]);
-    }
-
-    if (!this.truncated) {
-      return this.decodeWindows([this.head, this.tail]);
-    }
-
-    const headText = this.decodeWindows([this.head]);
-    const tailText = this.decodeWindows([this.tail]);
-    return `${headText}${STREAM_STATS_TRUNCATED_MARKER}${tailText}`;
+    const decoder = new TextDecoder();
+    const parts: string[] = [];
+    const decode = (segment: Uint8Array) => {
+      const text = decoder.decode(segment, { stream: true });
+      if (text) parts.push(text);
+    };
+    for (const segment of this.head.views()) decode(segment);
+    if (this.truncated) parts.push(decoder.decode(), STREAM_STATS_TRUNCATED_MARKER);
+    this.tail?.forEachSegment(decode);
+    parts.push(decoder.decode());
+    return parts.join("");
   }
 
   private pushTailBytes(value: Uint8Array): void {
@@ -974,6 +977,7 @@ export class BoundedStreamTextAccumulator {
       return;
     }
 
+    this.tail ??= new StreamTailWindow(STREAM_STATS_TAIL_BYTES);
     const previousBytes = this.tail.byteLength;
     this.tail.append(value);
     this.tailBufferedBytes = this.tail.byteLength;
@@ -983,20 +987,6 @@ export class BoundedStreamTextAccumulator {
     ) {
       this.truncated = true;
     }
-  }
-
-  private decodeWindows(windows: BoundedByteSlabWindow[]): string {
-    const decoder = new TextDecoder();
-    const textParts: string[] = [];
-    for (const window of windows) {
-      window.forEachSegment((segment) => {
-        const text = decoder.decode(segment, { stream: true });
-        if (text) textParts.push(text);
-      });
-    }
-    const tail = decoder.decode();
-    if (tail) textParts.push(tail);
-    return textParts.join("");
   }
 }
 
@@ -1224,7 +1214,7 @@ function ensurePricingResolutionSpecialSetting(
   });
 }
 
-function getRequestedCodexServiceTier(
+export function getRequestedCodexServiceTier(
   session: ProxySession,
   provider?: Provider | null
 ): string | null {
@@ -1232,6 +1222,7 @@ function getRequestedCodexServiceTier(
     return null;
   }
 
+  if (session.codexAttempt) return session.codexAttempt.serviceTier;
   const request = session.request.message as Record<string, unknown>;
   return typeof request.service_tier === "string" ? request.service_tier : null;
 }
@@ -2750,6 +2741,28 @@ export class ProxyResponseHandler {
     const snapshotSession = session as ProxySession & {
       detailSnapshotResponseBeforeSource?: Response | null;
     };
+    if (session.method === "HEAD") {
+      return ProxyResponseHandler.handleNonStream(session, response);
+    }
+    if (isCoreStream(response) && session.provider) {
+      const provider = session.provider;
+      return handoffStream(
+        response,
+        (source) => {
+          const headers = new Headers(response.headers);
+          headers.delete("x-cch-response-fixer");
+          return ProxyResponseHandler.handleStream(
+            session,
+            new Response(nodeStreamToWebStreamSafe(source, provider.id, provider.name), {
+              status: response.status,
+              headers,
+            }),
+            source
+          );
+        },
+        (audit) => recordStreamFixerAudit(session, audit)
+      );
+    }
     const forceCodexResponsesStream = shouldForceCodexResponsesStreamHandling(session, response);
     const isStreamingResponse =
       forceCodexResponsesStream ||
@@ -3851,7 +3864,11 @@ export class ProxyResponseHandler {
     return finalResponse;
   }
 
-  private static async handleStream(session: ProxySession, response: Response): Promise<Response> {
+  private static async handleStream(
+    session: ProxySession,
+    response: Response,
+    gatewayStream?: IncomingMessage
+  ): Promise<Response> {
     const messageContext = session.messageContext;
     const provider = session.provider;
     const discoveryLeaseLifecycle = startDiscoveryLeaseLifecycle(session);
@@ -3869,6 +3886,13 @@ export class ProxyResponseHandler {
     }
 
     startHedgeBindingHeartbeat(session);
+
+    // A gateway stream is a metering copy. Only Go sees when the upstream
+    // read is pending after the first byte. Node still bounds pre-body drains.
+    const idleTimeoutMs =
+      provider.streamingIdleTimeoutMs > 0
+        ? provider.streamingIdleTimeoutMs
+        : Number.POSITIVE_INFINITY;
 
     let processedStream: ReadableStream<Uint8Array> = response.body;
     const interpretsStreamProtocol = session.getEndpointPolicy().kind !== "raw_passthrough";
@@ -3972,10 +3996,7 @@ export class ProxyResponseHandler {
             passthroughPump.cancelSource(rejection);
             return;
           }
-          const admission = acquireDetachedStreamLease(
-            "metering",
-            resolveMeteringDrainReservationBytes(clientAbortMeter)
-          );
+          const admission = acquireMeteringLease(clientAbortMeter);
           passthroughPump.startDrain(reason);
           streamTextAccumulator.discardRetainedBytes();
           streamProtocolObserver = null;
@@ -4109,10 +4130,6 @@ export class ProxyResponseHandler {
           };
 
           // 静默期 Watchdog：透传也需要支持中途卡住（无新数据推送）
-          const idleTimeoutMs =
-            provider.streamingIdleTimeoutMs > 0
-              ? provider.streamingIdleTimeoutMs
-              : Number.POSITIVE_INFINITY;
           let idleTimeoutId: NodeJS.Timeout | null = null;
           const clearIdleTimer = () => {
             if (idleTimeoutId) {
@@ -4121,7 +4138,7 @@ export class ProxyResponseHandler {
             }
           };
           const startIdleTimer = () => {
-            if (idleTimeoutMs === Infinity) return;
+            if (idleTimeoutMs === Infinity || (gatewayStream && !isFirstChunk)) return;
             clearIdleTimer();
             idleTimeoutId = setTimeout(() => {
               abortReason = "STREAM_IDLE_TIMEOUT";
@@ -4258,6 +4275,7 @@ export class ProxyResponseHandler {
             streamEndedNormally = pumpCompletion.streamEndedNormally;
             pumpClientAborted = pumpCompletion.clientAborted;
             if (pumpCompletion.error) throw pumpCompletion.error;
+            if (gatewayStream && streamEndedNormally) checkCoreStreamEnd(gatewayStream);
 
             clearIdleTimer();
             const streamSnapshot = flushAndSnapshot();
@@ -4280,7 +4298,8 @@ export class ProxyResponseHandler {
                 logger.error("[ResponseHandler] Failed to store response body set:", err);
               });
             } else if (session.sessionId && streamSnapshot?.truncated) {
-              logger.warn("[ResponseHandler] Skip storing passthrough response: body too large", {
+              logger.warn("[ResponseHandler] Skip storing incomplete passthrough response", {
+                reason: passthroughClientDetached ? "client_detached" : "size_limit",
                 taskId,
                 providerId: provider.id,
                 providerName: provider.name,
@@ -4543,10 +4562,6 @@ export class ProxyResponseHandler {
       abortController,
       taskId
     );
-    const idleTimeoutMs =
-      provider.streamingIdleTimeoutMs > 0
-        ? provider.streamingIdleTimeoutMs
-        : Number.POSITIVE_INFINITY;
     const streamTaskStaleTimeoutMs = resolveStreamTaskStaleTimeoutMs();
     // F2：owner 请求（活跃 spool）的断线引流窗口延长到 REPLAY_MAX_DETACHED_MS，
     // 让上游响应在客户端断开后继续被缓存直至完成；非 replay 请求维持 60s 现状。
@@ -4560,6 +4575,7 @@ export class ProxyResponseHandler {
     let shadowGateObserver: ReturnType<typeof createShadowGateObserver> | null = null;
     let replaySpool: ReturnType<typeof createReplaySpoolIfOwner> = null;
     let downgradeDetachedReplay = () => {};
+    let releaseDowngradedReplay = () => {};
 
     // 提升 idleTimeoutId 到外部作用域，以便客户端断开时能清除
     let idleTimeoutId: NodeJS.Timeout | null = null;
@@ -4624,7 +4640,7 @@ export class ProxyResponseHandler {
       }
     };
     const startIdleTimer = () => {
-      if (idleTimeoutMs === Infinity) return; // 禁用时跳过
+      if (idleTimeoutMs === Infinity || (gatewayStream && !isFirstChunk)) return;
       clearIdleTimer(); // 清除旧的
       idleTimeoutId = setTimeout(() => {
         logger.warn("ResponseHandler: Streaming idle timeout triggered", {
@@ -4719,10 +4735,7 @@ export class ProxyResponseHandler {
         void replaySpool.abort(replayAbortReason);
       }
 
-      const admission = acquireDetachedStreamLease(
-        "metering",
-        resolveMeteringDrainReservationBytes(clientAbortMeter)
-      );
+      const admission = acquireMeteringLease(clientAbortMeter);
       if (!admission.acquired) {
         rejectDetachedDrain(admission.reason);
         return false;
@@ -4745,7 +4758,20 @@ export class ProxyResponseHandler {
         providerId: provider.id,
         messageId: messageContext.id,
       });
-      acquireMeteringDrain();
+      // The replay lease already includes the meter. Keep that single slot
+      // and the full reservation until both spool cleanup and reading finish.
+      clientAbortDrainMode = "metering";
+      const lease = clientAbortReplayLease;
+      clientAbortReplayLease = null;
+      if (lease && responsePump) {
+        const teardown = responsePump.teardown;
+        releaseDowngradedReplay = () => {
+          void teardown.finally(() => lease.release());
+        };
+      } else {
+        lease?.release();
+        acquireMeteringDrain();
+      }
     };
     const meteringEndsDetachedDrain = (
       metering: ReturnType<ClientAbortMeteringObserver["observe"]> | undefined
@@ -4778,10 +4804,7 @@ export class ProxyResponseHandler {
         return;
       }
       if (activeReplaySpool) {
-        const replayAdmission = acquireDetachedStreamLease(
-          "replay",
-          resolveReplayMeteringReservationBytes(clientAbortMeter)
-        );
+        const replayAdmission = acquireReplayLease(clientAbortMeter, activeReplaySpool);
         if (replayAdmission.acquired) {
           clientAbortDrainMode = "replay";
           clientAbortReplayLease = replayAdmission.lease;
@@ -4832,8 +4855,7 @@ export class ProxyResponseHandler {
 
     // 不在首次读取前启动 idle timer（避免与首字节超时职责重叠）
     // idle timer 仅在首块数据到达后启动，用于检测流中途静默。
-    // 客户端断开后例外：后台 drain 也会启动 idle timer，避免 pre-body
-    // 静默一直等到 60s drain 总上限。
+    // 客户端断开后，后台引流仍受供应商静默超时和各自的引流总时限约束。
 
     const flushAndJoin = (): string => {
       if (clientDetachHandled) {
@@ -4988,7 +5010,8 @@ export class ProxyResponseHandler {
           });
         } else if (session.sessionId && streamSnapshot?.truncated) {
           discardBeforeResponseBodySnapshot(session);
-          logger.warn("[ResponseHandler] Skip storing stream response: body too large", {
+          logger.warn("[ResponseHandler] Skip storing incomplete stream response", {
+            reason: clientDetachHandled ? "client_detached" : "size_limit",
             taskId,
             providerId: provider.id,
             providerName: provider.name,
@@ -5386,6 +5409,7 @@ export class ProxyResponseHandler {
       onInactive: capInactiveReplayDrainWindow,
       onTerminal: () => {
         releaseDetachedReplayLease();
+        releaseDowngradedReplay();
       },
     });
     if (replaySpool) {
@@ -5495,6 +5519,7 @@ export class ProxyResponseHandler {
           throw pumpCompletion.error;
         }
         const streamEndedNormally = pumpCompletion.streamEndedNormally;
+        if (gatewayStream && streamEndedNormally) checkCoreStreamEnd(gatewayStream);
 
         // 流式读取完成：清除静默期计时器
         clearIdleTimer();

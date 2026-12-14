@@ -18,6 +18,7 @@ import type {
   ProviderGroup,
   UpdateProviderGroupInput,
 } from "@/types/provider-group";
+import { coalesceDataReads } from "./_shared/coalesce-read";
 
 // ---------------------------------------------------------------------------
 // Internal: drizzle row -> ProviderGroup type transformer
@@ -208,6 +209,8 @@ export async function deleteProviderGroup(id: number): Promise<void> {
 // Hot-path helper (cached)
 // ---------------------------------------------------------------------------
 
+const readGroupMultiplier = coalesceDataReads(loadGroupMultiplier, (groups) => groups);
+
 /**
  * Return the cost multiplier for an effective provider group string.
  *
@@ -239,6 +242,10 @@ export async function getGroupCostMultiplier(rawGroupString: string): Promise<nu
   const cached = readCachedGroupMultiplier(rawGroupString);
   if (cached !== undefined) return cached;
 
+  return readGroupMultiplier(rawGroupString);
+}
+
+async function loadGroupMultiplier(rawGroupString: string): Promise<number> {
   const parsedGroups = parseProviderGroups(rawGroupString);
   if (parsedGroups.length === 0) {
     return 1.0;

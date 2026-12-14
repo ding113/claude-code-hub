@@ -7,28 +7,34 @@ export interface CodexReasoningEffortInfo {
   isOverridden: boolean;
 }
 
+/** OpenAI Responses 客户端可用这两种 effort 写法表示持续推理。 */
+export function isPersistentEffort(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const effort = value.trim().toLowerCase();
+  return effort === "persistent" || effort === "disabled";
+}
+
 /** 过滤非字符串及空白值，避免把无效参数写入审计记录。 */
 function normalizeCodexReasoningEffort(value: unknown): string | null {
   if (typeof value !== "string") {
     return null;
   }
 
+  if (isPersistentEffort(value)) return "persistent";
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
 }
 
-/** 从 Codex Responses 请求体的 reasoning.effort 读取客户端思考强度。 */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** 持续推理可以没有 effort，只有 experimental.persistent 对象。 */
 export function extractCodexReasoningEffortFromRequestBody(requestBody: unknown): string | null {
-  if (!requestBody || typeof requestBody !== "object" || Array.isArray(requestBody)) {
-    return null;
-  }
-
-  const reasoning = (requestBody as Record<string, unknown>).reasoning;
-  if (!reasoning || typeof reasoning !== "object" || Array.isArray(reasoning)) {
-    return null;
-  }
-
-  return normalizeCodexReasoningEffort((reasoning as Record<string, unknown>).effort);
+  if (!isRecord(requestBody) || !isRecord(requestBody.reasoning)) return null;
+  const { experimental, effort } = requestBody.reasoning;
+  if (isRecord(experimental) && isRecord(experimental.persistent)) return "persistent";
+  return normalizeCodexReasoningEffort(effort);
 }
 
 /** 从使用记录审计中读取客户端最初声明的 Codex 思考强度。 */

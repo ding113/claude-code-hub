@@ -124,18 +124,17 @@ export async function createProvider(c: Context): Promise<Response> {
   const providerActions = await import("@/actions/providers");
   const result = await callAction(
     c,
-    providerActions.addProvider,
+    providerActions.addProviderForDisplay,
     [body.data] as never[],
     c.get("auth")
   );
   if (!result.ok) return actionError(c, result);
 
-  const createdId = getCreatedProviderId(result.data);
-  const created = createdId
-    ? await findVisibleProvider(c, createdId)
-    : await findCreatedProvider(c, body.data);
-  if (created instanceof Response) return created;
-  if (!created) {
+  const created = result.data;
+  if (
+    !created ||
+    (!isDashboardCompatRequest(c) && HIDDEN_PROVIDER_TYPES.has(created.providerType as never))
+  ) {
     return createProblemResponse({
       status: 500,
       instance: new URL(c.req.url).pathname,
@@ -624,26 +623,6 @@ async function ensureVisibleProviderIds(c: Context, ids: number[]): Promise<Resp
   if (providers instanceof Response) return providers;
   const visibleIds = new Set(providers.map((provider) => provider.id));
   return ids.every((id) => visibleIds.has(id)) ? null : providerNotFound(c);
-}
-
-async function findCreatedProvider(
-  c: Context,
-  input: { name: string; url: string; provider_type?: string }
-): Promise<ProviderDisplay | undefined | Response> {
-  const providers = await loadVisibleProviders(c);
-  if (providers instanceof Response) return providers;
-  return providers.find(
-    (provider) =>
-      provider.name === input.name &&
-      provider.url === input.url &&
-      provider.providerType === (input.provider_type ?? "claude")
-  );
-}
-
-function getCreatedProviderId(data: unknown): number | null {
-  if (!data || typeof data !== "object") return null;
-  const id = (data as { id?: unknown }).id;
-  return typeof id === "number" && Number.isInteger(id) && id > 0 ? id : null;
 }
 
 function undoMetadataHeaders(data: unknown): HeadersInit {

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   CODEX_IMAGE_GENERATION_PREFERENCE_VALUES,
+  CODEX_REASONING_EFFORT_PREFERENCE_VALUES,
   NEW_API_ACCESS_TOKEN_MAX_LENGTH,
   NEW_API_USER_ID_MAX,
   PROVIDER_DEFAULTS,
@@ -52,16 +53,7 @@ const CACHE_TTL_PREFERENCE = z.enum(["inherit", "5m", "1h"]);
 const CONTEXT_1M_PREFERENCE = z.enum(["inherit", "force_enable", "disabled"]);
 
 // Codex（Responses API）供应商级覆写偏好
-const CODEX_REASONING_EFFORT_PREFERENCE = z.enum([
-  "inherit",
-  "none",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-]);
+const CODEX_REASONING_EFFORT_PREFERENCE = z.enum(CODEX_REASONING_EFFORT_PREFERENCE_VALUES);
 const CODEX_REASONING_SUMMARY_PREFERENCE = z.enum(["inherit", "auto", "detailed"]);
 const CODEX_TEXT_VERBOSITY_PREFERENCE = z.enum(["inherit", "low", "medium", "high"]);
 const CODEX_PARALLEL_TOOL_CALLS_PREFERENCE = z.enum(["inherit", "true", "false"]);

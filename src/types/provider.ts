@@ -1,5 +1,6 @@
 // 供应商类型枚举
 
+import type { CODEX_REASONING_EFFORT_PREFERENCE_VALUES } from "@/lib/constants/provider.constants";
 import type { CacheTtlPreference } from "./cache";
 
 export type ProviderType =
@@ -12,17 +13,11 @@ export type ProviderType =
 
 // Codex（Responses API）请求参数覆写偏好
 // - "inherit": 遵循客户端请求（默认）
+// - "persistent": 持续推理，使用 reasoning.experimental.persistent 和 clock 工具
 // - 其他值: 强制覆写 reasoning.effort；具体模型可能只支持其中一部分档位
 // - "ultra" 是 Codex 产品的子代理模式，不属于 Responses API reasoning.effort
 export type CodexReasoningEffortPreference =
-  | "inherit"
-  | "none"
-  | "minimal"
-  | "low"
-  | "medium"
-  | "high"
-  | "xhigh"
-  | "max";
+  (typeof CODEX_REASONING_EFFORT_PREFERENCE_VALUES)[number];
 
 export type CodexReasoningSummaryPreference = "inherit" | "auto" | "detailed";
 
