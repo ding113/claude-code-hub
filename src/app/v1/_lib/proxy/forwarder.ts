@@ -1715,6 +1715,13 @@ export class ProxyForwarder {
       response = await ProxyForwarder.sendInternal(session);
     } catch (error) {
       await abortReplayOwnership(session, "forward_failed");
+      // Preserve the last attempted provider's audit on an all-provider failure
+      // so operators can diagnose the outbound reasoning/tools/tier mutation.
+      const failedAudit = session.codexAttempt?.audit;
+      if (failedAudit && failedAudit.providerId === session.provider?.id) {
+        session.addSpecialSetting(failedAudit);
+        await persistSpecialSettings(session);
+      }
       throw error;
     }
 
