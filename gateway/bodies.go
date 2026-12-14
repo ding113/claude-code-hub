@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -211,10 +212,10 @@ func (b *requestBody) inspect(input inspectionRequest) inspection {
 	}
 
 	msgs := root.Get("messages")
-	if !msgs.Exists() {
+	if !msgs.IsArray() {
 		msgs = responsesInput
 	}
-	if !msgs.Exists() {
+	if !msgs.IsArray() {
 		msgs = root.Get("contents")
 	}
 	if msgs.IsArray() {
@@ -236,6 +237,11 @@ func (b *requestBody) inspect(input inspectionRequest) inspection {
 		}
 	}
 	if responsesInput.IsArray() {
+		// JS joins text segments before UTF-8 encoding. A surrogate pair
+		// split across two segments cannot be hashed one segment at a time.
+		if raw := responsesInput.Raw(); bytes.Contains(raw, []byte(`\ud`)) || bytes.Contains(raw, []byte(`\uD`)) {
+			return out
+		}
 		out.CodexHash = identity.CodexHash(responsesInput)
 		for item := range responsesInput.Elements() {
 			if item.Get("type").Equal("compaction_trigger") {
@@ -359,9 +365,11 @@ func (g *gateway) inspect(w http.ResponseWriter, r *http.Request) {
 }
 
 type bodyReference struct {
-	ID      string                     `json:"id"`
-	Replace map[string]json.RawMessage `json:"replace"`
-	Delete  []string                   `json:"delete"`
+	// Gemini forwards user-defined schema and argument names verbatim.
+	PreserveUnderscores bool                       `json:"preserveUnderscores,omitempty"`
+	ID                  string                     `json:"id"`
+	Replace             map[string]json.RawMessage `json:"replace"`
+	Delete              []string                   `json:"delete"`
 }
 
 func (g *gateway) readBody(w http.ResponseWriter, r *http.Request) {
@@ -377,6 +385,8 @@ func (g *gateway) readBody(w http.ResponseWriter, r *http.Request) {
 	}
 	defer g.bodies.release(entry)
 	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.Itoa(len(entry.bytes.Raw)))
+	w.Header().Set("X-Cch-Wire-Bytes", strconv.FormatInt(entry.wireSize, 10))
 	_, _ = w.Write(entry.bytes.Raw)
 }
 
@@ -433,12 +443,16 @@ func (input bodyReference) compose(entry *requestBody, raw bool) (io.Reader, int
 		replaced[key] = true
 	}
 	for key, value := range doc.Root().Members() {
-		if replaced[key] || strings.HasPrefix(key, "_") || key == "__proto__" {
+		if replaced[key] || (!input.PreserveUnderscores && strings.HasPrefix(key, "_")) {
 			continue
 		}
 		if replacement, ok := input.Replace[key]; ok {
 			writeField(key, replacement)
 			replaced[key] = true
+			continue
+		}
+		if input.PreserveUnderscores {
+			writeField(key, value.Raw())
 			continue
 		}
 		if comma {
@@ -451,7 +465,7 @@ func (input bodyReference) compose(entry *requestBody, raw bool) (io.Reader, int
 		writePublic(&writer, value)
 	}
 	for key, value := range input.Replace {
-		if !replaced[key] && !strings.HasPrefix(key, "_") && key != "__proto__" {
+		if !replaced[key] && (input.PreserveUnderscores || !strings.HasPrefix(key, "_")) {
 			writeField(key, value)
 		}
 	}

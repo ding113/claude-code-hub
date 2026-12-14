@@ -12,6 +12,7 @@ import {
 } from "@/app/v1/_lib/proxy/stream-gate/stream-content-gate";
 import { StreamGatePrebufferBudget } from "@/app/v1/_lib/proxy/stream-gate/prebuffer-budget";
 import { DiscoveryPrebuffer } from "@/app/v1/_lib/proxy/discovery-prebuffer";
+import { getMemoryGovernor, LocalCapacityError } from "@/lib/memory/governor";
 import { withRequestMemoryLifetime } from "@/lib/memory/request-lifetime";
 import { MemoryGovernor } from "../../../server-lib/memory-governor";
 
@@ -64,6 +65,32 @@ async function drainPrefix(chunks: Uint8Array[]): Promise<string> {
 }
 
 describe("runStreamContentGate", () => {
+  it("charges parser depth and releases scratch when the gateway owns the prefix", async () => {
+    const governor = new MemoryGovernor({
+      enabled: true,
+      remote: false,
+      monitor: false,
+      limit: 192 * 1024,
+    });
+    const spy = vi
+      .spyOn(getMemoryGovernor(), "tryLease")
+      .mockImplementation((bytes, tag) => governor.tryLease(bytes, tag));
+    try {
+      const opts = { ...GATE_OPTIONS, externalPrefix: true };
+      const deep = await runStreamContentGate(
+        readerFromChunks([`data: {"extra":${"[".repeat(2048)}`]),
+        opts
+      );
+      expect(deep).toMatchObject({ committed: false, error: expect.any(LocalCapacityError) });
+      expect(governor.snapshot().usedBytes).toBe(0);
+      const ok = await runStreamContentGate(readerFromChunks([TEXT_DELTA]), opts);
+      expect(ok).toMatchObject({ committed: true, prefixChunks: [], prebufferLease: null });
+      expect(governor.snapshot().usedBytes).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("错误状态位于长消息末尾时仍保留原 64 KiB 状态推断语义", async () => {
     const frame = `event: error\ndata: ${JSON.stringify({ error: { message: "x".repeat(12000), status_code: 400 } })}\n\n`;
     const result = await runStreamContentGate(readerFromChunks([frame]), GATE_OPTIONS);

@@ -147,6 +147,9 @@ const inert = "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"delta
 func TestInertChatChunks(t *testing.T) {
 	before := "data: {\"delta\":\"你好\"}\n\n"
 	after := "event: response.output_text.delta\ndata: {\"delta\":\"世界𠀀\"}\n\n"
+	if got, _ := run(t, &defaults, "response", before+inert[:len(inert)-1], "\n"+after); got != before+after {
+		t.Fatalf("split separator leaked: %q", got)
+	}
 	got, f := run(t, &defaults, "response", before+inert+after)
 	if got != before+after || !f.filtered {
 		t.Fatalf("inert chunk leaked: %q", got)
@@ -163,6 +166,8 @@ func TestInertChatChunks(t *testing.T) {
 		{`"choices":[{"delta":{},"finish_reason":null}]`, true},
 		{`"choices":[{},{"delta":{"role":"a","metadata":{},"calls":[]}}]`, true},
 		{`"choices":[{"delta":{"content":"x","content":""}}]`, true},
+		{`"choices":[{"delta":{"content":"x","content":""}}],"unused":"\uD800"`, true},
+		{`"choices":[{"delta":{"content":"","content":"x"}}],"unused":"\uD800"`, false},
 		{`"choices":[{"delta":{"\uD800":"x","\uD801":""}}]`, false},
 		{`"choices":[{"delta":{"\uD83D\uDE03":"x","\uD83D\uDE03":""}}]`, true},
 		{`"choices":[{"delta":{"content":"","content":"x"}}]`, false},

@@ -311,8 +311,8 @@ func TestSupervisor(t *testing.T) {
 	}
 	_, port, _ := net.SplitHostPort(l.Addr().String())
 	t.Setenv("PORT", port)
-	if run([]string{"false"}) == nil {
-		t.Fatal("accepted address already in use")
+	if err := run([]string{"false"}); !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("expected address already in use, got %v", err)
 	}
 	_ = l.Close()
 	if run([]string{filepath.Join(t.TempDir(), "unavailable")}) == nil {
@@ -417,4 +417,44 @@ func TestGracefulShutdown(t *testing.T) {
 		}
 	}
 	t.Fatal("control server did not start")
+}
+
+func TestInlineUploadCanReuseBudgetWhileResponseIsOpen(t *testing.T) {
+	socket := testSocket(t)
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	worker := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			t.Error(err)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.(http.Flusher).Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	})}
+	go worker.Serve(listener)
+	defer worker.Close()
+	storage := &ingress.Storage{Limits: ingress.Limits{UploadBuffer: maxProjectionBytes}}
+	srv := httptest.NewServer(&gateway{storage: storage, node: nodeProxy(socket)})
+	defer srv.Close()
+	defer close(release)
+	client := srv.Client()
+	client.Timeout = 5 * time.Second
+	raw := strings.Repeat("a", maxProjectionBytes)
+	for range 2 {
+		res, err := client.Post(srv.URL+"/v1/messages", "application/json", strings.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("upload did not return capacity before stream completion: %s", res.Status)
+		}
+	}
 }

@@ -22,17 +22,19 @@ import (
 )
 
 const (
-	heapThreshold = 128 << 10
+	heapThreshold       = 128 << 10
+	defaultUploadBudget = 128 << 20
 	// Routing core offsets use signed 32-bit integers.
 	maxDocument = math.MaxInt32
 )
 
 type Limits struct {
-	Directory  string
-	Compressed int64
-	Decoded    int64
-	Spill      int64
-	Prebuffer  int64
+	Directory    string
+	Compressed   int64
+	Decoded      int64
+	Spill        int64
+	Prebuffer    int64
+	UploadBuffer int64
 }
 
 func FromEnv() Limits {
@@ -42,11 +44,12 @@ func FromEnv() Limits {
 		directory = defaultSpoolRoot(os.TempDir(), "/var/tmp")
 	}
 	return Limits{
-		Directory:  directory,
-		Compressed: byteLimit("MAX_COMPRESSED_REQUEST_BYTES", decoded),
-		Decoded:    decoded,
-		Spill:      byteLimit("CCH_MEMORY_SPILL_MAX_BYTES", 8<<30),
-		Prebuffer:  byteLimit("STREAM_GATE_GLOBAL_PREBUFFER_BYTE_CAP", 256<<20),
+		Directory:    directory,
+		Compressed:   byteLimit("MAX_COMPRESSED_REQUEST_BYTES", decoded),
+		Decoded:      decoded,
+		Spill:        byteLimit("CCH_MEMORY_SPILL_MAX_BYTES", 8<<30),
+		UploadBuffer: min(defaultUploadBudget, byteLimit("CCH_MEMORY_BUDGET_BYTES", defaultUploadBudget)),
+		Prebuffer:    byteLimit("STREAM_GATE_GLOBAL_PREBUFFER_BYTE_CAP", 256<<20),
 	}
 }
 
@@ -62,17 +65,23 @@ type Storage struct {
 	Limits
 	used     atomic.Int64
 	buffered atomic.Int64
+	uploads  atomic.Int64
 }
 
 type Bytes struct {
-	Raw     []byte
-	storage *Storage
+	Raw       []byte
+	storage   *Storage
+	heapBytes int64
 }
 
 func (b *Bytes) Close() {
 	if b.storage != nil {
-		_ = syscall.Munmap(b.Raw)
-		b.storage.used.Add(-int64(len(b.Raw)))
+		if b.heapBytes > 0 {
+			b.storage.uploads.Add(-b.heapBytes)
+		} else {
+			_ = syscall.Munmap(b.Raw)
+			b.storage.used.Add(-int64(len(b.Raw)))
+		}
 		b.storage = nil
 	}
 	b.Raw = nil
@@ -84,32 +93,101 @@ var (
 	ErrEncoding = errors.New("failed to decode request body")
 )
 
-// Read small messages in memory. Spill directly from the connection (or
-// streaming decoder) to an unlinked file. The mapping never needs a second
-// private copy, even for concurrent retries. A crash closes the last fd.
-func (s *Storage) read(r io.Reader, limit int64) (*Bytes, error) {
+// Reserve actual buffer capacity before reading, including the scratch used
+// for disk writes. A slow upload holds only its current allocation. An inline
+// body transfers the reservation to the Node upload until transport Close.
+func (s *Storage) read(r io.Reader, limit, length int64) (*Bytes, error) {
 	limited := &io.LimitedReader{R: r, N: min(limit, int64(maxDocument)) + 1}
-	var prefix bytes.Buffer
-	_, err := io.CopyN(&prefix, limited, heapThreshold+1)
-	if limited.N == 0 {
-		return nil, ErrSize
+	budget := s.UploadBuffer
+	if budget == 0 {
+		budget = defaultUploadBudget
 	}
-	if errors.Is(err, io.EOF) {
-		return &Bytes{Raw: prefix.Bytes()}, nil
+	size := int64(4096)
+	if length > heapThreshold {
+		size = 32 << 10
+	} else if length > 0 {
+		size = length
 	}
-	if err != nil {
-		return nil, err
+	if !reserveBytes(&s.uploads, size, budget) {
+		return nil, ErrStorage
 	}
+	defer func() { s.uploads.Add(-size) }()
+	buf := make([]byte, 0, size)
+
+	if length <= heapThreshold {
+		for {
+			if len(buf) == cap(buf) {
+				if len(buf) == heapThreshold || int64(len(buf)) == length {
+					// Read once more to consume the real EOF or a decoder error.
+					var next [1]byte
+					n, err := limited.Read(next[:])
+					if limited.N == 0 {
+						return nil, ErrSize
+					}
+					if n != 0 {
+						if err != nil && err != io.EOF {
+							return nil, err
+						}
+						return s.spill(limited, buf, next[:])
+					}
+					if err == io.EOF {
+						break
+					}
+					if err != nil {
+						return nil, err
+					}
+					continue
+				}
+				larger := min(size*2, heapThreshold)
+				if !reserveBytes(&s.uploads, larger, budget) {
+					return nil, ErrStorage
+				}
+				grown := make([]byte, len(buf), larger)
+				copy(grown, buf)
+				s.uploads.Add(-size)
+				size, buf = larger, grown
+			}
+			n, err := limited.Read(buf[len(buf):cap(buf)])
+			buf = buf[:len(buf)+n]
+			if limited.N == 0 {
+				return nil, ErrSize
+			}
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return nil, err
+			}
+		}
+		b := &Bytes{Raw: buf, storage: s, heapBytes: size}
+		size = 0
+		return b, nil
+	}
+	return s.spill(limited, buf, nil)
+}
+
+func (s *Storage) spill(limited *io.LimitedReader, buf, next []byte) (*Bytes, error) {
 	dst, err := s.newSpill()
 	if err != nil {
 		return nil, err
 	}
 	defer dst.close()
-	if _, err := io.Copy(dst, io.MultiReader(&prefix, limited)); err != nil {
+	if len(buf) != 0 {
+		if _, err := dst.Write(buf); err != nil {
+			return nil, err
+		}
+		if _, err := dst.Write(next); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := io.CopyBuffer(dst, limited, buf[:cap(buf)]); err != nil {
 		return nil, err
 	}
 	if limited.N == 0 {
 		return nil, ErrSize
+	}
+	if dst.reserved == 0 {
+		return &Bytes{}, nil
 	}
 	raw, err := syscall.Mmap(int(dst.file.Fd()), 0, int(dst.reserved), syscall.PROT_READ, syscall.MAP_PRIVATE)
 	if err != nil {
@@ -175,16 +253,17 @@ func (s *Storage) Load(r *http.Request) (*Bytes, int64, error) {
 		encoding = name
 	}
 	if encoding == "" {
-		b, err := s.read(r.Body, maxDocument)
+		b, err := s.read(r.Body, maxDocument, r.ContentLength)
 		if err != nil {
 			return nil, 0, err
 		}
 		return b, int64(len(b.Raw)), nil
 	}
-	if r.ContentLength > s.Compressed {
+	compressedLimit := min(s.Compressed, int64(math.MaxInt64-1))
+	if r.ContentLength > compressedLimit {
 		return nil, 0, ErrSize
 	}
-	src := &io.LimitedReader{R: r.Body, N: s.Compressed + 1}
+	src := &io.LimitedReader{R: r.Body, N: compressedLimit + 1}
 	var reader io.Reader
 	switch encoding {
 	case "gzip", "x-gzip":
@@ -208,7 +287,7 @@ func (s *Storage) Load(r *http.Request) (*Bytes, int64, error) {
 	case "deflate":
 		// Deflate can be zlib-wrapped or bare. Keep the compressed source
 		// rewindable for the latter, including chunked uploads.
-		compressed, err := s.read(src, s.Compressed)
+		compressed, err := s.read(src, compressedLimit, r.ContentLength)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -222,7 +301,7 @@ func (s *Storage) Load(r *http.Request) (*Bytes, int64, error) {
 	default:
 		return nil, 0, fmt.Errorf("%w: unsupported content encoding", ErrEncoding)
 	}
-	data, err := s.read(reader, s.Decoded)
+	data, err := s.read(reader, s.Decoded, -1)
 	if err == nil {
 		// A decoder can stop at a member boundary with unread trailing input.
 		_, err = io.Copy(io.Discard, src)
@@ -233,7 +312,7 @@ func (s *Storage) Load(r *http.Request) (*Bytes, int64, error) {
 		}
 		return nil, 0, decodeError(err, src)
 	}
-	return data, s.Compressed + 1 - src.N, nil
+	return data, compressedLimit + 1 - src.N, nil
 }
 
 func decodeError(err error, src *io.LimitedReader) error {

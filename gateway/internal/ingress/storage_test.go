@@ -7,6 +7,7 @@ import (
 	"compress/zlib"
 	"errors"
 	"io"
+	"math"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -67,7 +68,7 @@ func TestSpill(t *testing.T) {
 		}
 		b.Close()
 		b.Close()
-		if s.used.Load() != 0 {
+		if s.used.Load() != 0 || s.uploads.Load() != 0 {
 			t.Fatal("unreleased reservation")
 		}
 	}
@@ -138,7 +139,7 @@ func TestEnvironmentAndErrors(t *testing.T) {
 			t.Errorf("encoding=%q err=%v", encoding, err)
 		}
 	}
-	if _, err := s.read(errReader{}, 500); err == nil {
+	if _, err := s.read(errReader{}, 500, -1); err == nil {
 		t.Fatal("read failure ignored")
 	}
 }
@@ -153,7 +154,7 @@ func TestConcurrentReservations(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 32 {
 		wg.Go(func() {
-			b, err := s.read(bytes.NewReader(data), int64(len(data)))
+			b, err := s.read(bytes.NewReader(data), int64(len(data)), -1)
 			if errors.Is(err, ErrStorage) {
 				return
 			}
@@ -170,5 +171,58 @@ func TestConcurrentReservations(t *testing.T) {
 	wg.Wait()
 	if s.used.Load() != 0 {
 		t.Fatalf("%d reserved", s.used.Load())
+	}
+}
+
+func TestUploadMemoryBudget(t *testing.T) {
+	s := Storage{Limits: Limits{Directory: t.TempDir(), UploadBuffer: heapThreshold, Spill: 4 * heapThreshold}}
+	data := bytes.Repeat([]byte("a"), heapThreshold)
+	held, err := s.read(bytes.NewReader(data), maxDocument, heapThreshold)
+	if err != nil || s.uploads.Load() != heapThreshold {
+		t.Fatal(err, s.uploads.Load())
+	}
+	unread := bytes.NewReader(data)
+	if _, err := s.read(unread, maxDocument, -1); !errors.Is(err, ErrStorage) || unread.Len() != len(data) {
+		t.Fatalf("read without capacity: %v, left %d", err, unread.Len())
+	}
+	held.Close()
+	held.Close()
+	if s.uploads.Load() != 0 {
+		t.Fatal("inline reservation retained")
+	}
+	if _, err := s.read(bytes.NewReader(data), maxDocument, -1); !errors.Is(err, ErrStorage) || s.uploads.Load() != 0 {
+		t.Fatalf("growth: %v, held=%d", err, s.uploads.Load())
+	}
+	s.UploadBuffer = 2 * heapThreshold
+	for _, length := range []int64{-1, heapThreshold + 1} {
+		spilled, err := s.read(bytes.NewReader(append(data, 'b')), maxDocument, length)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.uploads.Load() != 0 || len(spilled.Raw) != heapThreshold+1 || spilled.Raw[heapThreshold] != 'b' {
+			t.Fatalf("spill retained upload memory or lost data: %d", s.uploads.Load())
+		}
+		spilled.Close()
+	}
+	for _, r := range []io.Reader{errReader{}, bytes.NewReader(data)} {
+		if _, err := s.read(r, 1024, -1); err == nil || s.uploads.Load() != 0 {
+			t.Fatalf("failed upload: %v, held=%d", err, s.uploads.Load())
+		}
+	}
+}
+
+func TestCompressedLimitDoesNotOverflow(t *testing.T) {
+	raw := []byte("{}")
+	data := compressed(t, "gzip", raw)
+	s := Storage{Limits: Limits{Compressed: math.MaxInt64, Decoded: 64}}
+	r := httptest.NewRequest("POST", "/", bytes.NewReader(data))
+	r.Header.Set("Content-Encoding", "gzip")
+	body, n, err := s.Load(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer body.Close()
+	if n != int64(len(data)) || !bytes.Equal(body.Raw, raw) {
+		t.Fatal(n)
 	}
 }

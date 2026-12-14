@@ -50,7 +50,7 @@ func TestWorkersShareSpillBudget(t *testing.T) {
 			file.Close()
 		}
 	}
-	if _, err := s.read(strings.NewReader(strings.Repeat("x", part)), maxDocument); err != ErrStorage {
+	if _, err := s.read(strings.NewReader(strings.Repeat("x", part)), maxDocument, -1); err != ErrStorage {
 		t.Fatalf("overcommitted: %v", err)
 	}
 	// Worker exit. An incomplete request must not leak its reservation.

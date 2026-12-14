@@ -7,7 +7,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -15,8 +17,9 @@ type call struct {
 	method, path, body string
 }
 
-func fakeAPI(t *testing.T) (*Client, *[]call) {
+func fakeAPI(t *testing.T) (*Client, func() []call) {
 	t.Helper()
+	var mu sync.Mutex
 	var calls []call
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer admin" {
@@ -25,7 +28,9 @@ func fakeAPI(t *testing.T) (*Client, *[]call) {
 			return
 		}
 		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
 		calls = append(calls, call{r.Method, r.URL.RequestURI(), string(b)})
+		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/providers":
@@ -49,11 +54,15 @@ func fakeAPI(t *testing.T) (*Client, *[]call) {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	return New(srv.URL, "admin"), &calls
+	return New(srv.URL, "admin"), func() []call {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(calls)
+	}
 }
 
 func TestClientCalls(t *testing.T) {
-	c, calls := fakeAPI(t)
+	c, recorded := fakeAPI(t)
 	ctx := context.Background()
 	p, err := c.CreateProvider(ctx, map[string]any{"name": "p"})
 	if err != nil || p.ID != 7 || p.GroupTag != "g" {
@@ -99,8 +108,9 @@ func TestClientCalls(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	calls := recorded()
 	var batch map[string]any
-	for _, cl := range *calls {
+	for _, cl := range calls {
 		if cl.path == "/api/v1/providers:batchUpdate" {
 			_ = json.Unmarshal([]byte(cl.body), &batch)
 		}
@@ -108,8 +118,8 @@ func TestClientCalls(t *testing.T) {
 	if batch["updates"].(map[string]any)["weight"].(float64) != 0 {
 		t.Errorf("batch body %v", batch)
 	}
-	if !strings.Contains((*calls)[4].path, "keyId=9") || !strings.Contains((*calls)[4].path, "limit=100") {
-		t.Errorf("usage query %s", (*calls)[4].path)
+	if !strings.Contains(calls[4].path, "keyId=9") || !strings.Contains(calls[4].path, "limit=100") {
+		t.Errorf("usage query %s", calls[4].path)
 	}
 }
 

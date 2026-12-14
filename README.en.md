@@ -289,7 +289,7 @@ Starting with 0.10.0 the image runs the Go gateway `cch-gateway`. It listens on 
 - Provider groups, priorities and weights (including weight `0`) keep their meaning; routing stays manual.
 - After the container starts and before Node is ready, requests get `503` (`service_unavailable_error`); once the health check passes, service is normal.
 
-To roll back, set the app image in `docker-compose.yaml` to `ghcr.io/ding113/claude-code-hub:v0.9.8` and run `docker compose up -d`; existing data works as is. See [gateway/README.md](gateway/README.md) for the process model, memory and temporary files, and current limitations.
+Before rolling back, reset any Codex `persistent` overrides to the previous effort or to the client setting in 0.10.0. Version 0.9.8 does not add the deadline and `clock` tool for persistent reasoning. Then set the app image in `docker-compose.yaml` to `ghcr.io/ding113/claude-code-hub:v0.9.8` and run `docker compose up -d`. Keep the database and Redis data. See [gateway/README.md](gateway/README.md) for the process model, memory and temporary files, and current limitations.
 
 ### ☸️ Kubernetes / k3s (Production / HA / Multi-node)
 

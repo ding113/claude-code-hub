@@ -1,10 +1,14 @@
+import { IncomingMessage } from "node:http";
+import { Socket } from "node:net";
 import { Context } from "hono";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ProxyResponseHandler } from "@/app/v1/_lib/proxy/response-handler";
 import {
   acquireDetachedStreamLease,
+  DetachedStreamBudget,
   getDetachedStreamBudgetSnapshot,
 } from "@/app/v1/_lib/proxy/detached-stream-budget";
+import { gateResponse } from "@/app/v1/_lib/proxy/routing-core";
 import { ProxySession, type MessageContext } from "@/app/v1/_lib/proxy/session";
 import { setDeferredStreamingFinalization } from "@/app/v1/_lib/proxy/stream-finalization";
 import type { Key } from "@/types/key";
@@ -21,6 +25,7 @@ const mocks = vi.hoisted(() => ({
   tasks: Array.from<Promise<void>>([]),
   trackerEnd: vi.fn(),
   replayObserve: vi.fn(),
+  replayLimit: vi.fn((_bytes: number) => true),
   replayComplete: vi.fn(async () => {}),
   replayAbort: vi.fn(async () => {}),
   replayInactive: null as (() => void) | null,
@@ -83,6 +88,7 @@ vi.mock("@/app/v1/_lib/proxy/replay/replay-spool", () => ({
         return mocks.replayTerminalState;
       },
       observe: mocks.replayObserve,
+      limitDetachedPayload: mocks.replayLimit,
     };
   },
   releaseReplayOwnership: vi.fn(),
@@ -418,6 +424,84 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
     expect(releaseAgent).toHaveBeenCalledOnce();
   });
 
+  it.each(["resumed", "idle", "detached idle", "Gemini idle", "detached before data"])(
+    "uses the gateway read deadline for a direct SSE stream (%s)",
+    async (outcome) => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      const responseController = new AbortController();
+      const source = new IncomingMessage(new Socket());
+      try {
+        const { session, releaseAgent } = await createSession({ responseController });
+        const gemini = outcome === "Gemini idle";
+        session.setProvider({
+          ...createProvider(),
+          providerType: gemini ? "gemini" : "claude",
+          streamingIdleTimeoutMs: 60_000,
+        });
+        if (gemini) session.originalFormat = "gemini";
+        else setReplayOwner(session, "gateway");
+        setReplayFinalization(session);
+        source.headers["x-cch-routing-stream"] = "direct";
+        const parked = gateResponse(source, { headers: { "content-type": "text/event-stream" } });
+        if (!parked) throw new Error("missing parked stream");
+        const response = await ProxyResponseHandler.dispatch(session, parked);
+        const marker = response.body!.getReader();
+        await marker.read();
+        const done = marker.read();
+        if (outcome === "detached before data") {
+          await marker.cancel();
+          await vi.advanceTimersByTimeAsync(60_000);
+          expect(responseController.signal.reason).toMatchObject({ message: "streaming_idle" });
+        } else {
+          source.push(
+            Buffer.from(
+              gemini
+                ? 'data: {"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}\n\n'
+                : 'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}\n\n'
+            )
+          );
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          if (!gemini) expect(mocks.replayObserve).toHaveBeenCalledOnce();
+        }
+        if (outcome === "resumed") {
+          // The relay cannot send the meter another chunk while the client write blocks.
+          await vi.advanceTimersByTimeAsync(70_000);
+          expect(responseController.signal.aborted).toBe(false);
+          source.push(
+            Buffer.from(
+              'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":42}}\n\n' +
+                'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+            )
+          );
+        } else if (outcome !== "detached before data") {
+          if (outcome === "detached idle") await marker.cancel();
+          source.trailers["x-cch-routing-transport-error"] = "streaming_idle";
+        }
+        if (!source.destroyed) source.push(null);
+        await done;
+        await settleTasks();
+
+        const expected =
+          outcome === "resumed"
+            ? { statusCode: 200, inputTokens: 10, outputTokens: 42 }
+            : outcome === "idle" || gemini
+              ? { statusCode: 502, errorMessage: "STREAM_IDLE_TIMEOUT" }
+              : { statusCode: 499, errorMessage: "CLIENT_ABORTED" };
+        expect(mocks.durable).toHaveBeenCalledWith(
+          MESSAGE.id,
+          expect.objectContaining(expected),
+          expect.objectContaining({ onCommitted: expect.any(Function) })
+        );
+        expect(mocks.replayComplete).toHaveBeenCalledTimes(outcome === "resumed" ? 1 : 0);
+        expect(getDetachedStreamBudgetSnapshot().activeStreams).toBe(0);
+        expect(releaseAgent).toHaveBeenCalledOnce();
+      } finally {
+        source.destroy();
+        vi.useRealTimers();
+      }
+    }
+  );
+
   it("keeps an admitted detached Replay complete and replayable", async () => {
     const chunks = [
       'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}\n\n',
@@ -450,6 +534,78 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
     expect(replayedText).toContain('"text":"kept"');
     expect(replayedText).toContain("message_stop");
     expect(getDetachedStreamBudgetSnapshot().activeStreams).toBe(0);
+  });
+
+  it.each([1, 5])("keeps final usage after a long pause with %i worker(s)", async (workers) => {
+    const key = Symbol.for("cch.detachedStreamBudget");
+    const state = globalThis as typeof globalThis & { [key]: DetachedStreamBudget | undefined };
+    const previous = state[key];
+    const maxReservedBytes = Math.floor((64 * 1024 * 1024) / workers);
+    const meteringReserveBytes = Math.floor((16 * 1024 * 1024) / workers);
+    state[key] = new DetachedStreamBudget(() => ({
+      maxConcurrency: 12,
+      maxReservedBytes,
+      meteringReserveBytes,
+    }));
+    vi.useFakeTimers();
+    vi.stubEnv("REPLAY_MAX_DETACHED_MS", undefined);
+    try {
+      const responseController = new AbortController();
+      const { session, releaseAgent } = await createSession({ responseController });
+      setReplayOwner(session, "reasoning-pause");
+      setReplayFinalization(session);
+      const encoder = new TextEncoder();
+      let upstream!: ReadableStreamDefaultController<Uint8Array>;
+      const source = new ReadableStream<Uint8Array>({
+        start(controller) {
+          upstream = controller;
+          controller.enqueue(
+            encoder.encode(
+              'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}\n\n'
+            )
+          );
+        },
+      });
+      const returned = await ProxyResponseHandler.dispatch(session, sseResponse(source));
+      const reader = returned.body?.getReader();
+      await reader?.read();
+      await reader?.cancel(new Error("client disconnected"));
+
+      await vi.advanceTimersByTimeAsync(70_000);
+      expect(responseController.signal.aborted).toBe(false);
+      const budget = getDetachedStreamBudgetSnapshot();
+      expect(budget.activeByKind.replay).toBe(1);
+      expect(budget.reservedBytes).toBeLessThanOrEqual(maxReservedBytes - meteringReserveBytes);
+      if (workers === 5) {
+        const limit = mocks.replayLimit.mock.calls[0]?.[0];
+        expect(limit).toBeGreaterThan(64 * 1024);
+        expect(limit).toBeLessThan(8 * 1024 * 1024);
+      } else {
+        expect(mocks.replayLimit).not.toHaveBeenCalled();
+      }
+      upstream.enqueue(
+        encoder.encode(
+          'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":42}}\n\n' +
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        )
+      );
+      upstream.close();
+      await settleTasks();
+
+      expect(mocks.durable).toHaveBeenCalledWith(
+        MESSAGE.id,
+        expect.objectContaining({ statusCode: 200, inputTokens: 10, outputTokens: 42 }),
+        expect.objectContaining({ onCommitted: expect.any(Function) })
+      );
+      expect(mocks.replayAbort).not.toHaveBeenCalled();
+      expect(mocks.replayComplete).toHaveBeenCalledWith(MESSAGE.id);
+      expect(getDetachedStreamBudgetSnapshot().activeStreams).toBe(0);
+      expect(releaseAgent).toHaveBeenCalledOnce();
+    } finally {
+      state[key] = previous;
+      vi.unstubAllEnvs();
+      vi.useRealTimers();
+    }
   });
 
   it("persists OpenAI Chat Replay through the wire [DONE] marker", async () => {
@@ -529,6 +685,14 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
   });
 
   it("caps a detached Replay drain at 60 seconds after the spool becomes inactive", async () => {
+    const key = Symbol.for("cch.detachedStreamBudget");
+    const state = globalThis as typeof globalThis & { [key]: DetachedStreamBudget | undefined };
+    const previous = state[key];
+    state[key] = new DetachedStreamBudget(() => ({
+      maxConcurrency: 1,
+      maxReservedBytes: 16 * 1024 ** 2,
+      meteringReserveBytes: 4 * 1024 ** 2,
+    }));
     vi.useFakeTimers();
     const previousReplayDetachedMs = process.env.REPLAY_MAX_DETACHED_MS;
     process.env.REPLAY_MAX_DETACHED_MS = "300000";
@@ -558,19 +722,16 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
       await vi.advanceTimersByTimeAsync(59_999);
       expect(responseController.signal.aborted).toBe(false);
 
+      const reserved = getDetachedStreamBudgetSnapshot().reservedBytes;
       mocks.replayTerminalState = true;
       mocks.replayInactive?.();
-      expect(getDetachedStreamBudgetSnapshot().activeByKind).toEqual({
-        loser: 0,
-        metering: 1,
-        replay: 1,
+      expect(responseController.signal.aborted).toBe(false);
+      expect(getDetachedStreamBudgetSnapshot()).toMatchObject({
+        activeStreams: 1,
+        reservedBytes: reserved,
       });
       mocks.replayTerminal?.();
-      expect(getDetachedStreamBudgetSnapshot().activeByKind).toEqual({
-        loser: 0,
-        metering: 1,
-        replay: 0,
-      });
+      expect(getDetachedStreamBudgetSnapshot().activeStreams).toBe(1);
       await vi.advanceTimersByTimeAsync(1);
 
       expect(responseController.signal.aborted).toBe(true);
@@ -581,6 +742,7 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
       await settleTasks();
       expect(getDetachedStreamBudgetSnapshot().activeStreams).toBe(0);
     } finally {
+      state[key] = previous;
       if (previousReplayDetachedMs === undefined) {
         delete process.env.REPLAY_MAX_DETACHED_MS;
       } else {

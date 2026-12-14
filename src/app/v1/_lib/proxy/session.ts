@@ -5,6 +5,7 @@ import {
   V1_ENDPOINT_PATHS,
 } from "@/app/v1/_lib/proxy/endpoint-paths";
 import { isRemoteCompactionV2Request } from "@/app/v1/_lib/proxy/remote-compaction";
+import { isDbPoolAdmissionError } from "@/drizzle/admitted-client";
 import { loadRequestBody, retainRequestMemory } from "@/lib/body-store/request-body-store";
 import { logger } from "@/lib/logger";
 import { onRequestMemoryForcedEnd, retainRequestMemoryUntil } from "@/lib/memory/request-lifetime";
@@ -162,6 +163,22 @@ interface RequestBodyResult {
    * 避免上游对明文再次解码。未解压时为 undefined。
    */
   decodedContentEncoding?: string;
+}
+
+const BILLING_PRICE_ADMISSION_RETRY_DELAYS_MS = [50, 100] as const;
+
+async function readBillingModelPrice(modelName: string) {
+  for (const delayMs of BILLING_PRICE_ADMISSION_RETRY_DELAYS_MS) {
+    try {
+      return await findLatestPriceByModel(modelName);
+    } catch (error) {
+      // Retry through the same data pool and its coalescing. A rejected lookup
+      // cannot establish that it is safe to bill from the fallback model.
+      if (!isDbPoolAdmissionError(error)) throw error;
+      await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  return findLatestPriceByModel(modelName);
 }
 
 export class ProxySession {
@@ -1549,7 +1566,7 @@ export class ProxySession {
     const primaryModel = useOriginal ? originalModel : redirectedModel;
     const fallbackModel = useOriginal ? redirectedModel : originalModel;
 
-    const primaryRecord = primaryModel ? await findLatestPriceByModel(primaryModel) : null;
+    const primaryRecord = primaryModel ? await readBillingModelPrice(primaryModel) : null;
     let resolved = resolvePricingForModelRecords({
       provider: providerIdentity,
       primaryModelName: primaryModel,
@@ -1559,7 +1576,7 @@ export class ProxySession {
     });
 
     if (!resolved && fallbackModel && fallbackModel !== primaryModel) {
-      const fallbackRecord = await findLatestPriceByModel(fallbackModel);
+      const fallbackRecord = await readBillingModelPrice(fallbackModel);
       resolved = resolvePricingForModelRecords({
         provider: providerIdentity,
         primaryModelName: primaryModel,
@@ -1776,7 +1793,8 @@ async function parseRequestBody(
     getOpenAIImageEndpoint(pathname) && isOpenAIImageMultipartContentType(contentType)
   );
   const ref = routingSocket() && c.req.header(ROUTING_BODY_HEADER);
-  let source = c.req.raw;
+  const source = c.req.raw;
+  let loaded: Awaited<ReturnType<typeof loadRequestBody>>;
   if (ref && !ref.startsWith("inline-")) {
     const { detectFormatByEndpoint } = await import("./format-mapper");
     const { getEnvConfig } = await import("@/lib/config/env.schema");
@@ -1812,16 +1830,10 @@ async function parseRequestBody(
         };
       }
     }
-    // Exact payloads for session artifacts and legacy formats use the
-    // normal admission policy. The Go ingress has already decoded them.
-    source = new Request(c.req.url, {
-      method,
-      body: await originalBody(ref, source.signal),
-      signal: source.signal,
-      duplex: "half",
-    } as RequestInit);
+    loaded = await originalBody(ref, source.signal);
+  } else {
+    loaded = await loadRequestBody(source, !multipart);
   }
-  const loaded = await loadRequestBody(source, !multipart);
   retainRequestMemory(c.req.raw, loaded.lease);
   const rawBodyBuffer = loaded.buffer;
   const receivedBodyBytes = loaded.originalByteLength;

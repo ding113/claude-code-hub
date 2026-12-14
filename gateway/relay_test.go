@@ -15,8 +15,8 @@ import (
 	"github.com/ding113/claude-code-hub/gateway/internal/stream"
 )
 
-func TestStreamMarkerOutlivesSuccessfulPublicResponse(t *testing.T) {
-	for _, mode := range []string{"delayed", "timeout", "disconnect"} {
+func TestStreamMarkerLifetime(t *testing.T) {
+	for _, mode := range []string{"delayed", "timeout", "disconnect", "provider idle"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
@@ -58,6 +58,11 @@ func TestStreamMarkerOutlivesSuccessfulPublicResponse(t *testing.T) {
 						select {
 						case pipe := <-relay.ready:
 							_, _ = io.WriteString(pipe, "result")
+							if mode == "provider idle" {
+								relay.control.providerIdle.Store(true)
+								_ = pipe.CloseWithError(io.ErrUnexpectedEOF)
+								return
+							}
 							if mode == "disconnect" {
 								<-r.Context().Done()
 							}
@@ -79,11 +84,12 @@ func TestStreamMarkerOutlivesSuccessfulPublicResponse(t *testing.T) {
 				_ = res.Body.Close()
 			} else {
 				data, err := io.ReadAll(res.Body)
-				if err != nil || string(data) != "result" {
+				if (err != nil) != (mode == "provider idle") || string(data) != "result" {
 					t.Fatalf("public result: %q %v", data, err)
 				}
 			}
-			if mode == "delayed" {
+			keepMarker := mode == "delayed" || mode == "provider idle"
+			if keepMarker {
 				select {
 				case err := <-closed:
 					t.Fatalf("worker canceled before sending marker EOF: %v", err)
@@ -93,7 +99,7 @@ func TestStreamMarkerOutlivesSuccessfulPublicResponse(t *testing.T) {
 			}
 			select {
 			case err := <-closed:
-				if (err == nil) != (mode == "delayed") {
+				if (err == nil) != keepMarker {
 					t.Fatalf("worker ended with %v", err)
 				}
 			case <-ctx.Done():
@@ -106,7 +112,11 @@ func TestStreamMarkerOutlivesSuccessfulPublicResponse(t *testing.T) {
 // POST /forward and the client's private control response are different
 // connections. Keep both live to catch deadlocks at the commitment seam.
 func TestStreamHandoff(t *testing.T) {
-	for _, mode := range []string{"direct", "gate", "spill", "no space", "eof", "detached", "detach first", "upstream error", "rejected", "policy canceled", "slow policy", "abort reading"} {
+	for _, mode := range []string{
+		"direct", "gate", "spill", "no space", "eof", "detached", "detach first", "upstream error",
+		"rejected", "policy canceled", "slow policy", "abort reading", "slow client",
+		"provider idle", "detached idle", "transport timeout", "slow first byte",
+	} {
 		t.Run(mode, func(t *testing.T) {
 			storage := &ingress.Storage{Limits: ingress.Limits{Directory: t.TempDir(), Spill: 8192, Prebuffer: 8192}}
 			switch mode {
@@ -116,6 +126,17 @@ func TestStreamHandoff(t *testing.T) {
 				storage.Prebuffer, storage.Spill = 1, 1
 			}
 			g := &gateway{upstream: newTransportPool(), storage: storage}
+			var idleMS int
+			switch mode {
+			case "slow client", "provider idle", "slow first byte":
+				idleMS = 100
+			case "detached idle":
+				idleMS = 100
+				g.upstream.bodyTimeout = 0
+			case "transport timeout":
+				idleMS = 1_000
+				g.upstream.bodyTimeout = 100 * time.Millisecond
+			}
 			entry := storeFixture(t, g, `{"message":"`+strings.Repeat("x", maxProjectionBytes)+`"}`)
 			const first = "\xef\xbb\xbfdata: first\n\n"
 			last := "data: last\n\n"
@@ -129,6 +150,10 @@ func TestStreamHandoff(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(io.Discard, r.Body)
 				w.Header().Set("Content-Type", "text/event-stream")
+				if mode == "slow first byte" {
+					w.(http.Flusher).Flush()
+					time.Sleep(2 * time.Duration(idleMS) * time.Millisecond)
+				}
 				_, _ = io.WriteString(w, first)
 				w.(http.Flusher).Flush()
 				if mode == "eof" {
@@ -149,8 +174,13 @@ func TestStreamHandoff(t *testing.T) {
 			defer upstream.Close()
 			controller := httptest.NewServer(http.HandlerFunc(g.forward))
 			defer controller.Close()
-			r := wireRequest(t, attempt{URL: upstream.URL, Method: "POST",
-				Body: &bodyReference{ID: entry.id}, Stream: &streamOptions{Owner: entry.id, Format: "claude", Fixer: &stream.Config{FixEncoding: true, MaxFixSize: 1024}}}, "")
+			r := wireRequest(t, attempt{
+				URL: upstream.URL, Method: "POST", Body: &bodyReference{ID: entry.id},
+				Stream: &streamOptions{
+					Owner: entry.id, IdleTimeoutMS: idleMS, Format: "claude",
+					Fixer: &stream.Config{FixEncoding: true, MaxFixSize: 1024},
+				},
+			}, "")
 			req, _ := http.NewRequestWithContext(ctx, "POST", controller.URL, r.Body)
 			req.Header = r.Header
 			req.ContentLength = r.ContentLength
@@ -173,8 +203,18 @@ func TestStreamHandoff(t *testing.T) {
 			}
 			if mode == "no space" {
 				read(429)
-			} else if mode != "direct" && read(200) != first {
-				t.Fatal("gate prefix")
+			} else if mode != "direct" && mode != "slow first byte" {
+				var prefix strings.Builder
+				for prefix.Len() < len(first) {
+					chunk := read(200)
+					if chunk == "" {
+						t.Fatal("empty gate prefix")
+					}
+					prefix.WriteString(chunk)
+				}
+				if prefix.String() != first {
+					t.Fatalf("gate prefix %q", prefix.String())
+				}
 			}
 			if mode == "eof" {
 				read(204)
@@ -233,7 +273,7 @@ func TestStreamHandoff(t *testing.T) {
 				t.Fatal("handoff did not consume references")
 			}
 			read(404)
-			if mode == "detached" {
+			if mode == "detached" || mode == "detached idle" {
 				res.Body.Close()
 				rpcTest(t, g.streams.detach, bodyReference{ID: id}, http.StatusNoContent)
 			}
@@ -248,7 +288,9 @@ func TestStreamHandoff(t *testing.T) {
 				}
 				return
 			}
-			close(sendTail)
+			if mode != "provider idle" && mode != "detached idle" && mode != "transport timeout" {
+				close(sendTail)
+			}
 			type observation struct {
 				data []byte
 				err  error
@@ -262,12 +304,28 @@ func TestStreamHandoff(t *testing.T) {
 				data, err := io.ReadAll(obs.Body)
 				metered <- observation{data, err}
 			}()
+			var prefix []byte
+			if mode == "slow client" {
+				// Consume the prefix, then block the next ordinary public write
+				// for longer than the provider deadline before resuming.
+				prefix = make([]byte, len(strings.TrimPrefix(first, "\xef\xbb\xbf")))
+				if _, err := io.ReadFull(res.Body, prefix); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(2 * time.Duration(idleMS) * time.Millisecond)
+			}
 			client, clientErr := io.ReadAll(res.Body)
+			client = append(prefix, client...)
 			result := <-metered
 			observed, obsErr := result.data, result.err
 			want := strings.TrimPrefix(first, "\xef\xbb\xbf")
 			switch mode {
-			case "upstream error":
+			case "provider idle", "detached idle":
+				if clientErr == nil || obsErr != nil || string(observed) != want || obs.Trailer.Get(transportError) != "streaming_idle" {
+					t.Fatalf("provider idle: client=%v metered=%q err=%v trailers=%v", clientErr, observed, obsErr, obs.Trailer)
+				}
+				return
+			case "upstream error", "transport timeout":
 				if clientErr == nil || obsErr == nil || string(client) != want || string(observed) != want {
 					t.Fatalf("upstream error lost %q %q %v %v", client, observed, clientErr, obsErr)
 				}

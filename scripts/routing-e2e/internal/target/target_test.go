@@ -1,4 +1,4 @@
-package e2e
+package target
 
 import "testing"
 
@@ -14,11 +14,11 @@ func TestCandidateChecks(t *testing.T) {
 		{"baseline", "local:old", false},
 		{"candidate", baseline, true},
 	} {
-		if got, err := candidateChecks(tc.target, tc.image); err != nil || got != tc.want {
+		if got, err := CandidateChecks(tc.target, tc.image); err != nil || got != tc.want {
 			t.Errorf("target %q image %q: got %v, %v", tc.target, tc.image, got, err)
 		}
 	}
-	if _, err := candidateChecks("typo", ""); err == nil {
+	if _, err := CandidateChecks("typo", ""); err == nil {
 		t.Fatal("invalid target accepted")
 	}
 }

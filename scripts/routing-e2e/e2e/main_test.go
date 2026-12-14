@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/ding113/claude-code-hub/scripts/routing-e2e/internal/cchapi"
+	"github.com/ding113/claude-code-hub/scripts/routing-e2e/internal/target"
 )
 
 var (
@@ -56,7 +57,7 @@ func TestMain(m *testing.M) {
 
 	appVersion := fetchAppVersion()
 	var err error
-	candidate, err = candidateChecks(os.Getenv("CCH_E2E_TARGET"), os.Getenv("CCH_E2E_IMAGE"))
+	candidate, err = target.CandidateChecks(os.Getenv("CCH_E2E_TARGET"), os.Getenv("CCH_E2E_IMAGE"))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
@@ -81,21 +82,6 @@ func fetchAppVersion() string {
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&body)
 	return body.Version
-}
-
-// Source builds may still report the previous release. Only relax
-// assertions for the known baseline image or an explicit baseline run.
-func candidateChecks(target, image string) (bool, error) {
-	switch target {
-	case "baseline":
-		return false, nil
-	case "candidate":
-		return true, nil
-	case "":
-		return image != "ghcr.io/ding113/claude-code-hub:v0.9.8", nil
-	default:
-		return false, fmt.Errorf("unknown CCH_E2E_TARGET %q", target)
-	}
 }
 
 func mustEnv(key string) string {
