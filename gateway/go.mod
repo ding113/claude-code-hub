@@ -3,7 +3,7 @@ module github.com/ding113/claude-code-hub/gateway
 go 1.27.5
 
 require (
-	github.com/CCH-HQ/llm-routing-core v0.2.0
+	github.com/CCH-HQ/llm-routing-core v0.3.0
 	github.com/andybalholm/brotli v1.3.0
 	github.com/klauspost/compress v1.20.5
 	golang.org/x/net v0.64.0
