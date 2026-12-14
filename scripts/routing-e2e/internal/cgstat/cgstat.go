@@ -138,9 +138,13 @@ func rssByComm(dir string) map[string]int64 {
 func Read(dir string) Sample {
 	stat := readKeyed(filepath.Join(dir, "memory.stat"))
 	cpu := readKeyed(filepath.Join(dir, "cpu.stat"))
+	kills, ok := readKeyed(filepath.Join(dir, "memory.events"))["oom_kill"]
+	if !ok {
+		kills = -1
+	}
 	return Sample{
 		Time:         time.Now(),
-		OOMKills:     readKeyed(filepath.Join(dir, "memory.events"))["oom_kill"],
+		OOMKills:     kills,
 		MemoryBytes:  readInt(filepath.Join(dir, "memory.current")),
 		AnonBytes:    stat["anon"],
 		FileBytes:    stat["file"],
@@ -161,7 +165,23 @@ func Summarize(dir string, samples []Sample) Summary {
 	var peakMem, peakAnon int64
 	var peakCPU float64
 	peakRSS := map[string]int64{}
+	// Counters restart at zero when Docker recreates the cgroup.
+	previous := samples[0].OOMKills
+	addKills := func(current int64) {
+		if current < 0 {
+			return
+		}
+		if previous < 0 {
+			previous = current
+		}
+		if current < previous {
+			previous = 0
+		}
+		s.OOMKillEvents += current - previous
+		previous = current
+	}
 	for i, sm := range samples {
+		addKills(sm.OOMKills)
 		for comm, rss := range sm.RSSByComm {
 			peakRSS[comm] = max(peakRSS[comm], rss)
 		}
@@ -185,7 +205,9 @@ func Summarize(dir string, samples []Sample) Summary {
 	s.PeakAnonMiB = float64(peakAnon) / mib
 	s.EndMemoryMiB = float64(last.MemoryBytes) / mib
 	s.CgroupPeakMiB = float64(readInt(filepath.Join(dir, "memory.peak"))) / mib
-	s.OOMKillEvents = max(0, readKeyed(filepath.Join(dir, "memory.events"))["oom_kill"]-first.OOMKills)
+	if current, ok := readKeyed(filepath.Join(dir, "memory.events"))["oom_kill"]; ok {
+		addKills(current)
+	}
 	s.MemoryMaxBytes = readInt(filepath.Join(dir, "memory.max"))
 	if len(peakRSS) > 0 {
 		s.PeakRSSMiBByComm = map[string]float64{}

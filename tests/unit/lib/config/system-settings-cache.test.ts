@@ -147,6 +147,19 @@ describe("SystemSettingsCache", () => {
     expect(loggerWarnMock).not.toHaveBeenCalled();
   });
 
+  test("isolates data and control pool refreshes on a cold cache", async () => {
+    const { getCachedSystemSettings } = await loadCache();
+    const { runWithDataDbScope } = await import("@/drizzle/db-scope");
+    const control = createSettings({ ipGeoLookupEnabled: true });
+    getSystemSettingsMock
+      .mockRejectedValueOnce(new Error("data unavailable"))
+      .mockResolvedValueOnce(control);
+    const dataRequest = runWithDataDbScope(getCachedSystemSettings);
+    const controlRequest = getCachedSystemSettings();
+    expect((await dataRequest).ipGeoLookupEnabled).toBe(false);
+    expect(await controlRequest).toBe(control);
+    expect(getSystemSettingsMock).toHaveBeenCalledTimes(2);
+  });
   test("coalesces concurrent refreshes without sharing an invalidated snapshot", async () => {
     const old = Promise.withResolvers<SystemSettings>();
     const fresh = createSettings({ id: 123, billingModelSource: "redirected" });
