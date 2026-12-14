@@ -20,6 +20,16 @@ import (
 	"github.com/ding113/claude-code-hub/scripts/routing-e2e/internal/cgstat"
 )
 
+// Keep the original directory open to prevent inode reuse during sampling.
+func sameGroup(group *os.File) bool {
+	initial, err := group.Stat()
+	if err != nil {
+		return false
+	}
+	current, err := os.Stat(group.Name())
+	return err == nil && os.SameFile(initial, current)
+}
+
 func main() {
 	container := flag.String("container", "", "container name or id")
 	interval := flag.Duration("interval", time.Second, "sampling interval")
@@ -38,6 +48,11 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	group, err := os.Open(dir)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer group.Close()
 	for _, name := range []string{"memory.current", "memory.stat", "cpu.stat", "pids.current", "memory.events", "memory.max", "cgroup.procs"} {
 		if _, err := os.ReadFile(filepath.Join(dir, name)); err != nil {
 			log.Fatalf("bench requires readable local cgroup v2 counters: %v", err)
@@ -62,6 +77,9 @@ func main() {
 	defer ticker.Stop()
 	for {
 		s := cgstat.Read(dir)
+		if !sameGroup(group) || s.OOMKills < 0 {
+			log.Fatal("incomplete measurement: container cgroup changed or counters unavailable")
+		}
 		samples = append(samples, s)
 		if sink != nil {
 			if err := sink.Encode(s); err != nil {
@@ -71,6 +89,9 @@ func main() {
 		select {
 		case <-ctx.Done():
 			summary := cgstat.Summarize(dir, samples)
+			if !sameGroup(group) {
+				log.Fatal("incomplete measurement: container cgroup changed")
+			}
 			data, err := json.MarshalIndent(summary, "", "  ")
 			if err != nil {
 				log.Fatal(err)
