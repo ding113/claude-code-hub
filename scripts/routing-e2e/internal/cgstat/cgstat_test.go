@@ -41,6 +41,9 @@ func TestReadAndSummarize(t *testing.T) {
 	if s.AvgCPUCores != 2 || s.PeakCPUCores != 2 || s.OOMKillEvents != 1 || s.MemoryMaxBytes != -1 || s.PeakPIDs != 42 {
 		t.Errorf("cpu/oom summary %+v", s)
 	}
+	if got := Summarize(dir, []Sample{{OOMKills: 4}, {OOMKills: 6}, {OOMKills: -1}, {OOMKills: 1}}).OOMKillEvents; got != 4 {
+		t.Fatal(got)
+	}
 	if empty := Summarize(dir, nil); empty.Samples != 0 {
 		t.Errorf("empty summary %+v", empty)
 	}
