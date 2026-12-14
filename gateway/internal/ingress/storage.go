@@ -259,10 +259,11 @@ func (s *Storage) Load(r *http.Request) (*Bytes, int64, error) {
 		}
 		return b, int64(len(b.Raw)), nil
 	}
-	if r.ContentLength > s.Compressed {
+	compressedLimit := min(s.Compressed, int64(math.MaxInt64-1))
+	if r.ContentLength > compressedLimit {
 		return nil, 0, ErrSize
 	}
-	src := &io.LimitedReader{R: r.Body, N: s.Compressed + 1}
+	src := &io.LimitedReader{R: r.Body, N: compressedLimit + 1}
 	var reader io.Reader
 	switch encoding {
 	case "gzip", "x-gzip":
@@ -286,7 +287,7 @@ func (s *Storage) Load(r *http.Request) (*Bytes, int64, error) {
 	case "deflate":
 		// Deflate can be zlib-wrapped or bare. Keep the compressed source
 		// rewindable for the latter, including chunked uploads.
-		compressed, err := s.read(src, s.Compressed, r.ContentLength)
+		compressed, err := s.read(src, compressedLimit, r.ContentLength)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -311,7 +312,7 @@ func (s *Storage) Load(r *http.Request) (*Bytes, int64, error) {
 		}
 		return nil, 0, decodeError(err, src)
 	}
-	return data, s.Compressed + 1 - src.N, nil
+	return data, compressedLimit + 1 - src.N, nil
 }
 
 func decodeError(err error, src *io.LimitedReader) error {

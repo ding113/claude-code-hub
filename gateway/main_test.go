@@ -311,8 +311,8 @@ func TestSupervisor(t *testing.T) {
 	}
 	_, port, _ := net.SplitHostPort(l.Addr().String())
 	t.Setenv("PORT", port)
-	if run([]string{"false"}) == nil {
-		t.Fatal("accepted address already in use")
+	if err := run([]string{"false"}); !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("expected address already in use, got %v", err)
 	}
 	_ = l.Close()
 	if run([]string{filepath.Join(t.TempDir(), "unavailable")}) == nil {

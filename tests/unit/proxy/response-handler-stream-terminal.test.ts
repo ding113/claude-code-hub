@@ -685,6 +685,14 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
   });
 
   it("caps a detached Replay drain at 60 seconds after the spool becomes inactive", async () => {
+    const key = Symbol.for("cch.detachedStreamBudget");
+    const state = globalThis as typeof globalThis & { [key]: DetachedStreamBudget | undefined };
+    const previous = state[key];
+    state[key] = new DetachedStreamBudget(() => ({
+      maxConcurrency: 1,
+      maxReservedBytes: 16 * 1024 ** 2,
+      meteringReserveBytes: 4 * 1024 ** 2,
+    }));
     vi.useFakeTimers();
     const previousReplayDetachedMs = process.env.REPLAY_MAX_DETACHED_MS;
     process.env.REPLAY_MAX_DETACHED_MS = "300000";
@@ -714,19 +722,16 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
       await vi.advanceTimersByTimeAsync(59_999);
       expect(responseController.signal.aborted).toBe(false);
 
+      const reserved = getDetachedStreamBudgetSnapshot().reservedBytes;
       mocks.replayTerminalState = true;
       mocks.replayInactive?.();
-      expect(getDetachedStreamBudgetSnapshot().activeByKind).toEqual({
-        loser: 0,
-        metering: 1,
-        replay: 1,
+      expect(responseController.signal.aborted).toBe(false);
+      expect(getDetachedStreamBudgetSnapshot()).toMatchObject({
+        activeStreams: 1,
+        reservedBytes: reserved,
       });
       mocks.replayTerminal?.();
-      expect(getDetachedStreamBudgetSnapshot().activeByKind).toEqual({
-        loser: 0,
-        metering: 1,
-        replay: 0,
-      });
+      expect(getDetachedStreamBudgetSnapshot().activeStreams).toBe(1);
       await vi.advanceTimersByTimeAsync(1);
 
       expect(responseController.signal.aborted).toBe(true);
@@ -737,6 +742,7 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
       await settleTasks();
       expect(getDetachedStreamBudgetSnapshot().activeStreams).toBe(0);
     } finally {
+      state[key] = previous;
       if (previousReplayDetachedMs === undefined) {
         delete process.env.REPLAY_MAX_DETACHED_MS;
       } else {

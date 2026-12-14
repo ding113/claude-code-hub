@@ -27,12 +27,31 @@ func wireRequest(t *testing.T, a attempt, body string) *http.Request {
 	return r
 }
 
+type closeCheckedBody struct{ io.ReadCloser }
+
+func (b *closeCheckedBody) Read(p []byte) (int, error) {
+	if b.ReadCloser == nil {
+		return 0, io.ErrClosedPipe
+	}
+	return b.ReadCloser.Read(p)
+}
+
+func (b *closeCheckedBody) Close() error {
+	if b.ReadCloser == nil {
+		return nil
+	}
+	err := b.ReadCloser.Close()
+	b.ReadCloser = nil
+	return err
+}
+
 func TestAttemptFraming(t *testing.T) {
 	g := &gateway{upstream: newTransportPool()}
 	const target = "https://example.invalid/v1/complete?x=1"
 	// Even after net/http closes the control upload on an early response,
 	// the final transport read must see EOF without touching that upload.
 	r := wireRequest(t, attempt{URL: target, Method: "POST", HTTP2: true}, "prompt")
+	r.Body = &closeCheckedBody{r.Body}
 	up, transport, err := g.prepare(r, &attempt{})
 	if err != nil || transport != g.upstream.http2 {
 		t.Fatal(err)
@@ -148,7 +167,7 @@ func TestTimeoutFromEnv(t *testing.T) {
 }
 
 func TestTimeoutAndTruncation(t *testing.T) {
-	t.Setenv("FETCH_HEADERS_TIMEOUT", "30")
+	t.Setenv("FETCH_HEADERS_TIMEOUT", "5000")
 	t.Setenv("FETCH_BODY_TIMEOUT", "30")
 	conn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/headers" {
@@ -161,11 +180,14 @@ func TestTimeoutAndTruncation(t *testing.T) {
 		}
 	}))
 	defer conn.Close()
-	g := &gateway{upstream: newTransportPool()}
-	controller := httptest.NewServer(http.HandlerFunc(g.forward))
-	defer controller.Close()
 	for _, path := range []string{"/headers", "/idle", "/cut"} {
 		t.Run(path, func(t *testing.T) {
+			if path == "/headers" {
+				t.Setenv("FETCH_HEADERS_TIMEOUT", "30")
+			}
+			g := &gateway{upstream: newTransportPool()}
+			controller := httptest.NewServer(http.HandlerFunc(g.forward))
+			defer controller.Close()
 			r := wireRequest(t, attempt{URL: conn.URL + path, Method: "GET"}, "")
 			req, _ := http.NewRequest("POST", controller.URL, r.Body)
 			req.Header = r.Header

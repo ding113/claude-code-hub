@@ -251,3 +251,21 @@ func TestComposeGeminiFields(t *testing.T) {
 		t.Errorf("wrong Gemini request: %s", wire)
 	}
 }
+
+func TestProjectionUsesArrayHistoryAndFallsBackForSurrogatePairs(t *testing.T) {
+	pad := strings.Repeat("x", maxProjectionBytes)
+	for _, tc := range []struct {
+		body string
+		want int
+	}{
+		{`"messages":{},"input":[{},{}]`, 2},
+		{`"messages":null,"input":false,"contents":[{},{},{}]`, 3},
+		{`"input":[{"role":"user","content":[{"type":"input_text","text":"\uD83D"},{"type":"input_text","text":"\uDE00"}]}]`, -1},
+	} {
+		entry := storeFixture(t, &gateway{}, `{"extra":"`+pad+`",`+tc.body+`}`)
+		got := entry.inspect(inspectionRequest{Format: "response"})
+		if tc.want < 0 && got.Message != nil || tc.want >= 0 && (got.Message == nil || got.MessagesLength != tc.want) {
+			t.Fatalf("unexpected projection for %s", tc.body)
+		}
+	}
+}

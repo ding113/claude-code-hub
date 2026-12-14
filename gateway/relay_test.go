@@ -203,8 +203,18 @@ func TestStreamHandoff(t *testing.T) {
 			}
 			if mode == "no space" {
 				read(429)
-			} else if mode != "direct" && mode != "slow first byte" && read(200) != first {
-				t.Fatal("gate prefix")
+			} else if mode != "direct" && mode != "slow first byte" {
+				var prefix strings.Builder
+				for prefix.Len() < len(first) {
+					chunk := read(200)
+					if chunk == "" {
+						t.Fatal("empty gate prefix")
+					}
+					prefix.WriteString(chunk)
+				}
+				if prefix.String() != first {
+					t.Fatalf("gate prefix %q", prefix.String())
+				}
 			}
 			if mode == "eof" {
 				read(204)

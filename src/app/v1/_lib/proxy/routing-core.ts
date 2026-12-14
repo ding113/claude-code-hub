@@ -101,7 +101,11 @@ export async function originalBody(id: string, signal?: AbortSignal | null) {
   const reply = await callRoutingCore("/body", { id }, signal);
   try {
     if (reply.statusCode !== 200) throw new Error("Routing body is no longer available");
-    return await loadStoredBody(reply, Number(reply.headers["content-length"]), signal);
+    const loaded = await loadStoredBody(reply, Number(reply.headers["content-length"]), signal);
+    loaded.originalByteLength = Number(
+      reply.headers["x-cch-wire-bytes"] ?? loaded.originalByteLength
+    );
+    return loaded;
   } finally {
     // Admission may fail before an iterator is attached. Close the private
     // request in that case so a blocked Go writer releases the body reference.

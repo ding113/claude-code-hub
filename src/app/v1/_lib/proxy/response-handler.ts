@@ -4572,6 +4572,7 @@ export class ProxyResponseHandler {
     let shadowGateObserver: ReturnType<typeof createShadowGateObserver> | null = null;
     let replaySpool: ReturnType<typeof createReplaySpoolIfOwner> = null;
     let downgradeDetachedReplay = () => {};
+    let releaseDowngradedReplay = () => {};
 
     // 提升 idleTimeoutId 到外部作用域，以便客户端断开时能清除
     let idleTimeoutId: NodeJS.Timeout | null = null;
@@ -4754,7 +4755,20 @@ export class ProxyResponseHandler {
         providerId: provider.id,
         messageId: messageContext.id,
       });
-      acquireMeteringDrain();
+      // The replay lease already includes the meter. Keep that single slot
+      // and the full reservation until both spool cleanup and reading finish.
+      clientAbortDrainMode = "metering";
+      const lease = clientAbortReplayLease;
+      clientAbortReplayLease = null;
+      if (lease && responsePump) {
+        const teardown = responsePump.teardown;
+        releaseDowngradedReplay = () => {
+          void teardown.finally(() => lease.release());
+        };
+      } else {
+        lease?.release();
+        acquireMeteringDrain();
+      }
     };
     const meteringEndsDetachedDrain = (
       metering: ReturnType<ClientAbortMeteringObserver["observe"]> | undefined
@@ -5392,6 +5406,7 @@ export class ProxyResponseHandler {
       onInactive: capInactiveReplayDrainWindow,
       onTerminal: () => {
         releaseDetachedReplayLease();
+        releaseDowngradedReplay();
       },
     });
     if (replaySpool) {

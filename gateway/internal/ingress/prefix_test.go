@@ -18,6 +18,7 @@ func TestPrefixPreservesChunksAcrossSpill(t *testing.T) {
 	}
 	t.Setenv("STREAM_GATE_GLOBAL_PREBUFFER_BYTE_CAP", "131072")
 	s := &Storage{Limits: FromEnv()}
+	s.Spill = 1 << 20
 	s.Directory = t.TempDir()
 	if s.Prebuffer != 128<<10 {
 		t.Fatal(s.Prebuffer)

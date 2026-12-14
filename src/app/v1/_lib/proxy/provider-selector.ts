@@ -1533,7 +1533,9 @@ export class ProxyProviderResolver {
     // Keep native Windows/Node-only development on the same manual policy.
     // A configured gateway failure must never make a second routing choice.
     let selected: Provider;
-    if (routingSocket()) {
+    // Legacy batch edits could store negative weights. Preserve the original
+    // cumulative selection for these tiers, including a zero sum.
+    if (routingSocket() && !topPriorityProviders.some((p) => p.weight < 0)) {
       const id = await routingResult<number>("/rank", eligible, signal);
       const provider = topPriorityProviders.find((item) => item.id === id);
       if (!provider) throw new Error("Routing core selected an ineligible provider");

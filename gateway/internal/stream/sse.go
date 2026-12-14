@@ -130,10 +130,10 @@ func dataLine(line []byte) []byte {
 // A Responses upstream may interleave empty chat initialization frames.
 // Only remove those frames and the immediately following blank separator.
 // Content, finish reasons and usage must all reach the client.
-func filterInert(data []byte) ([]byte, bool) {
+func (f *Fixer) filterInert(data []byte) ([]byte, bool) {
 	decoded := decodeLossy(data)
 	e := edits{src: decoded}
-	skipBlank := false
+	skipBlank := f.skipBlank
 	for start := 0; start < len(decoded); {
 		line, _, lf := bytes.Cut(decoded[start:], []byte("\n"))
 		end := start + len(line)
@@ -151,10 +151,34 @@ func filterInert(data []byte) ([]byte, bool) {
 		}
 		start = end
 	}
+	f.skipBlank = skipBlank
 	if e.out == nil {
 		return data, false
 	}
 	return e.result()
+}
+
+// Check only names for ambiguous surrogate decoding. An unrelated string
+// value cannot make two distinct member names collide.
+func validMemberNames(data []byte) bool {
+	for i := 0; i < len(data); i++ {
+		if data[i] != '"' {
+			continue
+		}
+		start := i
+		for i++; i < len(data) && data[i] != '"'; i++ {
+			if data[i] == '\\' {
+				i++
+			}
+		}
+		if i >= len(data) {
+			return false
+		}
+		if rest := bytes.TrimLeft(data[i+1:], " \t\r\n"); len(rest) > 0 && rest[0] == ':' && !jsontext.Value(data[start:i+1]).IsValid() {
+			return false
+		}
+	}
+	return true
 }
 
 func isInert(payload []byte) bool {
@@ -167,7 +191,7 @@ func isInert(payload []byte) bool {
 	}
 	// Different unpaired surrogate escapes can both decode to U+FFFD.
 	// Don't let a later empty key erase content under a different name.
-	if index.Duplicate() && !jsontext.Value(payload).IsValid(jsontext.AllowDuplicateNames(true)) {
+	if index.Duplicate() && !validMemberNames(payload) {
 		return false
 	}
 	root := jsondoc.NewIndexed(payload, index).Root()

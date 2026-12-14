@@ -7,6 +7,7 @@ import (
 	"compress/zlib"
 	"errors"
 	"io"
+	"math"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -207,5 +208,21 @@ func TestUploadMemoryBudget(t *testing.T) {
 		if _, err := s.read(r, 1024, -1); err == nil || s.uploads.Load() != 0 {
 			t.Fatalf("failed upload: %v, held=%d", err, s.uploads.Load())
 		}
+	}
+}
+
+func TestCompressedLimitDoesNotOverflow(t *testing.T) {
+	raw := []byte("{}")
+	data := compressed(t, "gzip", raw)
+	s := Storage{Limits: Limits{Compressed: math.MaxInt64, Decoded: 64}}
+	r := httptest.NewRequest("POST", "/", bytes.NewReader(data))
+	r.Header.Set("Content-Encoding", "gzip")
+	body, n, err := s.Load(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer body.Close()
+	if n != int64(len(data)) || !bytes.Equal(body.Raw, raw) {
+		t.Fatal(n)
 	}
 }

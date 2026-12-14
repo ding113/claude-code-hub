@@ -61,6 +61,7 @@ const server = createServer(async (req, res) => {
     res.writeHead(200, { "content-length": 8 * 1024 * 1024 });
     res.write(Buffer.alloc(256 * 1024));
   } else if (req.url === "/body") {
+    res.setHeader("x-cch-wire-bytes", "37");
     res.end(JSON.stringify(original));
   } else if (req.url === "/read") {
     if (data.id === "blocked") {
@@ -144,6 +145,15 @@ describe("routing control socket", () => {
     }
   });
 
+  it("keeps the compressed wire size separate from the decoded allocation", async () => {
+    const loaded = await originalBody("body");
+    try {
+      expect(loaded.originalByteLength).toBe(37);
+      expect(loaded.buffer.byteLength).toBe(Buffer.byteLength(JSON.stringify(original)));
+    } finally {
+      loaded.lease.release();
+    }
+  });
   it("only elides paths that the session writer always redacts", () => {
     for (const path of REDACTED_SNAPSHOT_PATHS) {
       const nested = (text: string) =>
