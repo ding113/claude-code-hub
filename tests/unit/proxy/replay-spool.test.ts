@@ -464,6 +464,24 @@ describe("ReplaySpool：续租丢失 halt", () => {
 });
 
 describe("ReplaySpool：超尺寸自失效", () => {
+  it("counts the attached prefix against a smaller detached payload limit", async () => {
+    const spool = makeSpool();
+    spool.observe(encoder.encode("01234567"));
+    expect(spool.limitDetachedPayload(7)).toBe(false);
+    expect(spool.limitDetachedPayload(12)).toBe(true);
+    spool.observe(encoder.encode("abcd"));
+    expect(spool.isTerminal).toBe(false);
+    spool.observe(encoder.encode("e"));
+    await drainWriteChain(spool);
+    expect(spool.isTerminal).toBe(true);
+    expect(storeControl.store.abortOwned).toHaveBeenCalledWith(
+      identity.replayId,
+      "owner-token",
+      expect.objectContaining({ abortReason: "payload_too_large" })
+    );
+    expect(storeControl.store.persistCompleted).not.toHaveBeenCalled();
+  });
+
   it("超过 REPLAY_MAX_PAYLOAD_BYTES 停止 spool、删除已写条目并释放租约", async () => {
     envControl.maxPayloadBytes = 16;
     const spool = makeSpool();

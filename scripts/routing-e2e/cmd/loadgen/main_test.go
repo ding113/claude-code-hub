@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -41,5 +42,12 @@ func TestWriteWorldKeepsKeyPrivate(t *testing.T) {
 	entries, err := os.ReadDir(dir)
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("unexpected temporary files: %v, %v", entries, err)
+	}
+}
+
+func TestRunTagIsUniqueForRepeatedLabels(t *testing.T) {
+	a, b := uniqueRunTag("repeat"), uniqueRunTag("repeat")
+	if !strings.HasPrefix(a, "repeat-") || !strings.HasPrefix(b, "repeat-") || a == b {
+		t.Fatalf("unexpected run tags: %s and %s", a, b)
 	}
 }

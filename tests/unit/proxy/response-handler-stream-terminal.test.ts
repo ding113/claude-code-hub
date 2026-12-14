@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ProxyResponseHandler } from "@/app/v1/_lib/proxy/response-handler";
 import {
   acquireDetachedStreamLease,
+  DetachedStreamBudget,
   getDetachedStreamBudgetSnapshot,
 } from "@/app/v1/_lib/proxy/detached-stream-budget";
 import { gateResponse } from "@/app/v1/_lib/proxy/routing-core";
@@ -24,6 +25,7 @@ const mocks = vi.hoisted(() => ({
   tasks: Array.from<Promise<void>>([]),
   trackerEnd: vi.fn(),
   replayObserve: vi.fn(),
+  replayLimit: vi.fn((_bytes: number) => true),
   replayComplete: vi.fn(async () => {}),
   replayAbort: vi.fn(async () => {}),
   replayInactive: null as (() => void) | null,
@@ -86,6 +88,7 @@ vi.mock("@/app/v1/_lib/proxy/replay/replay-spool", () => ({
         return mocks.replayTerminalState;
       },
       observe: mocks.replayObserve,
+      limitDetachedPayload: mocks.replayLimit,
     };
   },
   releaseReplayOwnership: vi.fn(),
@@ -533,7 +536,17 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
     expect(getDetachedStreamBudgetSnapshot().activeStreams).toBe(0);
   });
 
-  it("keeps final usage after a long pause within the default detached Replay window", async () => {
+  it.each([1, 5])("keeps final usage after a long pause with %i worker(s)", async (workers) => {
+    const key = Symbol.for("cch.detachedStreamBudget");
+    const state = globalThis as typeof globalThis & { [key]: DetachedStreamBudget | undefined };
+    const previous = state[key];
+    const maxReservedBytes = Math.floor((64 * 1024 * 1024) / workers);
+    const meteringReserveBytes = Math.floor((16 * 1024 * 1024) / workers);
+    state[key] = new DetachedStreamBudget(() => ({
+      maxConcurrency: 12,
+      maxReservedBytes,
+      meteringReserveBytes,
+    }));
     vi.useFakeTimers();
     vi.stubEnv("REPLAY_MAX_DETACHED_MS", undefined);
     try {
@@ -560,6 +573,16 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
 
       await vi.advanceTimersByTimeAsync(70_000);
       expect(responseController.signal.aborted).toBe(false);
+      const budget = getDetachedStreamBudgetSnapshot();
+      expect(budget.activeByKind.replay).toBe(1);
+      expect(budget.reservedBytes).toBeLessThanOrEqual(maxReservedBytes - meteringReserveBytes);
+      if (workers === 5) {
+        const limit = mocks.replayLimit.mock.calls[0]?.[0];
+        expect(limit).toBeGreaterThan(64 * 1024);
+        expect(limit).toBeLessThan(8 * 1024 * 1024);
+      } else {
+        expect(mocks.replayLimit).not.toHaveBeenCalled();
+      }
       upstream.enqueue(
         encoder.encode(
           'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":42}}\n\n' +
@@ -579,6 +602,7 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
       expect(getDetachedStreamBudgetSnapshot().activeStreams).toBe(0);
       expect(releaseAgent).toHaveBeenCalledOnce();
     } finally {
+      state[key] = previous;
       vi.unstubAllEnvs();
       vi.useRealTimers();
     }

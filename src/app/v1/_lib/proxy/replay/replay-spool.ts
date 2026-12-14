@@ -67,6 +67,7 @@ export class ReplaySpool {
   private pendingBytes = 0;
   private queuedWriteBytes = 0;
   private totalBytes = 0;
+  private detachedPayloadLimit = Number.POSITIVE_INFINITY;
   private chunkCount = 0;
   private disabled = false;
   private terminal = false;
@@ -93,13 +94,20 @@ export class ReplaySpool {
     return this.terminal || this.disabled;
   }
 
+  /** The attached prefix also has to fit when this replay is persisted. */
+  limitDetachedPayload(bytes: number): boolean {
+    if (this.totalBytes > bytes || this.isTerminal) return false;
+    this.detachedPayloadLimit = Math.min(this.detachedPayloadLimit, bytes);
+    return true;
+  }
+
   /** 流热路径同步观察：累积并调度冲刷。 */
   observe(chunk: Uint8Array): void {
     if (this.disabled || this.terminal || chunk.byteLength === 0) return;
     try {
       this.totalBytes += chunk.byteLength;
       const env = getEnvConfig();
-      if (this.totalBytes > env.REPLAY_MAX_PAYLOAD_BYTES) {
+      if (this.totalBytes > Math.min(env.REPLAY_MAX_PAYLOAD_BYTES, this.detachedPayloadLimit)) {
         this.disable("payload_too_large");
         return;
       }

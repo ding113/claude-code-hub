@@ -79,6 +79,7 @@ import { nodeStreamToWebStreamSafe } from "./node-stream-to-web";
 import {
   abortReplayOwnership,
   createReplaySpoolIfOwner,
+  type ReplaySpool,
   releaseReplayOwnership,
 } from "./replay/replay-spool";
 import { isJsonResponseContentType, isMalformedJsonResponseBody } from "./response-content-type";
@@ -101,6 +102,7 @@ import {
 const CLIENT_ABORT_DRAIN_MAX_MS = 60_000;
 const CLIENT_ABORT_DRAIN_FIXED_OVERHEAD_BYTES = 3 * 1024 * 1024;
 const REPLAY_DRAIN_FIXED_OVERHEAD_BYTES = 5 * 1024 * 1024;
+const REPLAY_RECONSTRUCTION_FACTOR = 3;
 const GEMINI_STREAM_TRANSFORM_MAX_BUFFER_CHARACTERS = 1024 * 1024;
 const STREAM_STATS_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
 const STREAM_STATS_HEAD_BYTES = 1024 * 1024;
@@ -164,12 +166,26 @@ function acquireMeteringLease(observer: ClientAbortMeteringObserver) {
   return observer.limitInFlightFrameBytes(available) ? acquire() : initial;
 }
 
-function resolveReplayMeteringReservationBytes(observer: ClientAbortMeteringObserver): number {
-  return (
-    resolveReplayDrainReservationBytes() +
-    CLIENT_ABORT_METER_MAX_RETAINED_BYTES +
-    observer.maxInFlightFrameBytes
+function acquireReplayLease(observer: ClientAbortMeteringObserver, spool: ReplaySpool) {
+  const meterBytes = CLIENT_ABORT_METER_MAX_RETAINED_BYTES + observer.maxInFlightFrameBytes;
+  const full = resolveReplayDrainReservationBytes() + meterBytes;
+  const initial = acquireDetachedStreamLease("replay", full);
+  if (initial.acquired || initial.reason === "concurrency_exhausted") return initial;
+
+  // The cluster splits the detached budget across workers. Even an empty
+  // worker may be unable to fund the configured maximum replay. Bound the
+  // payload itself in that case, leaving room for a downgrade to metering.
+  const { limits } = getDetachedStreamBudgetSnapshot();
+  const ceiling = limits.maxReservedBytes - limits.meteringReserveBytes;
+  if (full <= ceiling) return initial;
+  const available = Math.min(
+    ceiling,
+    limits.maxReservedBytes - CLIENT_ABORT_DRAIN_FIXED_OVERHEAD_BYTES - meterBytes
   );
+  const overhead = REPLAY_DRAIN_FIXED_OVERHEAD_BYTES + meterBytes;
+  const payload = Math.floor((available - overhead) / REPLAY_RECONSTRUCTION_FACTOR);
+  if (payload < 64 * 1024 || !spool.limitDetachedPayload(payload)) return initial;
+  return acquireDetachedStreamLease("replay", overhead + payload * REPLAY_RECONSTRUCTION_FACTOR);
 }
 
 function getSessionRequestOwnerKeyId(session: ProxySession): number | undefined {
@@ -189,7 +205,7 @@ export function resolveReplayDrainReservationBytes(
   // ReplaySpool keeps bounded write-back state, then terminal persistence reads
   // the Redis chunks and joins one payload string. Reserve the payload three
   // times for chunk strings, the joined string, and UTF-16 expansion.
-  return REPLAY_DRAIN_FIXED_OVERHEAD_BYTES + payloadBytes * 3;
+  return REPLAY_DRAIN_FIXED_OVERHEAD_BYTES + payloadBytes * REPLAY_RECONSTRUCTION_FACTOR;
 }
 
 type BoundedStreamTextSnapshot = {
@@ -4771,10 +4787,7 @@ export class ProxyResponseHandler {
         return;
       }
       if (activeReplaySpool) {
-        const replayAdmission = acquireDetachedStreamLease(
-          "replay",
-          resolveReplayMeteringReservationBytes(clientAbortMeter)
-        );
+        const replayAdmission = acquireReplayLease(clientAbortMeter, activeReplaySpool);
         if (replayAdmission.acquired) {
           clientAbortDrainMode = "replay";
           clientAbortReplayLease = replayAdmission.lease;

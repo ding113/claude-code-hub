@@ -9,6 +9,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -111,7 +112,7 @@ func run(args []string) {
 	inTok := fs.Int("in", 1000, "upstream input tokens reported")
 	outTok := fs.Int("out", 200, "upstream output tokens reported")
 	timeout := fs.Duration("timeout", 10*time.Minute, "per-request timeout")
-	tag := fs.String("tag", "", "run tag added to the User-Agent (default: <name>-<start time>)")
+	tag := fs.String("tag", "", "User-Agent tag prefix (default: <name>-<start time>)")
 	_ = fs.Parse(args)
 
 	var w World
@@ -135,7 +136,7 @@ func run(args []string) {
 	if *tag == "" {
 		*tag = *name + "-" + started.Format("20060102T150405")
 	}
-	cfg.RunTag = *tag
+	cfg.RunTag = uniqueRunTag(*tag)
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 	log.Printf("load %s: c=%d d=%s stream=%v body=%dB upstream=%s", *name, cfg.Concurrency, cfg.Duration, cfg.Stream, cfg.BodyBytes, mock.FormatDirective(cfg.Upstream))
@@ -154,6 +155,12 @@ func run(args []string) {
 	}
 	fmt.Println(string(out))
 	log.Printf("result -> %s", file)
+}
+
+// The same test key and tag can be reused across benchmark runs. Accounting
+// matches the full User-Agent, so each run needs its own suffix.
+func uniqueRunTag(prefix string) string {
+	return prefix + "-" + rand.Text()
 }
 
 func sanitize(s string) string {
