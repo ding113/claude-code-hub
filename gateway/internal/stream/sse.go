@@ -127,38 +127,48 @@ func dataLine(line []byte) []byte {
 	return bytes.TrimPrefix(line[len(dataPrefix):], []byte(" "))
 }
 
-// A Responses upstream may interleave empty chat initialization frames.
-// Only remove those frames and the immediately following blank separator.
-// Content, finish reasons and usage must all reach the client.
+// Hold a potential single-line inert frame until the separator arrives.
+// Another field makes it a compound event and all its bytes must survive.
 func (f *Fixer) filterInert(data []byte) ([]byte, bool) {
-	decoded := decodeLossy(data)
-	e := edits{src: decoded}
-	skipBlank := f.skipBlank
-	for start := 0; start < len(decoded); {
-		line, _, lf := bytes.Cut(decoded[start:], []byte("\n"))
+	if len(f.heldInert) > 0 {
+		data = append(f.heldInert, data...)
+		f.heldInert = nil
+	}
+	e := edits{src: data}
+	filtered := false
+	for start := 0; start < len(data); {
+		line, _, lf := bytes.Cut(data[start:], []byte("\n"))
 		end := start + len(line)
 		if lf {
 			end++
 		}
-		switch {
-		case len(line) == 0 || bytes.Equal(line, []byte("\r")):
-			if skipBlank && !f.frameStarted {
-				e.replace(start, end)
+		if len(line) == 0 || bytes.Equal(line, []byte("\r")) {
+			f.frameStarted = false
+		} else {
+			if !f.frameStarted && (bytes.Contains(line, []byte("chat.completion.chunk")) || bytes.Contains(line, []byte("\\u"))) && isInert(dataLine(line)) {
+				tail := data[end:]
+				if len(tail) == 0 {
+					f.heldInert = bytes.Clone(data[start:])
+					e.replace(start, end)
+					break
+				}
+				if tail[0] == '\n' || bytes.HasPrefix(tail, []byte("\r\n")) {
+					end++
+					if tail[0] == '\r' {
+						end++
+					}
+					e.replace(start, end)
+					filtered = true
+					start = end
+					continue
+				}
 			}
-			f.frameStarted, skipBlank = false, false
-		case (bytes.Contains(line, []byte("chat.completion.chunk")) || bytes.Contains(line, []byte("\\u"))) && isInert(dataLine(line)):
-			e.replace(start, end)
-			skipBlank = true
-		default:
 			f.frameStarted = true
 		}
 		start = end
 	}
-	f.skipBlank = skipBlank
-	if e.out == nil {
-		return data, false
-	}
-	return e.result()
+	out, _ := e.result()
+	return out, filtered
 }
 
 // Check only names for ambiguous surrogate decoding. An unrelated string

@@ -261,3 +261,30 @@ func TestZstdOutputLimitAboveUploadBudget(t *testing.T) {
 		t.Error("leaked workspace")
 	}
 }
+
+func TestConcatenatedZstdWindows(t *testing.T) {
+	frame := []byte{0x28, 0xb5, 0x2f, 0xfd, 0, 0, 9, 0, 0, '{'}
+	data := append([]byte(nil), frame...)
+	frame[5], frame[9] = 0x70, '}'
+	data = append(data, frame...)
+	s := Storage{Limits: Limits{Compressed: 100, Decoded: 100 << 20}}
+	load := func() error {
+		r := httptest.NewRequest("POST", "/", bytes.NewReader(data))
+		r.Header.Set("Content-Encoding", "zstd")
+		b, _, err := s.Load(r)
+		if b != nil {
+			defer b.Close()
+			if string(b.Raw) != "{}" {
+				t.Fatal("wrong response")
+			}
+		}
+		return err
+	}
+	if err := load(); err != nil {
+		t.Fatal(err)
+	}
+	s.UploadBuffer = 16 << 20
+	if err := load(); err != ErrStorage {
+		t.Fatal(err)
+	}
+}

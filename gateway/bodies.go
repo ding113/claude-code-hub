@@ -230,7 +230,7 @@ func (b *requestBody) inspect(input inspectionRequest) inspection {
 
 	// JS joins segments before UTF-8 encoding and preserves unpaired
 	// surrogates in structured fingerprints. Keep that path for all formats.
-	for _, field := range []string{"messages", "contents", "input", "system"} {
+	for _, field := range []string{"messages", "contents", "input", "system", "instructions", "systemInstruction", "system_instruction", "tools"} {
 		if hasSurrogateEscape(root.Get(field).Raw()) {
 			return out
 		}

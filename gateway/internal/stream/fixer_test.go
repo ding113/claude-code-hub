@@ -195,9 +195,9 @@ func TestAudit(t *testing.T) {
 	}
 	first := "\xef\xbb\xbfdata:{\"key\":\r\n"
 	second := "data: x\x00\n"
-	got, f := run(t, &config, "response", first, second, inert)
-	// The first two data fields still need the final frame separator.
-	if got != "data: {\"key\":null}\ndata: x\n\n" {
+	got, f := run(t, &config, "response", first, second, inert, inert)
+	// Preserve all data lines in a compound event.
+	if got != "data: {\"key\":null}\ndata: x\n"+inert {
 		t.Fatal(got)
 	}
 	raw, err := json.Marshal(f.Audit())
@@ -220,7 +220,7 @@ func TestAudit(t *testing.T) {
 		{"sse", true, "filtered_inert_chat_completion_chunk"},
 		{"json", true, ""},
 	}
-	if audit.Type != "response_fixer" || audit.Scope != "response" || !audit.Hit || audit.TotalBytesProcessed != len(first+second+inert) || audit.ProcessingTimeMs < 0 || !reflect.DeepEqual(audit.FixersApplied, want) {
+	if audit.Type != "response_fixer" || audit.Scope != "response" || !audit.Hit || audit.TotalBytesProcessed != len(first+second+inert+inert) || audit.ProcessingTimeMs < 0 || !reflect.DeepEqual(audit.FixersApplied, want) {
 		t.Fatalf("unexpected audit: %s", raw)
 	}
 }
@@ -306,10 +306,14 @@ func TestKeepEventSeparator(t *testing.T) {
 	if got, _ := run(t, &defaults, "response", inert[:len(inert)-1], "\n"+escaped); got != "" {
 		t.Fatal(got)
 	}
+	compound := escaped[:len(escaped)-1] + "data: hello\n\n"
+	if got, _ := run(t, &defaults, "response", escaped[:len(escaped)-1], "data: hello\n\n"); got != compound {
+		t.Fatal(got)
+	}
 	const after = "data: {\"type\":\"response.completed\"}\n\n"
 	const input = "event: chat\n" + inert + after
 	for _, cut := range []int{0, len("event: chat\n"), len("event: chat\n") + len(inert) - 1} {
-		if got, _ := run(t, &defaults, "response", input[:cut], input[cut:]); got != "event: chat\n\n"+after {
+		if got, _ := run(t, &defaults, "response", input[:cut], input[cut:]); got != input {
 			t.Errorf("cut %d: %q", cut, got)
 		}
 	}

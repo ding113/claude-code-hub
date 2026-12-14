@@ -2,7 +2,6 @@
 package ingress
 
 import (
-	"bufio"
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
@@ -316,38 +315,25 @@ func (s *Storage) Load(r *http.Request) (*Bytes, int64, error) {
 	case "br":
 		reader = brotli.NewReader(src)
 	case "zstd":
-		// Bound the decoder to the admitted window across all frames. Read
-		// only the header, including for short or chunked inputs. Keep an
-		// 8 MiB floor for concatenated frames from standard streaming writers.
-		buffered := bufio.NewReader(src)
-		var header zstd.Header
-		for n := 4; ; n++ {
-			p, err := buffered.Peek(n)
-			if err != nil {
-				return nil, 0, decodeError(err, src)
-			}
-			err = header.Decode(p)
-			if err == nil {
-				break
-			}
-			if err != io.ErrUnexpectedEOF || n >= zstd.HeaderMaxSize {
-				return nil, 0, decodeError(err, src)
-			}
+		// Inspect all frame headers before building one streaming decoder.
+		// Keep the compressed representation under the normal spool quota.
+		compressed, err := s.read(src, compressedLimit, r.ContentLength)
+		if err != nil {
+			return nil, 0, err
 		}
-		window := header.WindowSize
-		if header.SingleSegment {
-			window = header.FrameContentSize
+		defer compressed.Close()
+		window, err := zstdHistory(compressed.Raw)
+		if err != nil {
+			return nil, 0, err
 		}
-		if window > uint64(zstdWindow) {
+		if window > uint64(max(s.Decoded, 8<<20)) {
 			return nil, 0, ErrSize
 		}
-		zstdWindow = max(int64(window), min(zstdWindow, 8<<20))
-		if !reserveBytes(&s.uploads, zstdWindow, s.uploadBudget()) {
+		if window > uint64(zstdWindow) || !reserveBytes(&s.uploads, int64(window), s.uploadBudget()) {
 			return nil, 0, ErrStorage
 		}
-		defer s.uploads.Add(-zstdWindow)
-		// s.read separately enforces the configured output limit.
-		z, err := zstd.NewReader(buffered, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true), zstd.WithDecoderMaxMemory(uint64(zstdWindow)))
+		defer s.uploads.Add(-int64(window))
+		z, err := zstd.NewReader(bytes.NewReader(compressed.Raw), zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true), zstd.WithDecoderMaxMemory(window))
 		if err != nil {
 			return nil, 0, decodeError(err, src)
 		}
@@ -393,4 +379,57 @@ func decodeError(err error, src *io.LimitedReader) error {
 		return ErrStorage
 	}
 	return ErrEncoding
+}
+
+// zstdHistory skips block payloads without decompressing them. A decoder
+// retains its largest history window across concatenated frames.
+func zstdHistory(raw []byte) (uint64, error) {
+	window := uint64(zstd.MinWindowSize)
+	for len(raw) > 0 {
+		var h zstd.Header
+		if h.Decode(raw) != nil {
+			return 0, ErrEncoding
+		}
+		raw = raw[h.HeaderSize:]
+		if h.Skippable {
+			if uint64(h.SkippableSize) > uint64(len(raw)) {
+				return 0, ErrEncoding
+			}
+			raw = raw[h.SkippableSize:]
+			continue
+		}
+		if h.SingleSegment {
+			window = max(window, h.FrameContentSize)
+		} else {
+			window = max(window, h.WindowSize)
+		}
+		for {
+			if len(raw) < 3 {
+				return 0, ErrEncoding
+			}
+			block := int(raw[0]) | int(raw[1])<<8 | int(raw[2])<<16
+			raw = raw[3:]
+			size := block >> 3
+			switch (block >> 1) & 3 {
+			case 1:
+				size = 1 // RLE stores one byte.
+			case 3:
+				return 0, ErrEncoding
+			}
+			if size > len(raw) {
+				return 0, ErrEncoding
+			}
+			raw = raw[size:]
+			if block&1 != 0 {
+				break
+			}
+		}
+		if h.HasCheckSum {
+			if len(raw) < 4 {
+				return 0, ErrEncoding
+			}
+			raw = raw[4:]
+		}
+	}
+	return window, nil
 }
