@@ -102,6 +102,7 @@ import { type DiscoveryAction, DiscoveryCoordinator } from "./discovery-coordina
 import { startDiscoveryLeaseHeartbeat } from "./discovery-lease-heartbeat";
 import { type DiscoveryProtocol, DiscoveryValidityParser } from "./discovery-validity";
 import { isStandardProxyEndpointPath } from "./endpoint-family-catalog";
+import { normalizeEndpointPath, V1_ENDPOINT_PATHS } from "./endpoint-paths";
 import { resolveEndpointPolicy, shouldEnforceStrictEndpointPoolPolicy } from "./endpoint-policy";
 import {
   ALL_PROVIDERS_UNAVAILABLE_MESSAGE,
@@ -143,6 +144,7 @@ import { isJsonResponseContentType, isMalformedJsonResponseBody } from "./respon
 import { getStreamFixerConfig } from "./response-fixer";
 import {
   finalizeHedgeLoserBilling,
+  getRequestedCodexServiceTier,
   isCodexResponsesStreamRequest,
   shouldForceCodexResponsesStreamHandling,
 } from "./response-handler";
@@ -672,6 +674,25 @@ type StreamingHedgeAttempt = {
     groupCostMultiplier: number;
   } | null;
 };
+
+function captureLoserBillingContext(
+  session: ProxySession,
+  provider: Provider
+): NonNullable<StreamingHedgeAttempt["billingSnapshot"]> {
+  // Legacy hedging can pick a winner before the first request finishes its
+  // final filters. Keep the initial attempt's own tier until billing drains it.
+  const initialAttempt = session.codexAttempt;
+  const initialTier = getRequestedCodexServiceTier(session, provider);
+  return {
+    originalModel: session.getOriginalModel(),
+    redirectedModel: session.getCurrentModel(),
+    get requestedServiceTier() {
+      return initialAttempt ? initialAttempt.serviceTier : initialTier;
+    },
+    context1mApplied: session.getContext1mApplied(),
+    groupCostMultiplier: session.getGroupCostMultiplier(),
+  };
+}
 
 type ReactiveRectifierRetryState = {
   thinkingSignatureRetried: boolean;
@@ -1689,11 +1710,25 @@ function applyClaudeMetadataUserIdInjectionWithAudit(
 
 export class ProxyForwarder {
   static async send(session: ProxySession): Promise<Response> {
+    let audit: ProxySession["lastFailedCodexAudit"];
     try {
-      return await ProxyForwarder.sendInternal(session);
+      const response = await ProxyForwarder.sendInternal(session);
+      // A parallel winner has already been synchronized onto the parent.
+      audit = session.codexAttempt?.audit;
+      return response;
     } catch (error) {
+      // An explicit null means the last failed provider inherited the request.
+      audit =
+        session.lastFailedCodexAudit === undefined
+          ? session.lastDispatchedCodexAudit
+          : session.lastFailedCodexAudit;
       await abortReplayOwnership(session, "forward_failed");
       throw error;
+    } finally {
+      if (audit) {
+        session.addSpecialSetting(audit);
+        await persistSpecialSettings(session);
+      }
     }
   }
 
@@ -2559,6 +2594,7 @@ export class ProxyForwarder {
           return response; // ⭐ 成功：立即返回，结束所有循环
         } catch (error) {
           lastError = error as Error;
+          if (attemptDispatched) session.lastFailedCodexAudit = session.codexAttempt?.audit ?? null;
 
           // ⭐ 1. 分类错误（供应商错误 vs 系统错误 vs 客户端中断）
           // 使用异步版本确保错误规则已加载
@@ -3367,6 +3403,16 @@ export class ProxyForwarder {
     if (!provider) {
       throw new Error("Provider is required");
     }
+    // Do not reuse another provider's reasoning, tools or tier on a retry. The
+    // initial attempt may still be preparing when a parallel attempt wins.
+    const codexAttempt: ProxySession["codexAttempt"] =
+      provider.providerType === "codex" &&
+      session.method === "POST" &&
+      !ProxyForwarder.getEndpointPolicy(session).bypassForwarderPreprocessing &&
+      normalizeEndpointPath(session.requestUrl.pathname) === V1_ENDPOINT_PATHS.RESPONSES
+        ? { audit: null, serviceTier: null }
+        : undefined;
+    session.codexAttempt = codexAttempt;
     const resolvedCacheTtl = resolveCacheTtlPreference(
       session.authState?.key?.cacheTtlPreference,
       provider.cacheTtlPreference
@@ -3568,46 +3614,6 @@ export class ProxyForwarder {
     } else {
       // --- STANDARD HANDLING ---
       if (!ProxyForwarder.getEndpointPolicy(session).bypassForwarderPreprocessing) {
-        // Codex 供应商级参数覆写（默认 inherit=遵循客户端）
-        if (provider.providerType === "codex") {
-          const { request: overridden, audit } = applyCodexProviderOverridesWithAudit(
-            provider,
-            session.request.message as Record<string, unknown>
-          );
-          session.request.message = overridden;
-
-          if (audit) {
-            session.addSpecialSetting(audit);
-            const specialSettings = session.getSpecialSettings();
-
-            if (session.sessionId && session.shouldPersistSessionDebugArtifacts()) {
-              // 这里用 await：避免后续响应侧写入（ResponseFixer 等）先完成后，被本次旧快照覆写
-              await SessionManager.storeSessionSpecialSettings(
-                session.sessionId,
-                specialSettings,
-                session.requestSequence
-              ).catch((err) => {
-                logger.error("[ProxyForwarder] Failed to store special settings", {
-                  error: err,
-                  sessionId: session.sessionId,
-                });
-              });
-            }
-
-            if (session.messageContext?.id) {
-              // 同上：确保 special_settings 的"旧值"不会在并发下覆盖"新值"
-              await updateMessageRequestDetails(session.messageContext.id, {
-                specialSettings,
-              }).catch((err) => {
-                logger.error("[ProxyForwarder] Failed to persist special settings", {
-                  error: err,
-                  messageRequestId: session.messageContext?.id,
-                });
-              });
-            }
-          }
-        }
-
         // Anthropic 供应商级参数覆写（默认 inherit=遵循客户端）
         // 说明：允许管理员在供应商层面强制覆写 max_tokens 和 thinking.budget_tokens
         if (provider.providerType === "claude" || provider.providerType === "claude-auth") {
@@ -3857,7 +3863,23 @@ export class ProxyForwarder {
             });
           }
         } else {
-          const filteredMessage = filterPrivateParameters(session.request.message) as Record<
+          let attemptMessage = session.request.message;
+          if (codexAttempt) {
+            if (
+              provider.codexReasoningEffortPreference === "persistent" &&
+              attemptMessage.tools != null &&
+              !Array.isArray(attemptMessage.tools)
+            ) {
+              throw new ProxyError("Invalid request: tools must be an array.", 400);
+            }
+            const { request, audit } = applyCodexProviderOverridesWithAudit(
+              provider,
+              attemptMessage
+            );
+            attemptMessage = request;
+            codexAttempt.audit = audit;
+          }
+          const filteredMessage = filterPrivateParameters(attemptMessage) as Record<
             string,
             unknown
           >;
@@ -3901,6 +3923,10 @@ export class ProxyForwarder {
             throw new ProxyError(validation.message ?? "Invalid request.", 400);
           }
 
+          if (codexAttempt) {
+            codexAttempt.serviceTier =
+              typeof messageToSend.service_tier === "string" ? messageToSend.service_tier : null;
+          }
           const bodyString = JSON.stringify(messageToSend);
           requestBody = bodyString;
           session.forwardedRequestBody = session.request.coreBody?.artifact
@@ -5511,6 +5537,7 @@ export class ProxyForwarder {
       const markUpstreamDispatch = () => {
         if (dispatchMarked) return;
         dispatchMarked = true;
+        session.lastDispatchedCodexAudit = attempt.session.codexAttempt?.audit;
         attempt.dispatched = true;
         attempt.startedAtMonotonic = performance.now();
         attempt.healthPausedAtMonotonic = null;
@@ -5754,6 +5781,8 @@ export class ProxyForwarder {
       attempt.healthSettlementClaimed = true;
       attempt.healthOutcome = "other_failure";
       lastError = error;
+      if (attempt.dispatched)
+        session.lastFailedCodexAudit = attempt.session.codexAttempt?.audit ?? null;
 
       let errorCategory = await categorizeErrorAsync(error);
       lastErrorCategory = errorCategory;
@@ -6083,15 +6112,7 @@ export class ProxyForwarder {
         // loser's own billing context FIRST so it is priced against its own model, not the winner's.
         for (const other of attempts) {
           if (other !== attempt && other.session === session && other.billAsLoser) {
-            const loserRequest = session.request.message as Record<string, unknown>;
-            other.billingSnapshot = {
-              originalModel: session.getOriginalModel(),
-              redirectedModel: session.getCurrentModel(),
-              requestedServiceTier:
-                typeof loserRequest.service_tier === "string" ? loserRequest.service_tier : null,
-              context1mApplied: session.getContext1mApplied(),
-              groupCostMultiplier: session.getGroupCostMultiplier(),
-            };
+            other.billingSnapshot = captureLoserBillingContext(session, other.provider);
           }
         }
         ProxyForwarder.syncWinningAttemptSession(session, attempt.session);
@@ -7130,15 +7151,7 @@ export class ProxyForwarder {
           ) {
             other.billAsLoser = true;
             if (other.session === session && !other.billingSnapshot) {
-              const loserRequest = session.request.message as Record<string, unknown>;
-              other.billingSnapshot = {
-                originalModel: session.getOriginalModel(),
-                redirectedModel: session.getCurrentModel(),
-                requestedServiceTier:
-                  typeof loserRequest.service_tier === "string" ? loserRequest.service_tier : null,
-                context1mApplied: session.getContext1mApplied(),
-                groupCostMultiplier: session.getGroupCostMultiplier(),
-              };
+              other.billingSnapshot = captureLoserBillingContext(session, other.provider);
             }
           }
         }
@@ -7569,6 +7582,7 @@ export class ProxyForwarder {
         providerSessionRefRetainOnSuccess,
         providerSessionRefReleased: false,
         cancellationKind: null,
+        dispatched: false,
         provider,
         session: attemptSession,
         baseUrl: endpoint.baseUrl,
@@ -7688,7 +7702,10 @@ export class ProxyForwarder {
         attempt.requestAttemptCount,
         true,
         controller.signal,
-        undefined,
+        () => {
+          attempt.dispatched = true;
+          session.lastDispatchedCodexAudit = attempt.session.codexAttempt?.audit;
+        },
         onLocalAdmissionWait
       )
         .then(async (response) => {
@@ -7833,6 +7850,8 @@ export class ProxyForwarder {
                   : null
               : null;
           if (stickyWaveForFallback) stickyWaveForFallback.slots = concurrency;
+          if (attempt.dispatched)
+            session.lastFailedCodexAudit = attempt.session.codexAttempt?.audit ?? null;
           lastError = error instanceof Error ? error : new Error(String(error));
           lastErrorCategory = await categorizeErrorAsync(lastError);
           const errorMessage =
@@ -9009,6 +9028,7 @@ export class ProxyForwarder {
     shadow.setCacheTtlResolved(session.getCacheTtlResolved());
     shadow.setContext1mApplied(session.getContext1mApplied());
     shadow.forwardedRequestBody = null;
+    shadow.codexAttempt = undefined;
     shadow.sessionId = null;
     shadow.messageContext = null;
     shadow.setProvider(provider);
@@ -9029,6 +9049,7 @@ export class ProxyForwarder {
     );
     target.requestUrl = new URL(source.requestUrl.toString());
     target.forwardedRequestBody = source.forwardedRequestBody;
+    target.codexAttempt = source.codexAttempt;
     target.setCacheTtlResolved(source.getCacheTtlResolved());
     target.setContext1mApplied(source.getContext1mApplied());
 

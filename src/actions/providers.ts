@@ -22,7 +22,11 @@ import {
   publishCircuitBreakerConfigInvalidation,
   resetCircuit,
 } from "@/lib/circuit-breaker";
-import { PROVIDER_GROUP, PROVIDER_TIMEOUT_DEFAULTS } from "@/lib/constants/provider.constants";
+import {
+  CODEX_REASONING_EFFORT_PREFERENCE_VALUES,
+  PROVIDER_GROUP,
+  PROVIDER_TIMEOUT_DEFAULTS,
+} from "@/lib/constants/provider.constants";
 import { normalizeCustomHeadersRecord } from "@/lib/custom-headers";
 import { logger } from "@/lib/logger";
 import { PROVIDER_ALLOWED_MODEL_RULE_INPUT_LIST_SCHEMA } from "@/lib/provider-allowed-model-schema";
@@ -2571,7 +2575,7 @@ export async function undoProviderPatch(
           revertedCount: await (async () => {
             let count = 0;
             for (const { ids, updates } of preimageGroups.values()) {
-              count += await updateProvidersBatch(ids, updates);
+              count += await updateProvidersBatch(ids, updates, "restore");
             }
             return count;
           })(),
@@ -2707,6 +2711,7 @@ export interface BatchUpdateProvidersParams {
     limit_daily_usd?: number | null;
     daily_reset_mode?: "fixed" | "rolling";
     daily_reset_time?: string;
+    codex_reasoning_effort_preference?: CodexReasoningEffortPreference | null;
     codex_service_tier_preference?: CodexServiceTierPreference | null;
     codex_image_generation_preference?: CodexImageGenerationPreference | null;
     anthropic_thinking_budget_preference?: AnthropicThinkingBudgetPreference | null;
@@ -2806,6 +2811,18 @@ export async function batchUpdateProviders(
     }
     if (updates.daily_reset_time !== undefined) {
       repositoryUpdates.dailyResetTime = updates.daily_reset_time;
+    }
+    if (updates.codex_reasoning_effort_preference !== undefined) {
+      const effort = updates.codex_reasoning_effort_preference;
+      if (effort !== null && !CODEX_REASONING_EFFORT_PREFERENCE_VALUES.includes(effort)) {
+        return {
+          ok: false,
+          error: "INVALID_FORMAT",
+          errorCode: "INVALID_FORMAT",
+          errorParams: { field: "codex_reasoning_effort_preference" },
+        };
+      }
+      repositoryUpdates.codexReasoningEffortPreference = effort;
     }
     if (updates.codex_image_generation_preference !== undefined) {
       repositoryUpdates.codexImageGenerationPreference = updates.codex_image_generation_preference;

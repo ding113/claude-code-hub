@@ -15,6 +15,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { CODEX_REASONING_EFFORT_PREFERENCE_VALUES } from "@/lib/constants/provider.constants";
 import { CUSTOM_HEADERS_PLACEHOLDER } from "@/lib/custom-headers";
 import type {
   CodexImageGenerationPreference,
@@ -192,16 +193,7 @@ export function OptionsSection({ subSectionRefs }: OptionsSectionProps) {
                             />
                           </SelectTrigger>
                           <SelectContent>
-                            {[
-                              "inherit",
-                              "none",
-                              "minimal",
-                              "low",
-                              "medium",
-                              "high",
-                              "xhigh",
-                              "max",
-                            ].map((val) => (
+                            {CODEX_REASONING_EFFORT_PREFERENCE_VALUES.map((val) => (
                               <SelectItem key={val} value={val}>
                                 {t(
                                   `sections.routing.codexOverrides.reasoningEffort.options.${val}`

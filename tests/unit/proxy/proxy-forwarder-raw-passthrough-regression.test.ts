@@ -61,6 +61,7 @@ import { resolveEndpointPolicy } from "@/app/v1/_lib/proxy/endpoint-policy";
 import { ProxyForwarder } from "@/app/v1/_lib/proxy/forwarder";
 import { rectifyResponseInput } from "@/app/v1/_lib/proxy/response-input-rectifier";
 import { ProxySession } from "@/app/v1/_lib/proxy/session";
+import { getRequestedCodexServiceTier } from "@/app/v1/_lib/proxy/response-handler";
 import type { Provider } from "@/types/provider";
 import {
   clearResponsesWsUnsupportedCache,
@@ -166,10 +167,77 @@ describe("ProxyForwarder raw passthrough regression", () => {
     mocks.tryResponsesWebsocketUpstream.mockReset();
   });
 
+  it("uses each Responses provider's own override and billing tier on retry", async () => {
+    const input = {
+      model: "gpt-5.5",
+      input: [],
+      reasoning: { effort: "low" },
+      service_tier: "default",
+    };
+    const session = createRawPassthroughSession(JSON.stringify(input));
+    const policy = resolveEndpointPolicy("/v1/responses");
+    Object.assign(session, {
+      requestUrl: new URL("https://proxy.example.com/v1/responses"),
+      endpointPolicy: policy,
+      getEndpointPolicy: () => policy,
+    });
+    const { doForward } = ProxyForwarder as unknown as {
+      doForward: (session: ProxySession, provider: Provider, baseUrl: string) => Promise<Response>;
+    };
+    const first = createProvider();
+    first.codexReasoningEffortPreference = "persistent";
+    first.codexServiceTierPreference = "priority";
+    const backup = { ...createProvider(), id: 2 };
+    const send = vi.spyOn(ProxyForwarder as any, "fetchWithoutAutoDecode");
+    const bodies: unknown[] = [];
+    const capture = async (_url: string, init: RequestInit) => {
+      bodies.push(JSON.parse(String(init.body)));
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    };
+    send.mockImplementationOnce(capture).mockImplementationOnce(capture);
+    await doForward(session, first, first.url);
+    expect(getRequestedCodexServiceTier(session, first)).toBe("priority");
+    expect(session.codexAttempt?.audit?.providerId).toBe(first.id);
+    expect(session.request.message).toEqual(input);
+    await doForward(session, backup, backup.url);
+    expect(session.codexAttempt?.audit).toBeNull();
+    expect(getRequestedCodexServiceTier(session, backup)).toBe("default");
+    expect(bodies).toEqual([
+      {
+        ...input,
+        reasoning: { experimental: { persistent: { deadline: "24h" } } },
+        tools: [{ type: "clock" }],
+        service_tier: "priority",
+      },
+      input,
+    ]);
+  });
+
+  it("rejects malformed tools instead of replacing them when persistent is forced", async () => {
+    const session = createRawPassthroughSession(
+      JSON.stringify({ model: "gpt-5.5", input: [], tools: {} })
+    );
+    const policy = resolveEndpointPolicy("/v1/responses");
+    Object.assign(session, {
+      requestUrl: new URL("https://proxy.example.com/v1/responses"),
+      endpointPolicy: policy,
+      getEndpointPolicy: () => policy,
+    });
+    const provider = createProvider();
+    provider.codexReasoningEffortPreference = "persistent";
+    const { doForward } = ProxyForwarder as unknown as {
+      doForward: (session: ProxySession, provider: Provider, baseUrl: string) => Promise<Response>;
+    };
+    await expect(doForward(session, provider, provider.url)).rejects.toMatchObject({
+      statusCode: 400,
+    });
+  });
+
   it("raw passthrough 应优先保留原始请求体字节，而不是重新 JSON.stringify", async () => {
     const originalBody = '{\n  "model": "gpt-5.5",\n  "input": [1, 2, 3]\n}\n';
     const session = createRawPassthroughSession(originalBody);
     const provider = createProvider();
+    provider.codexReasoningEffortPreference = "persistent";
 
     let capturedInit: { body?: BodyInit; headers?: HeadersInit } | null = null;
     const fetchWithoutAutoDecode = vi.spyOn(ProxyForwarder as any, "fetchWithoutAutoDecode");

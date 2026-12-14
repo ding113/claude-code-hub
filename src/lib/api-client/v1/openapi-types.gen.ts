@@ -4504,8 +4504,11 @@ export interface operations {
                             swapCacheTtlBilling: boolean;
                             /** @description 1M context preference. */
                             context1mPreference: string | null;
-                            /** @description Codex reasoning effort. */
-                            codexReasoningEffortPreference: string | null;
+                            /**
+                             * @description Codex reasoning effort or persistent reasoning mode.
+                             * @enum {string|null}
+                             */
+                            codexReasoningEffortPreference: "inherit" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent" | null;
                             /** @description Codex reasoning summary. */
                             codexReasoningSummaryPreference: string | null;
                             /** @description Codex text verbosity. */
@@ -4835,8 +4838,11 @@ export interface operations {
                     swap_cache_ttl_billing?: boolean;
                     /** @description 1M context preference. */
                     context_1m_preference?: string | null;
-                    /** @description Codex reasoning effort. */
-                    codex_reasoning_effort_preference?: string;
+                    /**
+                     * @description Codex reasoning effort or persistent reasoning mode.
+                     * @enum {string}
+                     */
+                    codex_reasoning_effort_preference?: "inherit" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
                     /** @description Codex reasoning summary. */
                     codex_reasoning_summary_preference?: string;
                     /** @description Codex text verbosity. */
@@ -4977,8 +4983,11 @@ export interface operations {
                         swapCacheTtlBilling: boolean;
                         /** @description 1M context preference. */
                         context1mPreference: string | null;
-                        /** @description Codex reasoning effort. */
-                        codexReasoningEffortPreference: string | null;
+                        /**
+                         * @description Codex reasoning effort or persistent reasoning mode.
+                         * @enum {string|null}
+                         */
+                        codexReasoningEffortPreference: "inherit" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent" | null;
                         /** @description Codex reasoning summary. */
                         codexReasoningSummaryPreference: string | null;
                         /** @description Codex text verbosity. */
@@ -5303,8 +5312,11 @@ export interface operations {
                         swapCacheTtlBilling: boolean;
                         /** @description 1M context preference. */
                         context1mPreference: string | null;
-                        /** @description Codex reasoning effort. */
-                        codexReasoningEffortPreference: string | null;
+                        /**
+                         * @description Codex reasoning effort or persistent reasoning mode.
+                         * @enum {string|null}
+                         */
+                        codexReasoningEffortPreference: "inherit" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent" | null;
                         /** @description Codex reasoning summary. */
                         codexReasoningSummaryPreference: string | null;
                         /** @description Codex text verbosity. */
@@ -5809,8 +5821,11 @@ export interface operations {
                     swap_cache_ttl_billing?: boolean;
                     /** @description 1M context preference. */
                     context_1m_preference?: string | null;
-                    /** @description Codex reasoning effort. */
-                    codex_reasoning_effort_preference?: string;
+                    /**
+                     * @description Codex reasoning effort or persistent reasoning mode.
+                     * @enum {string}
+                     */
+                    codex_reasoning_effort_preference?: "inherit" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
                     /** @description Codex reasoning summary. */
                     codex_reasoning_summary_preference?: string;
                     /** @description Codex text verbosity. */
@@ -5957,8 +5972,11 @@ export interface operations {
                         swapCacheTtlBilling: boolean;
                         /** @description 1M context preference. */
                         context1mPreference: string | null;
-                        /** @description Codex reasoning effort. */
-                        codexReasoningEffortPreference: string | null;
+                        /**
+                         * @description Codex reasoning effort or persistent reasoning mode.
+                         * @enum {string|null}
+                         */
+                        codexReasoningEffortPreference: "inherit" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent" | null;
                         /** @description Codex reasoning summary. */
                         codexReasoningSummaryPreference: string | null;
                         /** @description Codex text verbosity. */
@@ -8427,6 +8445,11 @@ export interface operations {
                         daily_reset_mode?: "fixed" | "rolling";
                         /** @description Daily reset time. */
                         daily_reset_time?: string;
+                        /**
+                         * @description Codex reasoning effort or persistent reasoning mode.
+                         * @enum {string|null}
+                         */
+                        codex_reasoning_effort_preference?: "inherit" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent" | null;
                         /**
                          * @description Codex image generation tool preference.
                          * @enum {string|null}

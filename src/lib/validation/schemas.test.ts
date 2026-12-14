@@ -170,15 +170,15 @@ describe("Provider schemas - Codex reasoning effort", () => {
     provider_type: "codex" as const,
   };
 
-  test("创建和更新供应商时接受官方 max 档位", () => {
+  test.each(["max", "persistent"])("创建和更新供应商时接受 %s", (effort) => {
     expect(
       CreateProviderSchema.safeParse({
         ...baseCreate,
-        codex_reasoning_effort_preference: "max",
+        codex_reasoning_effort_preference: effort,
       }).success
     ).toBe(true);
     expect(
-      UpdateProviderSchema.safeParse({ codex_reasoning_effort_preference: "max" }).success
+      UpdateProviderSchema.safeParse({ codex_reasoning_effort_preference: effort }).success
     ).toBe(true);
   });
 

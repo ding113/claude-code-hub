@@ -238,7 +238,7 @@
         }
       },
       "reasoningEffort": {
-        "help": "控制模型在輸出前用於推理的強度（推理 token 數量）。選擇「跟隨客戶端」表示不改寫請求；選擇其他值則強制覆寫 reasoning.effort。可用檔位因模型而異，模型不支援會返回錯誤。",
+        "help": "選擇「跟隨客戶端」可保留請求設定。指定推理等級會關閉持續推理。對 Responses 請求，persistent 會加入 clock 工具，預設時限為 24 小時，客戶端已指定時限時沿用該值。請確認模型支援所選模式。",
         "label": "推理等級覆寫",
         "options": {
           "high": "high（更強推理）",
@@ -248,6 +248,7 @@
           "max": "max（最高強度）",
           "minimal": "minimal（更省資源、更快）",
           "none": "none",
+          "persistent": "persistent（持續推理）",
           "xhigh": "xhigh"
         }
       },

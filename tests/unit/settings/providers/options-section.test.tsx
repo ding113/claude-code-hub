@@ -291,6 +291,7 @@ describe("OptionsSection", () => {
 
       expect(getBodyText()).toContain("sections.routing.codexOverrides.title");
       expect(container.querySelector('[data-value="max"]')).toBeTruthy();
+      expect(container.querySelector('[data-value="persistent"]')).toBeTruthy();
 
       unmount();
     });
@@ -340,7 +341,8 @@ describe("OptionsSection", () => {
 
   describe("conditional rendering - batch mode", () => {
     it("shows all override sections in batch mode", () => {
-      const { unmount } = renderSection({ mode: "batch" });
+      const { container, unmount } = renderSection({ mode: "batch" });
+      expect(container.querySelector('[data-value="persistent"]')).toBeTruthy();
 
       expect(getBodyText()).toContain("sections.routing.codexOverrides.title");
       expect(getBodyText()).toContain("sections.routing.anthropicOverrides.maxTokens.label");

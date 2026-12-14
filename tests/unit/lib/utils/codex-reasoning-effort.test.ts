@@ -15,6 +15,17 @@ describe("extractCodexReasoningEffortFromRequestBody", () => {
     [{ reasoning: { effort: 1 } }, null],
     [{ reasoning: { effort: "   " } }, null],
     [{ reasoning: { effort: " high " } }, "high"],
+    [{ reasoning: { effort: " Disabled " } }, "persistent"],
+    [{ reasoning: { effort: "PERSISTENT" } }, "persistent"],
+    [{ reasoning: { experimental: { persistent: {} } } }, "persistent"],
+    [
+      { reasoning: { effort: "low", experimental: { persistent: { deadline: "24h" } } } },
+      "persistent",
+    ],
+    [{ reasoning: { experimental: { persistent: "24h" } } }, null],
+    [{ reasoning: { experimental: { persistent: null } } }, null],
+    [{ reasoning: { experimental: { persistent: [] } } }, null],
+    [{ reasoning: { experimental: { other: true } } }, null],
   ])("从 Codex 请求体提取 reasoning.effort: %#", (requestBody, expected) => {
     expect(extractCodexReasoningEffortFromRequestBody(requestBody)).toBe(expected);
   });

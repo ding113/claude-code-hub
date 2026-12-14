@@ -81,6 +81,30 @@ describe("ProxyMessageService Codex reasoning effort audit", () => {
     );
   });
 
+  test.each([{ experimental: { persistent: { deadline: "24h" } } }, { effort: "disabled" }])(
+    "records Responses persistent mode before overrides",
+    async (reasoning) => {
+      const { session, specialSettings } = createSession("codex", { reasoning }, "/v1/responses/");
+      await ProxyMessageService.ensureContext(session);
+      expect(specialSettings).toEqual([
+        { type: "codex_reasoning_effort", scope: "request", hit: true, effort: "persistent" },
+      ]);
+    }
+  );
+
+  test.each(["/v1/responses/compact", "/v1/responses/resp_1", "/v1/chat/completions"])(
+    "does not infer persistent mode on %s",
+    async (endpoint) => {
+      const { session, specialSettings } = createSession(
+        "codex",
+        { reasoning: { effort: "disabled" } },
+        endpoint
+      );
+      await ProxyMessageService.ensureContext(session);
+      expect(specialSettings).toEqual([]);
+    }
+  );
+
   test("非 Codex 供应商不写入 Codex 思考强度审计", async () => {
     const { session, specialSettings } = createSession("openai-compatible", {
       reasoning: { effort: "high" },

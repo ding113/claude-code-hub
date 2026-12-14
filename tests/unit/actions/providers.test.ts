@@ -9,6 +9,7 @@ const createProviderMock = vi.fn();
 const updateProviderMock = vi.fn();
 const deleteProviderMock = vi.fn();
 const updateProviderPrioritiesBatchMock = vi.fn();
+const updateProvidersBatchMock = vi.fn();
 
 const publishProviderCacheInvalidationMock = vi.fn();
 const saveProviderCircuitConfigMock = vi.fn();
@@ -37,6 +38,7 @@ vi.mock("@/repository/provider", () => ({
   resetProviderTotalCostResetAt: vi.fn(async () => {}),
   updateProvider: updateProviderMock,
   updateProviderPrioritiesBatch: updateProviderPrioritiesBatchMock,
+  updateProvidersBatch: updateProvidersBatchMock,
 }));
 
 vi.mock("@/lib/cache/provider-cache", () => ({
@@ -186,6 +188,34 @@ describe("Provider Actions - Async Optimization", () => {
     clearProviderStateMock.mockResolvedValue(undefined);
     terminateProviderSessionsBatchMock.mockResolvedValue(0);
     updateProviderPrioritiesBatchMock.mockResolvedValue(0);
+  });
+
+  describe("batchUpdateProviders reasoning preference", () => {
+    it.each(["persistent", "inherit", null] as const)(
+      "passes %s to the repository",
+      async (effort) => {
+        const { batchUpdateProviders } = await import("@/actions/providers");
+        updateProvidersBatchMock.mockResolvedValue(2);
+        const result = await batchUpdateProviders({
+          providerIds: [1, 2],
+          updates: { codex_reasoning_effort_preference: effort },
+        });
+        expect(result).toEqual({ ok: true, data: { updatedCount: 2 } });
+        expect(updateProvidersBatchMock).toHaveBeenCalledWith([1, 2], {
+          codexReasoningEffortPreference: effort,
+        });
+      }
+    );
+
+    it("rejects the disabled wire alias as a provider preference", async () => {
+      const { batchUpdateProviders } = await import("@/actions/providers");
+      const result = await batchUpdateProviders({
+        providerIds: [1],
+        updates: { codex_reasoning_effort_preference: "disabled" as never },
+      });
+      expect(result).toMatchObject({ ok: false, errorCode: "INVALID_FORMAT" });
+      expect(updateProvidersBatchMock).not.toHaveBeenCalled();
+    });
   });
 
   describe("getProviders", () => {

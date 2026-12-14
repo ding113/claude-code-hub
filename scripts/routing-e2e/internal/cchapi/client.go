@@ -227,6 +227,10 @@ type ChainItem struct {
 
 // UsageLog is the subset of a usage log row the tests assert on.
 type UsageLog struct {
+	SpecialSettings []struct {
+		Type              string `json:"type"`
+		EffectivePriority bool   `json:"effectivePriority"`
+	} `json:"specialSettings"`
 	ID                       int         `json:"id"`
 	StatusCode               *int        `json:"statusCode"`
 	Model                    string      `json:"model"`

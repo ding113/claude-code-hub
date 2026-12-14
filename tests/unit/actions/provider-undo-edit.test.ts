@@ -235,7 +235,8 @@ describe("Provider Single Edit Undo Actions", () => {
       [1],
       expect.objectContaining({
         name: "Before Name",
-      })
+      }),
+      "restore"
     );
     expect(undone.data.revertedCount).toBe(1);
     expect(publishCacheInvalidationMock).toHaveBeenCalledTimes(1);
@@ -375,7 +376,8 @@ describe("Provider Single Edit Undo Actions", () => {
 
     expect(updateProvidersBatchMock).toHaveBeenCalledWith(
       [1],
-      expect.objectContaining({ costMultiplier: "1.25" })
+      expect.objectContaining({ costMultiplier: "1.25" }),
+      "restore"
     );
   });
 

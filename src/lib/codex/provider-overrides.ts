@@ -1,3 +1,7 @@
+import {
+  extractCodexReasoningEffortFromRequestBody,
+  isPersistentEffort,
+} from "@/lib/utils/codex-reasoning-effort";
 import type {
   CodexImageGenerationPreference,
   CodexParallelToolCallsPreference,
@@ -35,6 +39,51 @@ function toAuditValue(value: unknown): string | number | boolean | null {
 function normalizeStringPreference(value: string | null | undefined): string | null {
   if (!value || value === "inherit") return null;
   return value;
+}
+
+function persistentDeadline(reasoning: Record<string, unknown> | null) {
+  const experimental = reasoning?.experimental;
+  if (!isPlainObject(experimental) || !isPlainObject(experimental.persistent)) return null;
+  return toAuditValue(experimental.persistent.deadline);
+}
+
+function hasClockTool(tools: unknown): boolean {
+  return Array.isArray(tools) && tools.some((tool) => isPlainObject(tool) && tool.type === "clock");
+}
+
+// 修改的是本次尝试的浅拷贝。客户端声明的时限、摘要和其它实验参数都应保留。
+function applyReasoningEffort(
+  target: Record<string, unknown>,
+  reasoning: Record<string, unknown>,
+  effort: string
+): void {
+  const experimental = isPlainObject(reasoning.experimental) ? reasoning.experimental : {};
+  if (effort === "persistent") {
+    const persistent = isPlainObject(experimental.persistent) ? experimental.persistent : {};
+    const deadline = persistent.deadline;
+    reasoning.experimental = {
+      ...experimental,
+      persistent: {
+        ...persistent,
+        deadline: typeof deadline === "string" && deadline.trim() ? deadline : "24h",
+      },
+    };
+    if (reasoning.effort != null && !isPersistentEffort(reasoning.effort)) {
+      delete reasoning.effort;
+    }
+    const tools = target.tools ?? [];
+    if (Array.isArray(tools) && !hasClockTool(tools)) {
+      target.tools = [...tools, { type: "clock" }];
+    }
+    return;
+  }
+
+  reasoning.effort = effort;
+  if (Object.hasOwn(experimental, "persistent")) {
+    const { persistent: _persistent, ...rest } = experimental;
+    if (Object.keys(rest).length) reasoning.experimental = rest;
+    else delete reasoning.experimental;
+  }
 }
 
 function normalizeParallelToolCallsPreference(
@@ -341,7 +390,7 @@ function applyImageGenerationToolChoicePreference(
  * - 覆写仅影响以下字段：
  *   - parallel_tool_calls
  *   - tools / input.additional_tools / tool_choice 中与 image_generation 相关的能力声明
- *   - reasoning.effort / reasoning.summary
+ *   - reasoning.effort / reasoning.experimental.persistent / reasoning.summary / clock 工具
  *   - service_tier
  *   - text.verbosity
  */
@@ -374,10 +423,6 @@ export function applyCodexProviderOverrides(
   if (imageGeneration !== null) {
     applyImageGenerationToolPreference(output, ensureCloned, imageGeneration);
     applyInputImageGenerationToolPreference(output, ensureCloned, imageGeneration);
-    applyImageGenerationToolChoicePreference(output, ensureCloned, imageGeneration, {
-      imageGenerationToolReference: findImageGenerationToolReference(output),
-      hasAvailableTools: hasAvailableTool(output),
-    });
   }
 
   const reasoningEffort = normalizeStringPreference(provider.codexReasoningEffortPreference);
@@ -387,12 +432,21 @@ export function applyCodexProviderOverrides(
     const existingReasoning = isPlainObject(output.reasoning) ? output.reasoning : {};
     const nextReasoning: Record<string, unknown> = { ...existingReasoning };
     if (reasoningEffort !== null) {
-      nextReasoning.effort = reasoningEffort;
+      applyReasoningEffort(target, nextReasoning, reasoningEffort);
     }
     if (reasoningSummary !== null) {
       nextReasoning.summary = reasoningSummary;
     }
     target.reasoning = nextReasoning;
+  }
+
+  // Removing the last image tool may leave a newly injected clock. Reconcile
+  // the choice against the final tools so an explicit restriction survives.
+  if (imageGeneration !== null) {
+    applyImageGenerationToolChoicePreference(output, ensureCloned, imageGeneration, {
+      imageGenerationToolReference: findImageGenerationToolReference(output),
+      hasAvailableTools: hasAvailableTool(output),
+    });
   }
 
   const textVerbosity = normalizeStringPreference(provider.codexTextVerbosityPreference);
@@ -448,7 +502,7 @@ export function applyCodexProviderOverridesWithAudit(
   const beforeInputImageGeneration = hasInputImageGenerationTool(request.input);
   const beforeParallelToolCalls = toAuditValue(request.parallel_tool_calls);
   const beforeReasoning = isPlainObject(request.reasoning) ? request.reasoning : null;
-  const beforeReasoningEffort = toAuditValue(beforeReasoning?.effort);
+  const beforeReasoningEffort = extractCodexReasoningEffortFromRequestBody(request);
   const beforeReasoningSummary = toAuditValue(beforeReasoning?.summary);
   const beforeText = isPlainObject(request.text) ? request.text : null;
   const beforeTextVerbosity = toAuditValue(beforeText?.verbosity);
@@ -462,7 +516,7 @@ export function applyCodexProviderOverridesWithAudit(
   const afterImageGeneration = hasImageGenerationTool(nextRequest.tools);
   const afterInputImageGeneration = hasInputImageGenerationTool(nextRequest.input);
   const afterReasoning = isPlainObject(nextRequest.reasoning) ? nextRequest.reasoning : null;
-  const afterReasoningEffort = toAuditValue(afterReasoning?.effort);
+  const afterReasoningEffort = extractCodexReasoningEffortFromRequestBody(nextRequest);
   const afterReasoningSummary = toAuditValue(afterReasoning?.summary);
   const afterText = isPlainObject(nextRequest.text) ? nextRequest.text : null;
   const afterTextVerbosity = toAuditValue(afterText?.verbosity);
@@ -518,6 +572,26 @@ export function applyCodexProviderOverridesWithAudit(
       changed: !Object.is(beforeToolChoice, afterToolChoice),
     },
   ];
+
+  if (
+    reasoningEffort === "persistent" &&
+    !hasClockTool(request.tools) &&
+    hasClockTool(nextRequest.tools)
+  ) {
+    changes.push({ path: "tools.clock", before: false, after: true, changed: true });
+  }
+  if (beforeReasoning?.experimental !== afterReasoning?.experimental) {
+    const before = persistentDeadline(beforeReasoning);
+    const after = persistentDeadline(afterReasoning);
+    if (before !== after) {
+      changes.push({
+        path: "reasoning.experimental.persistent.deadline",
+        before,
+        after,
+        changed: true,
+      });
+    }
+  }
 
   const audit: ProviderParameterOverrideSpecialSetting = {
     type: "provider_parameter_override",

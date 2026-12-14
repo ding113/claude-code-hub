@@ -1,3 +1,4 @@
+import { CODEX_REASONING_EFFORT_PREFERENCE_VALUES } from "@/lib/constants/provider.constants";
 import { normalizeProviderGroupTag } from "@/lib/utils/provider-group";
 import type {
   ProviderBatchApplyUpdates,
@@ -252,16 +253,7 @@ function isValidSetValue(field: ProviderBatchPatchField, value: unknown): boolea
     case "daily_reset_mode":
       return value === "fixed" || value === "rolling";
     case "codex_reasoning_effort_preference":
-      return (
-        value === "inherit" ||
-        value === "none" ||
-        value === "minimal" ||
-        value === "low" ||
-        value === "medium" ||
-        value === "high" ||
-        value === "xhigh" ||
-        value === "max"
-      );
+      return CODEX_REASONING_EFFORT_PREFERENCE_VALUES.some((effort) => effort === value);
     case "codex_reasoning_summary_preference":
       return value === "inherit" || value === "auto" || value === "detailed";
     case "codex_text_verbosity_preference":

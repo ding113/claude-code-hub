@@ -798,12 +798,15 @@ describe("v1 providers read endpoints", () => {
       method: "POST",
       pathname: "/api/v1/providers:batchUpdate",
       headers: { Authorization: "Bearer admin-token" },
-      body: { providerIds: [1], updates: { is_enabled: false } },
+      body: {
+        providerIds: [1],
+        updates: { is_enabled: false, codex_reasoning_effort_preference: "persistent" },
+      },
     });
     expect(batchUpdate.response.status).toBe(200);
     expect(batchUpdateProvidersMock).toHaveBeenCalledWith({
       providerIds: [1],
-      updates: { is_enabled: false },
+      updates: { is_enabled: false, codex_reasoning_effort_preference: "persistent" },
     });
 
     const rejectedLegacyBatchUpdate = await callV1Route({

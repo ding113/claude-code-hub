@@ -1197,7 +1197,7 @@ function ensurePricingResolutionSpecialSetting(
   });
 }
 
-function getRequestedCodexServiceTier(
+export function getRequestedCodexServiceTier(
   session: ProxySession,
   provider?: Provider | null
 ): string | null {
@@ -1205,6 +1205,7 @@ function getRequestedCodexServiceTier(
     return null;
   }
 
+  if (session.codexAttempt) return session.codexAttempt.serviceTier;
   const request = session.request.message as Record<string, unknown>;
   return typeof request.service_tier === "string" ? request.service_tier : null;
 }
