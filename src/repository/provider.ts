@@ -1237,7 +1237,8 @@ async function ensureEnabledProviderEndpoints(
 
 export async function updateProvidersBatch(
   ids: number[],
-  updates: BatchProviderUpdates
+  updates: BatchProviderUpdates,
+  mode: "update" | "restore" = "update"
 ): Promise<number> {
   if (ids.length === 0) {
     return 0;
@@ -1304,10 +1305,6 @@ export async function updateProvidersBatch(
   }
   if (updates.context1mPreference !== undefined) {
     setClauses.context1mPreference = updates.context1mPreference;
-  }
-  if (updates.codexReasoningEffortPreference !== undefined) {
-    // Direct batch updates may target several provider types in one statement.
-    setClauses.codexReasoningEffortPreference = sql`case when ${providers.providerType} = 'codex' then ${updates.codexReasoningEffortPreference} else ${providers.codexReasoningEffortPreference} end`;
   }
   if (updates.codexReasoningSummaryPreference !== undefined) {
     setClauses.codexReasoningSummaryPreference = updates.codexReasoningSummaryPreference;
@@ -1402,14 +1399,30 @@ export async function updateProvidersBatch(
     setClauses.newApiUserId = updates.newApiUserId;
   }
 
-  if (Object.keys(setClauses).length === 1) {
-    return 0;
+  const effort = updates.codexReasoningEffortPreference;
+  const hasOtherUpdates = Object.keys(setClauses).length > 1;
+  if (!hasOtherUpdates && effort === undefined) return 0;
+
+  // A direct edit may include several provider types. An undo must instead
+  // restore the stored preimage, even if the provider type has changed.
+  const scopeEffort = mode === "update" && effort !== undefined;
+  if (effort !== undefined) {
+    setClauses.codexReasoningEffortPreference =
+      scopeEffort && hasOtherUpdates
+        ? sql`case when ${providers.providerType} = 'codex' then ${effort} else ${providers.codexReasoningEffortPreference} end`
+        : effort;
   }
 
   const result = await db
     .update(providers)
     .set(setClauses)
-    .where(and(inArray(providers.id, uniqueIds), isNull(providers.deletedAt)))
+    .where(
+      and(
+        inArray(providers.id, uniqueIds),
+        isNull(providers.deletedAt),
+        scopeEffort && !hasOtherUpdates ? eq(providers.providerType, "codex") : undefined
+      )
+    )
     .returning({
       id: providers.id,
       providerVendorId: providers.providerVendorId,

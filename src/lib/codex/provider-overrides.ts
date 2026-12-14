@@ -423,10 +423,6 @@ export function applyCodexProviderOverrides(
   if (imageGeneration !== null) {
     applyImageGenerationToolPreference(output, ensureCloned, imageGeneration);
     applyInputImageGenerationToolPreference(output, ensureCloned, imageGeneration);
-    applyImageGenerationToolChoicePreference(output, ensureCloned, imageGeneration, {
-      imageGenerationToolReference: findImageGenerationToolReference(output),
-      hasAvailableTools: hasAvailableTool(output),
-    });
   }
 
   const reasoningEffort = normalizeStringPreference(provider.codexReasoningEffortPreference);
@@ -442,6 +438,15 @@ export function applyCodexProviderOverrides(
       nextReasoning.summary = reasoningSummary;
     }
     target.reasoning = nextReasoning;
+  }
+
+  // Removing the last image tool may leave a newly injected clock. Reconcile
+  // the choice against the final tools so an explicit restriction survives.
+  if (imageGeneration !== null) {
+    applyImageGenerationToolChoicePreference(output, ensureCloned, imageGeneration, {
+      imageGenerationToolReference: findImageGenerationToolReference(output),
+      hasAvailableTools: hasAvailableTool(output),
+    });
   }
 
   const textVerbosity = normalizeStringPreference(provider.codexTextVerbosityPreference);

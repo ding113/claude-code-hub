@@ -195,7 +195,10 @@ export class ProxySession {
   // Actual serialized request body sent to upstream (after all preprocessing).
   forwardedRequestBody: string | null = null;
 
-  // Only the winning Responses attempt contributes its override audit and billing tier.
+  // A parallel attempt may be the last one to fail even when it used a shadow session.
+  lastFailedCodexAudit?: ProviderParameterOverrideSpecialSetting | null;
+
+  // Keep the Responses override and billing tier local to the attempt.
   // Keep these small values even when retaining the forwarded body is disabled.
   codexAttempt?: {
     audit: ProviderParameterOverrideSpecialSetting | null;

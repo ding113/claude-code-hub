@@ -157,6 +157,53 @@ run("provider batch durable ledger (PostgreSQL)", () => {
     await cleanup();
   });
 
+  test("direct updates scope reasoning to Codex while undo can restore a non-Codex preimage", async () => {
+    const { updateProvidersBatch } = await import("@/repository/provider");
+    const ids = await insertProviders(2);
+    await db
+      .update(schema.providers)
+      .set({
+        providerType: "claude",
+        codexReasoningEffortPreference: "high",
+      })
+      .where(eq(schema.providers.id, ids[1]));
+    const readBack = () =>
+      db
+        .select({
+          effort: schema.providers.codexReasoningEffortPreference,
+          weight: schema.providers.weight,
+        })
+        .from(schema.providers)
+        .where(inArray(schema.providers.id, ids))
+        .orderBy(schema.providers.id);
+
+    expect(await updateProvidersBatch(ids, { codexReasoningEffortPreference: "persistent" })).toBe(
+      1
+    );
+    expect(await readBack()).toEqual([
+      { effort: "persistent", weight: 100 },
+      { effort: "high", weight: 100 },
+    ]);
+    expect(
+      await updateProvidersBatch(ids, { codexReasoningEffortPreference: null, weight: 25 })
+    ).toBe(2);
+    expect(await readBack()).toEqual([
+      { effort: null, weight: 25 },
+      { effort: "high", weight: 25 },
+    ]);
+    await db
+      .update(schema.providers)
+      .set({ codexReasoningEffortPreference: "inherit" })
+      .where(eq(schema.providers.id, ids[1]));
+    expect(
+      await updateProvidersBatch([ids[1]], { codexReasoningEffortPreference: "high" }, "restore")
+    ).toBe(1);
+    expect(await readBack()).toEqual([
+      { effort: null, weight: 25 },
+      { effort: "high", weight: 25 },
+    ]);
+  });
+
   test("same claim and payload concurrently update once and replay the identical result", async () => {
     const [providerId] = await insertProviders(1);
     const input = makeInput({

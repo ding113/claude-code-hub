@@ -1548,6 +1548,57 @@ describe("proxy hedge transport/lifecycle integration (persistence and control-p
     }
   });
 
+  it.each([false, true])(
+    "retains the final failed shadow's Codex override audit (discovery=%s)",
+    async (discovery) => {
+      const [first, second] = await Promise.all([startUpstream(), startUpstream()]);
+      const client = new AbortController();
+      try {
+        state.discoveryEnabled = discovery;
+        state.streamGateMode = "enforce";
+        const initial = createProvider(1, first.baseUrl, discovery ? 0 : 50);
+        initial.providerType = "codex";
+        initial.codexReasoningEffortPreference = "high";
+        const alternative = createProvider(2, second.baseUrl, 0);
+        alternative.providerType = "codex";
+        alternative.priority = initial.priority;
+        alternative.codexReasoningEffortPreference = "persistent";
+        state.providers.push(alternative);
+        const session = await createSession(initial, "/v1/responses", client.signal);
+        if (discovery) session.sessionId = "integration-discovery";
+        const forwarded = ProxyForwarder.send(session).catch((error) => error);
+        await first.response;
+        await first.abort();
+        await second.response;
+        // Closing the first server socket does not guarantee that its client
+        // has observed the error before the second socket closes.
+        await vi.waitFor(
+          () => {
+            expect(session.getProviderChain()).toContainEqual(
+              expect.objectContaining({
+                id: initial.id,
+                reason: expect.stringMatching(/^(retry_failed|system_error)$/),
+              })
+            );
+          },
+          { interval: 1 }
+        );
+        await second.abort();
+        expect(await forwarded).toBeInstanceOf(Error);
+        const overrides = session
+          .getSpecialSettings()
+          ?.filter((setting) => setting.type === "provider_parameter_override");
+        expect(overrides).toMatchObject([{ providerId: alternative.id }]);
+        expect(overrides?.[0].changes).toContainEqual(
+          expect.objectContaining({ path: "reasoning.effort", after: "persistent" })
+        );
+      } finally {
+        client.abort();
+        await Promise.all([first.close(), second.close()]);
+      }
+    }
+  );
+
   it("bills the actual priority tier when the initial Responses request finishes preparation after an alternative wins", async () => {
     const [loser, winner] = await Promise.all([startUpstream(), startUpstream()]);
     const client = new AbortController();

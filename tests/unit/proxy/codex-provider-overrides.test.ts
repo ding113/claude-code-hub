@@ -963,6 +963,21 @@ describe("Codex Responses persistent reasoning", () => {
     }
   );
 
+  it.each([
+    "none",
+    { type: "image_generation" },
+    { type: "allowed_tools", tools: [{ type: "image_generation" }] },
+  ])("does not widen tool_choice when clock replaces the last image tool (%j)", (choice) => {
+    const input = { tools: [{ type: "image_generation" }], tool_choice: choice };
+    const result = applyCodexProviderOverrides(
+      { ...provider, codexImageGenerationPreference: "false" },
+      input
+    );
+    expect(result.tools).toEqual([{ type: "clock" }]);
+    expect(result.tool_choice).toBe("none");
+    expect(input.tool_choice).toEqual(choice);
+  });
+
   it("combines summary and image generation with missing reasoning and tools", () => {
     const result = applyCodexProviderOverrides(
       {

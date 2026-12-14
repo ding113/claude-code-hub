@@ -2575,7 +2575,7 @@ export async function undoProviderPatch(
           revertedCount: await (async () => {
             let count = 0;
             for (const { ids, updates } of preimageGroups.values()) {
-              count += await updateProvidersBatch(ids, updates);
+              count += await updateProvidersBatch(ids, updates, "restore");
             }
             return count;
           })(),

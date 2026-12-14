@@ -1710,28 +1710,22 @@ function applyClaudeMetadataUserIdInjectionWithAudit(
 
 export class ProxyForwarder {
   static async send(session: ProxySession): Promise<Response> {
-    let response: Response;
+    let audit: ProxySession["lastFailedCodexAudit"];
     try {
-      response = await ProxyForwarder.sendInternal(session);
+      const response = await ProxyForwarder.sendInternal(session);
+      // A parallel winner has already been synchronized onto the parent.
+      audit = session.codexAttempt?.audit;
+      return response;
     } catch (error) {
+      audit = session.lastFailedCodexAudit;
       await abortReplayOwnership(session, "forward_failed");
-      // Preserve the last attempted provider's audit on an all-provider failure
-      // so operators can diagnose the outbound reasoning/tools/tier mutation.
-      const failedAudit = session.codexAttempt?.audit;
-      if (failedAudit && failedAudit.providerId === session.provider?.id) {
-        session.addSpecialSetting(failedAudit);
+      throw error;
+    } finally {
+      if (audit) {
+        session.addSpecialSetting(audit);
         await persistSpecialSettings(session);
       }
-      throw error;
     }
-
-    // sendInternal has selected a winner and synchronized any parallel attempt.
-    const audit = session.codexAttempt?.audit;
-    if (audit && audit.providerId === session.provider?.id) {
-      session.addSpecialSetting(audit);
-      await persistSpecialSettings(session);
-    }
-    return response;
   }
 
   private static async sendInternal(session: ProxySession): Promise<Response> {
@@ -2596,6 +2590,7 @@ export class ProxyForwarder {
           return response; // ⭐ 成功：立即返回，结束所有循环
         } catch (error) {
           lastError = error as Error;
+          session.lastFailedCodexAudit = session.codexAttempt?.audit;
 
           // ⭐ 1. 分类错误（供应商错误 vs 系统错误 vs 客户端中断）
           // 使用异步版本确保错误规则已加载
@@ -5781,6 +5776,7 @@ export class ProxyForwarder {
       attempt.healthSettlementClaimed = true;
       attempt.healthOutcome = "other_failure";
       lastError = error;
+      session.lastFailedCodexAudit = attempt.session.codexAttempt?.audit;
 
       let errorCategory = await categorizeErrorAsync(error);
       lastErrorCategory = errorCategory;
@@ -7844,6 +7840,7 @@ export class ProxyForwarder {
                   : null
               : null;
           if (stickyWaveForFallback) stickyWaveForFallback.slots = concurrency;
+          session.lastFailedCodexAudit = attempt.session.codexAttempt?.audit;
           lastError = error instanceof Error ? error : new Error(String(error));
           lastErrorCategory = await categorizeErrorAsync(lastError);
           const errorMessage =
