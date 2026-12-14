@@ -152,9 +152,9 @@ func (f *Fixer) filterInert(data []byte) ([]byte, bool) {
 					e.replace(start, end)
 					break
 				}
-				if tail[0] == '\n' || bytes.HasPrefix(tail, []byte("\r\n")) {
+				if tail[0] == '\n' || tail[0] == '\r' {
 					end++
-					if tail[0] == '\r' {
+					if bytes.HasPrefix(tail, []byte("\r\n")) {
 						end++
 					}
 					e.replace(start, end)

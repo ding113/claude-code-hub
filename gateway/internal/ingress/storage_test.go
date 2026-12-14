@@ -283,6 +283,15 @@ func TestConcatenatedZstdWindows(t *testing.T) {
 	if err := load(); err != nil {
 		t.Fatal(err)
 	}
+	s.UploadBuffer = 32 << 20
+	data[5], data[15] = 0x70, 0x74 // Growing from 16 to 24 MiB needs both rings.
+	if err := load(); err != ErrStorage {
+		t.Fatal(err)
+	}
+	data[5], data[15] = 0x74, 0x70
+	if err := load(); err != nil {
+		t.Fatal(err)
+	}
 	s.UploadBuffer = 16 << 20
 	if err := load(); err != ErrStorage {
 		t.Fatal(err)

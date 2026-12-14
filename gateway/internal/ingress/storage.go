@@ -282,7 +282,7 @@ func (s *Storage) Load(r *http.Request) (*Bytes, int64, error) {
 	// The decoded length is an output cap. A larger configured cap must
 	// not consume the entire pool before we can read a small zstd frame.
 	const zstdScratch = 4 << 20
-	zstdWindow := min(max(s.Decoded, 8<<20), s.uploadBudget()-zstdScratch-2*heapThreshold)
+	zstdBudget := s.uploadBudget() - zstdScratch - 2*heapThreshold
 	var workspace int64
 	switch encoding {
 	case "gzip", "x-gzip", "deflate":
@@ -291,7 +291,7 @@ func (s *Storage) Load(r *http.Request) (*Bytes, int64, error) {
 		// Up to 16 MiB of history plus the old ring during resize and tables.
 		workspace = 32 << 20
 	case "zstd":
-		if zstdWindow < zstd.MinWindowSize {
+		if zstdBudget < zstd.MinWindowSize {
 			return nil, 0, ErrStorage
 		}
 		workspace = zstdScratch
@@ -322,17 +322,17 @@ func (s *Storage) Load(r *http.Request) (*Bytes, int64, error) {
 			return nil, 0, err
 		}
 		defer compressed.Close()
-		window, err := zstdHistory(compressed.Raw)
+		window, peak, err := zstdHistory(compressed.Raw)
 		if err != nil {
 			return nil, 0, err
 		}
 		if window > uint64(max(s.Decoded, 8<<20)) {
 			return nil, 0, ErrSize
 		}
-		if window > uint64(zstdWindow) || !reserveBytes(&s.uploads, int64(window), s.uploadBudget()) {
+		if peak > uint64(zstdBudget) || !reserveBytes(&s.uploads, int64(peak), s.uploadBudget()) {
 			return nil, 0, ErrStorage
 		}
-		defer s.uploads.Add(-int64(window))
+		defer s.uploads.Add(-int64(peak))
 		z, err := zstd.NewReader(bytes.NewReader(compressed.Raw), zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true), zstd.WithDecoderMaxMemory(window))
 		if err != nil {
 			return nil, 0, decodeError(err, src)
@@ -383,29 +383,37 @@ func decodeError(err error, src *io.LimitedReader) error {
 
 // zstdHistory skips block payloads without decompressing them. A decoder
 // retains its largest history window across concatenated frames.
-func zstdHistory(raw []byte) (uint64, error) {
-	window := uint64(zstd.MinWindowSize)
+func zstdHistory(raw []byte) (window, peak uint64, err error) {
+	window, peak = 0, zstd.MinWindowSize
 	for len(raw) > 0 {
 		var h zstd.Header
 		if h.Decode(raw) != nil {
-			return 0, ErrEncoding
+			return 0, 0, ErrEncoding
 		}
 		raw = raw[h.HeaderSize:]
 		if h.Skippable {
 			if uint64(h.SkippableSize) > uint64(len(raw)) {
-				return 0, ErrEncoding
+				return 0, 0, ErrEncoding
 			}
 			raw = raw[h.SkippableSize:]
 			continue
 		}
+		next := h.WindowSize
 		if h.SingleSegment {
-			window = max(window, h.FrameContentSize)
-		} else {
-			window = max(window, h.WindowSize)
+			next = h.FrameContentSize
+		}
+		next = max(next, zstd.MinWindowSize)
+		if next > math.MaxInt32 {
+			return 0, 0, ErrSize
+		}
+		// ensureBlockRing allocates the new history before releasing the old one.
+		if next > window {
+			peak = max(peak, window+next)
+			window = next
 		}
 		for {
 			if len(raw) < 3 {
-				return 0, ErrEncoding
+				return 0, 0, ErrEncoding
 			}
 			block := int(raw[0]) | int(raw[1])<<8 | int(raw[2])<<16
 			raw = raw[3:]
@@ -414,10 +422,10 @@ func zstdHistory(raw []byte) (uint64, error) {
 			case 1:
 				size = 1 // RLE stores one byte.
 			case 3:
-				return 0, ErrEncoding
+				return 0, 0, ErrEncoding
 			}
 			if size > len(raw) {
-				return 0, ErrEncoding
+				return 0, 0, ErrEncoding
 			}
 			raw = raw[size:]
 			if block&1 != 0 {
@@ -426,10 +434,10 @@ func zstdHistory(raw []byte) (uint64, error) {
 		}
 		if h.HasCheckSum {
 			if len(raw) < 4 {
-				return 0, ErrEncoding
+				return 0, 0, ErrEncoding
 			}
 			raw = raw[4:]
 		}
 	}
-	return window, nil
+	return max(window, zstd.MinWindowSize), peak, nil
 }

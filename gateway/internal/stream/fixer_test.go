@@ -302,6 +302,12 @@ func BenchmarkStream(b *testing.B) {
 }
 
 func TestKeepEventSeparator(t *testing.T) {
+	line := inert[:len(inert)-1]
+	for _, chunks := range [][]string{{line, "\r"}, {line + "\r"}} {
+		if got, f := run(t, &defaults, "response", chunks...); got != "" || !f.filtered {
+			t.Fatal(got)
+		}
+	}
 	escaped := strings.Replace(inert, "chat.", "chat\\u002e", 1)
 	if got, _ := run(t, &defaults, "response", inert[:len(inert)-1], "\n"+escaped); got != "" {
 		t.Fatal(got)
