@@ -53,7 +53,14 @@ vi.mock("@/lib/session-manager", () => ({
 }));
 
 import { ProxyForwarder } from "@/app/v1/_lib/proxy/forwarder";
-import { ProxyError } from "@/app/v1/_lib/proxy/errors";
+import * as routingCore from "@/app/v1/_lib/proxy/routing-core";
+import { LocalCapacityError } from "@/lib/memory/governor";
+import {
+  categorizeErrorAsync,
+  ErrorCategory,
+  LocalRequestError,
+  ProxyError,
+} from "@/app/v1/_lib/proxy/errors";
 import { ProxySession } from "@/app/v1/_lib/proxy/session";
 import type { Provider } from "@/types/provider";
 
@@ -139,6 +146,33 @@ describe("ProxyForwarder - thinking signature rectifier", () => {
       enableThinkingSignatureRectifier: true,
       enableHighConcurrencyMode: false,
     });
+  });
+
+  test("本地校验失败不触发供应商重试", async () => {
+    const invalid = new LocalRequestError("Invalid request: tools must be an array.");
+    expect(invalid.statusCode).toBe(400);
+    expect(await categorizeErrorAsync(invalid)).toBe(ErrorCategory.NON_RETRYABLE_CLIENT_ERROR);
+  });
+
+  test("整流展开时保留本地容量错误", async () => {
+    const session = createSession();
+    session.setProvider(createAnthropicProvider());
+    const failure = new LocalCapacityError();
+    const expand = vi.spyOn(routingCore, "expandBody").mockRejectedValueOnce(failure);
+    const forward = vi
+      .spyOn(ProxyForwarder as any, "doForward")
+      .mockImplementationOnce(async () => {
+        Object.assign(session.request, { coreBody: { id: "held" } });
+        throw new ProxyError("Invalid `signature` in `thinking` block", 400);
+      });
+    try {
+      await expect(ProxyForwarder.send(session)).rejects.toBe(failure);
+      expect(forward).toHaveBeenCalledTimes(1);
+      expect(mocks.recordFailure).not.toHaveBeenCalled();
+    } finally {
+      forward.mockRestore();
+      expand.mockRestore();
+    }
   });
 
   test("首次命中特定 400 错误时应整流并对同供应商重试一次（成功后不抛错）", async () => {

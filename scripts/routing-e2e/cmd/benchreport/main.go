@@ -105,7 +105,7 @@ func row(label string, r benchResult, ok bool) string {
 	return fmt.Sprintf("| %s | %d/%d | %s | %.1f | %.0f | %.0f | %.0f | %.2f | %d | %s |",
 		label, r.Load.OK, r.Load.Requests, errs(r.Load.Errors), r.Load.RPS,
 		r.Load.OverheadTotal.P50, r.Load.OverheadTotal.P99,
-		max(r.App.PeakMemoryMiB, r.App.CgroupPeakMiB), r.App.AvgCPUCores, r.App.OOMKillEvents, acct)
+		r.App.PeakMemoryMiB, r.App.AvgCPUCores, r.App.OOMKillEvents, acct)
 }
 
 func main() {

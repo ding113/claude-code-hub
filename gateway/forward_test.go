@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -149,6 +150,10 @@ func TestResetBeforeHeadersKeepsHTTP2Fallback(t *testing.T) {
 
 func TestTimeoutFromEnv(t *testing.T) {
 	const key = "CCH_TEST_TIMEOUT"
+	t.Setenv(key, "")
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatal(err)
+	}
 	const fallback = 10 * time.Minute
 	if got := timeoutFromEnv(key, fallback); got != fallback {
 		t.Fatal(got)
@@ -275,5 +280,19 @@ func TestUploadCloseDropsBodyAndLease(t *testing.T) {
 		if n, err := u.Read(make([]byte, 1)); n != 0 || err != io.EOF {
 			t.Fatalf("read after close: %d, %v", n, err)
 		}
+	}
+}
+
+func TestHeadControlResponse(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "12")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer up.Close()
+	w := httptest.NewRecorder()
+	g := &gateway{upstream: newTransportPool()}
+	g.forward(w, wireRequest(t, attempt{URL: up.URL, Method: http.MethodHead}, ""))
+	if w.Code != 200 || w.Header().Get("Content-Length") != "" || w.Body.Len() != 0 {
+		t.Fatal(w)
 	}
 }

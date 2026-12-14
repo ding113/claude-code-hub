@@ -117,6 +117,7 @@ import {
   isProviderLocalModelUnavailableError,
   isRetryableUpstreamStorageCapacityError,
   isSSLCertificateError,
+  LocalRequestError,
   ProxyError,
   sanitizeUrl,
 } from "./errors";
@@ -155,6 +156,7 @@ import {
   isControlHeader,
   isCoreStream,
   ROUTING_BODY_HEADER,
+  rejectCoreStream,
   routingSocket,
   snapshotBody,
 } from "./routing-core";
@@ -708,6 +710,7 @@ type ReactiveRectifierType =
   | "gemini_function_id_rectifier";
 
 type ReactiveRectifierResult =
+  | { expansionError: Error; aborted: boolean }
   | { matched: false }
   | {
       matched: true;
@@ -1471,6 +1474,7 @@ async function tryApplyReactiveRectifier(params: {
   retryState: ReactiveRectifierRetryState;
 }): Promise<ReactiveRectifierResult> {
   if (
+    params.error instanceof LocalRequestError ||
     isProviderLocalModelUnavailableError(params.error) ||
     isRetryableUpstreamStorageCapacityError(params.error)
   ) {
@@ -1523,7 +1527,21 @@ async function tryApplyReactiveRectifier(params: {
     }
 
     if (requestSession.request.coreBody) {
-      await expandBody(requestSession.request, requestSession.clientAbortSignal);
+      try {
+        await expandBody(requestSession.request, requestSession.clientAbortSignal);
+      } catch (cause) {
+        const aborted =
+          requestSession.clientAbortSignal?.aborted === true ||
+          (cause instanceof Error && isClientAbortError(cause));
+        return {
+          aborted,
+          expansionError: aborted
+            ? new ProxyError("Request aborted by client", 499, undefined, true)
+            : cause instanceof Error
+              ? cause
+              : new Error("Request body expansion failed", { cause }),
+        };
+      }
     }
     const requestDetailsBeforeRectify = buildRequestDetails(requestSession);
     const mutableMessage = structuredClone(
@@ -2097,8 +2115,10 @@ export class ProxyForwarder {
             session,
             response
           );
+          const isHead = session.method === "HEAD";
           const isSSE =
-            normalizedContentType.includes("text/event-stream") || forceCodexResponsesStream;
+            !isHead &&
+            (normalizedContentType.includes("text/event-stream") || forceCodexResponsesStream);
           const isHtml =
             normalizedContentType.includes("text/html") ||
             normalizedContentType.includes("application/xhtml+xml");
@@ -2193,6 +2213,7 @@ export class ProxyForwarder {
                     runtime.responseController?.signal.aborted === true &&
                     session.clientAbortSignal?.aborted !== true;
 
+                  rejectCoreStream(response);
                   void gateReader.cancel("stream_gate_precommit").catch(() => undefined);
                   // response-handler 不会接手该响应：本层负责清理计时器与 agent 引用
                   runtime.clearResponseTimeout?.();
@@ -2324,7 +2345,7 @@ export class ProxyForwarder {
           const hasValidContentLength = contentLengthBytes !== null;
 
           // 检测 Content-Length: 0 的情况
-          if (contentLengthBytes === 0) {
+          if (!isHead && contentLengthBytes === 0) {
             throw new EmptyResponseError(currentProvider.id, currentProvider.name, "empty_body");
           }
 
@@ -2337,7 +2358,8 @@ export class ProxyForwarder {
           let inspectedTruncated = false;
           // Replay owner 的 buffered JSON 必须在提交前完整验证，确保 malformed body 能进入
           // 现有 provider fallback，且不会被 ResponseHandler 持久化为 completed Replay。
-          const shouldStrictValidateReplayJson = isJson && session.replayState?.role === "owner";
+          const shouldStrictValidateReplayJson =
+            !isHead && isJson && session.replayState?.role === "owner";
           let replayJsonValidationExceededLimit = false;
           // 普通非 Replay 请求仍不会对“大体积 JSON”做假 200 检测（例如 Content-Length > 32KiB）。
           // 原因：
@@ -2350,7 +2372,8 @@ export class ProxyForwarder {
             contentLengthBytes <= NON_STREAM_BODY_INSPECTION_MAX_BYTES;
           // Fake-200 detection is a core failover guard, so it remains active in
           // high-concurrency mode even though optional diagnostics are disabled.
-          const shouldInspectBody = isHtml || !hasValidContentLength || shouldInspectJson;
+          const shouldInspectBody =
+            !isHead && (isHtml || !hasValidContentLength || shouldInspectJson);
           if (shouldStrictValidateReplayJson) {
             const validationLimit = getEnvConfig().REPLAY_MAX_PAYLOAD_BYTES;
             if (contentLengthBytes !== null && contentLengthBytes > validationLimit) {
@@ -2436,7 +2459,11 @@ export class ProxyForwarder {
 
           // 对于缺失或非法 Content-Length 的情况，需要 clone 并检查响应体
           // 注意：这会增加一定的性能开销，但对于非流式响应是可接受的
-          if ((!contentLength || !hasValidContentLength) && !replayJsonValidationExceededLimit) {
+          if (
+            !isHead &&
+            (!contentLength || !hasValidContentLength) &&
+            !replayJsonValidationExceededLimit
+          ) {
             const responseText = inspectedText ?? "";
 
             if (!responseText || responseText.trim() === "") {
@@ -2772,6 +2799,9 @@ export class ProxyForwarder {
             retryState: reactiveRectifierRetryState,
           });
 
+          if ("expansionError" in reactiveRectifierResult) {
+            throw reactiveRectifierResult.expansionError;
+          }
           if (reactiveRectifierResult.matched) {
             if (!reactiveRectifierResult.applied) {
               if (reactiveRectifierResult.reason === "not_applicable") {
@@ -3351,7 +3381,6 @@ export class ProxyForwarder {
     const [session, provider, , , , , externalSignal, , onLocalAdmissionWait] = args;
     if (
       !provider ||
-      (routingSocket() && !args[5] && !provider.proxyUrl?.trim()) ||
       !mapProviderTypeToFamily(provider.providerType) ||
       !isStreamGatePrecommitActive(session.isHighConcurrencyModeEnabled())
     ) {
@@ -3379,7 +3408,9 @@ export class ProxyForwarder {
     };
     try {
       const response = await ProxyForwarder.doForwardPrepared(...preparedArgs);
+      // The response encoding determines whether Go can own this stream.
       if (
+        isCoreStream(response) ||
         !response.body ||
         (!response.headers.get("content-type")?.toLowerCase().includes("text/event-stream") &&
           !shouldForceCodexResponsesStreamHandling(session, response))
@@ -3877,7 +3908,7 @@ export class ProxyForwarder {
               attemptMessage.tools != null &&
               !Array.isArray(attemptMessage.tools)
             ) {
-              throw new ProxyError("Invalid request: tools must be an array.", 400);
+              throw new LocalRequestError("Invalid request: tools must be an array.");
             }
             const { request, audit } = applyCodexProviderOverridesWithAudit(
               provider,
@@ -5898,6 +5929,13 @@ export class ProxyForwarder {
         retryState: attempt.reactiveRectifierRetryState,
       });
 
+      if ("expansionError" in reactiveRectifierResult) {
+        if (settled || winnerCommitted || attempt.settled) return;
+        const { aborted, expansionError } = reactiveRectifierResult;
+        abortAllAttempts(undefined, aborted ? "client_abort" : "local_capacity_exceeded");
+        await settleFailure(expansionError);
+        return;
+      }
       if (reactiveRectifierResult.matched) {
         if (!reactiveRectifierResult.applied) {
           if (reactiveRectifierResult.reason === "not_applicable") {
@@ -7945,6 +7983,26 @@ export class ProxyForwarder {
             retryAttemptNumber: attempt.requestAttemptCount + 1,
             retryState: attempt.reactiveRectifierRetryState,
           });
+          if (committed || settled || !attempt.pending) return;
+          if ("expansionError" in rectifier) {
+            const { aborted, expansionError } = rectifier;
+            if (aborted) {
+              attempt.pending = false;
+              coordinator.cancelRequest();
+              cleanupAttempt(attempt, "client_abort");
+              await settleFailure(expansionError, {
+                preserveBinding: true,
+                cancellationKind: "client_abort",
+              });
+            } else {
+              cleanupAttempt(attempt, null, {
+                statusCode: isLocalCapacityError(expansionError) ? 429 : 500,
+                reason: "local_overload",
+              });
+              await settleFailure(expansionError, { preserveBinding: true });
+            }
+            return;
+          }
           if (rectifier.matched && rectifier.applied) {
             const reservationEpoch = coordinator.epochs;
             const retrySetupReservation: DiscoveryRetrySetupReservation = {

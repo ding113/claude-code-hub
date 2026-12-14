@@ -17,17 +17,18 @@ type Config struct {
 }
 
 type Fixer struct {
-	config      Config
-	responses   bool
-	passthrough bool
-	pending     []byte
-	start       time.Time
-	total       int64
-	encoding    string
-	sse         bool
-	filtered    bool
-	skipBlank   bool
-	json        bool
+	config       Config
+	responses    bool
+	passthrough  bool
+	pending      []byte
+	start        time.Time
+	total        int64
+	encoding     string
+	sse          bool
+	filtered     bool
+	heldInert    []byte
+	frameStarted bool
+	json         bool
 }
 
 // New returns a transform for one upstream stream. A nil config disables
@@ -44,10 +45,16 @@ func New(config *Config, format string) *Fixer {
 // Pass final=true once, at EOF, to flush any unterminated line.
 func (f *Fixer) Push(chunk []byte, final bool, emit func([]byte) error) error {
 	f.total += int64(len(chunk))
-	if !f.passthrough && len(chunk) > f.config.MaxFixSize-len(f.pending) {
+	if !f.passthrough && len(chunk) > f.config.MaxFixSize-len(f.pending)-len(f.heldInert) {
 		// v0.9.8 permanently switches to raw bytes when the pending prefix
 		// plus the next upstream chunk is too large, even if it contains LF.
 		f.passthrough = true
+		if len(f.heldInert) > 0 {
+			if err := emit(f.heldInert); err != nil {
+				return err
+			}
+			f.heldInert = nil
+		}
 		if len(f.pending) > 0 {
 			err := emit(f.pending)
 			f.pending = nil
@@ -88,8 +95,16 @@ func (f *Fixer) Push(chunk []byte, final bool, emit func([]byte) error) error {
 		}
 		f.pending = append(f.pending, chunk...)
 	}
-	if final && len(f.pending) > 0 {
-		return f.flush(emit)
+	if final {
+		if len(f.pending) > 0 {
+			if err := f.flush(emit); err != nil {
+				return err
+			}
+		}
+		if len(f.heldInert) > 0 {
+			f.filtered = true
+			f.heldInert = nil
+		}
 	}
 	return nil
 }
@@ -122,7 +137,7 @@ func (f *Fixer) process(data []byte, emit func([]byte) error) error {
 		data, changed = fixJSONLines(data, f.config)
 		f.json = f.json || changed
 	}
-	if f.responses && (f.skipBlank || bytes.Contains(data, []byte(`"chat.completion.chunk"`))) {
+	if f.responses {
 		var changed bool
 		data, changed = f.filterInert(data)
 		f.filtered = f.filtered || changed

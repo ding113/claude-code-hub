@@ -21,36 +21,53 @@ import (
 // data. JSON validity and duplicate keys still belong to the usual parser.
 const maxJSONDepth = 1024
 
-func exceedsJSONDepth(raw []byte) bool {
-	// No per-byte parser loop for small messages or large inline media.
-	if len(raw) <= maxJSONDepth || bytes.Count(raw, []byte("["))+bytes.Count(raw, []byte("{")) <= maxJSONDepth {
-		return false
+// jsondoc v0.3 indexes containers and strings >= 256 bytes in two
+// 32-bit slices. Allow for growth, scan frames and duplicate-name tables.
+func scanBudget(raw []byte) (int64, bool) {
+	if len(raw) <= maxProjectionBytes && bytes.Count(raw, []byte("["))+bytes.Count(raw, []byte("{")) <= maxJSONDepth {
+		return 0, true
 	}
-	depth := 0
-	quoted := false
+	var depth, peak int
+	var slots, members, separators, escapedKeys int64
 	for i := 0; i < len(raw); i++ {
-		if quoted {
-			switch raw[i] {
-			case '\\':
-				i++
-			case '"':
-				quoted = false
-			}
-			continue
-		}
 		switch raw[i] {
 		case '"':
-			quoted = true
+			start := i
+			escaped := false
+			for i++; i < len(raw) && raw[i] != '"'; i++ {
+				if raw[i] == '\\' {
+					escaped = true
+					i++
+				}
+			}
+			if i-start+1 >= 256 {
+				slots++
+			}
+			if escaped {
+				next := bytes.TrimLeft(raw[min(i+1, len(raw)):], " \t\r\n")
+				if len(next) > 0 && next[0] == ':' {
+					escapedKeys += int64(i - start)
+				}
+			}
 		case '{', '[':
+			slots++
 			depth++
 			if depth > maxJSONDepth {
-				return true
+				return 0, false
 			}
+			peak = max(peak, depth)
 		case '}', ']':
 			depth--
+		case ',':
+			separators++
+		case ':':
+			members++
 		}
 	}
-	return false
+	slots = max(slots, int64(len(raw)/4096+16))
+	// Every non-empty array has one initial child and another per comma.
+	// Account for jsondoc's optional 20-byte child entries and slice growth.
+	return 4096 + 32*slots + 64*(slots+separators) + 96*members + 128*int64(peak) + 3*escapedKeys, true
 }
 
 type bodyRegistry struct {
@@ -211,6 +228,13 @@ func (b *requestBody) inspect(input inspectionRequest) inspection {
 		}
 	}
 
+	// JS joins segments before UTF-8 encoding and preserves unpaired
+	// surrogates in structured fingerprints. Keep that path for all formats.
+	for _, field := range []string{"messages", "contents", "input", "system", "instructions", "systemInstruction", "system_instruction", "tools"} {
+		if hasSurrogateEscape(root.Get(field).Raw()) {
+			return out
+		}
+	}
 	msgs := root.Get("messages")
 	if !msgs.IsArray() {
 		msgs = responsesInput
@@ -237,11 +261,6 @@ func (b *requestBody) inspect(input inspectionRequest) inspection {
 		}
 	}
 	if responsesInput.IsArray() {
-		// JS joins text segments before UTF-8 encoding. A surrogate pair
-		// split across two segments cannot be hashed one segment at a time.
-		if raw := responsesInput.Raw(); bytes.Contains(raw, []byte(`\ud`)) || bytes.Contains(raw, []byte(`\uD`)) {
-			return out
-		}
 		out.CodexHash = identity.CodexHash(responsesInput)
 		for item := range responsesInput.Elements() {
 			if item.Get("type").Equal("compaction_trigger") {
@@ -257,6 +276,19 @@ func (b *requestBody) inspect(input inspectionRequest) inspection {
 	}
 	out.Message = message
 	return out
+}
+
+func hasSurrogateEscape(raw []byte) bool {
+	for {
+		i := bytes.IndexByte(raw, '\\')
+		if i < 0 || i+6 > len(raw) {
+			return false
+		}
+		if raw[i+1] == 'u' && (raw[i+2] == 'd' || raw[i+2] == 'D') && raw[i+3] >= '8' {
+			return true
+		}
+		raw = raw[i+2:]
+	}
 }
 
 // Probe and warmup guards compare short ASCII words after String.trim().

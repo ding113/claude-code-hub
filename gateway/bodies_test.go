@@ -258,6 +258,7 @@ func TestProjectionUsesArrayHistoryAndFallsBackForSurrogatePairs(t *testing.T) {
 		body string
 		want int
 	}{
+		{`"input":[],"tools":[{"input_schema":{"description":"\ud800"}}]`, -1},
 		{`"messages":{},"input":[{},{}]`, 2},
 		{`"messages":null,"input":false,"contents":[{},{},{}]`, 3},
 		{`"input":[{"role":"user","content":[{"type":"input_text","text":"\uD83D"},{"type":"input_text","text":"\uDE00"}]}]`, -1},

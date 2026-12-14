@@ -15,6 +15,7 @@ import {
   handoffStream,
   isControlHeader,
   isCoreStream,
+  rejectCoreStream,
   originalBody,
   routingResult,
   snapshotBody,
@@ -321,6 +322,16 @@ describe("routing control socket", () => {
     expect(error).toBeInstanceOf(Error);
     expect(isLocalCapacityError(error)).toBe(id === "no-space");
     expect(source.destroyed).toBe(true);
+  });
+  it("releases a rejected parked stream even after prefix EOF", async () => {
+    const raw = await callRoutingCore("/park", { id: "eof" });
+    const response = gateResponse(raw, {});
+    if (!response) throw new Error("not parked");
+    expect(await response.text()).toBe("");
+    expect(raw.destroyed).toBe(false);
+    rejectCoreStream(response);
+    expect(raw.destroyed).toBe(true);
+    expect(isCoreStream(response)).toBe(false);
   });
   it("handles a closed gate, a rejected stream and a normal response", async () => {
     const plain = await callRoutingCore("/rank", {});

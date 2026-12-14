@@ -226,3 +226,74 @@ func TestCompressedLimitDoesNotOverflow(t *testing.T) {
 		t.Fatal(n)
 	}
 }
+
+func TestDecoderReservationBeforeRead(t *testing.T) {
+	for _, encoding := range []string{"gzip", "deflate", "br", "zstd"} {
+		s := Storage{Limits: Limits{Compressed: 1 << 20, Decoded: 1 << 20, UploadBuffer: heapThreshold}}
+		src := strings.NewReader("invalid")
+		r := httptest.NewRequest("POST", "/", src)
+		r.Header.Set("Content-Encoding", encoding)
+		if _, _, err := s.Load(r); err != ErrStorage || src.Len() != 7 || s.uploads.Load() != 0 {
+			t.Fatal(encoding, err)
+		}
+		s.UploadBuffer = defaultUploadBudget
+		if _, _, err := s.Load(r); err == nil || s.uploads.Load() != 0 {
+			t.Fatal(encoding, err)
+		}
+	}
+}
+
+func TestZstdOutputLimitAboveUploadBudget(t *testing.T) {
+	s := Storage{Limits: Limits{Compressed: 1 << 20, Decoded: 256 << 20, UploadBuffer: 128 << 20}}
+	s.uploads.Store(100 << 20) // An unrelated upload must not block a small frame.
+	packed := compressed(t, "zstd", []byte("small"))
+	req := httptest.NewRequest("POST", "/", bytes.NewReader(packed))
+	req.Header.Set("Content-Encoding", "zstd")
+	b, _, err := s.Load(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b.Raw) != "small" {
+		t.Error("incorrect zstd output")
+	}
+	b.Close()
+	if s.uploads.Load() != 100<<20 {
+		t.Error("leaked workspace")
+	}
+}
+
+func TestConcatenatedZstdWindows(t *testing.T) {
+	frame := []byte{0x28, 0xb5, 0x2f, 0xfd, 0, 0, 9, 0, 0, '{'}
+	data := append([]byte(nil), frame...)
+	frame[5], frame[9] = 0x70, '}'
+	data = append(data, frame...)
+	s := Storage{Limits: Limits{Compressed: 100, Decoded: 100 << 20}}
+	load := func() error {
+		r := httptest.NewRequest("POST", "/", bytes.NewReader(data))
+		r.Header.Set("Content-Encoding", "zstd")
+		b, _, err := s.Load(r)
+		if b != nil {
+			defer b.Close()
+			if string(b.Raw) != "{}" {
+				t.Fatal("wrong response")
+			}
+		}
+		return err
+	}
+	if err := load(); err != nil {
+		t.Fatal(err)
+	}
+	s.UploadBuffer = 32 << 20
+	data[5], data[15] = 0x70, 0x74 // Growing from 16 to 24 MiB needs both rings.
+	if err := load(); err != ErrStorage {
+		t.Fatal(err)
+	}
+	data[5], data[15] = 0x74, 0x70
+	if err := load(); err != nil {
+		t.Fatal(err)
+	}
+	s.UploadBuffer = 16 << 20
+	if err := load(); err != ErrStorage {
+		t.Fatal(err)
+	}
+}

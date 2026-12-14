@@ -2741,6 +2741,9 @@ export class ProxyResponseHandler {
     const snapshotSession = session as ProxySession & {
       detailSnapshotResponseBeforeSource?: Response | null;
     };
+    if (session.method === "HEAD") {
+      return ProxyResponseHandler.handleNonStream(session, response);
+    }
     if (isCoreStream(response) && session.provider) {
       const provider = session.provider;
       return handoffStream(

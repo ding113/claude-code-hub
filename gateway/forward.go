@@ -238,6 +238,12 @@ func (g *gateway) forward(w http.ResponseWriter, r *http.Request) {
 	for key, values := range resp.Header {
 		w.Header()[key] = values
 	}
+	if req.Method == http.MethodHead {
+		// The control request is a POST with no response payload.
+		w.Header().Del("Content-Length")
+		w.WriteHeader(resp.StatusCode)
+		return
+	}
 	if a.Stream != nil && a.Stream.Owner != "" && resp.StatusCode == http.StatusOK && resp.Header.Get("Content-Encoding") == "" && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
 		if err := g.serveStream(ctx, cancel, w, resp, a.Stream); err != nil {
 			panic(http.ErrAbortHandler)

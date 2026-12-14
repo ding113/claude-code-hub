@@ -301,7 +301,8 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		proxyError(w, status, err.Error())
 		return
 	}
-	if exceedsJSONDepth(stored.Raw) {
+	indexBytes, ok := scanBudget(stored.Raw)
+	if !ok {
 		stored.Close()
 		proxyError(w, http.StatusBadRequest, "JSON nesting limit exceeded")
 		return
@@ -321,6 +322,11 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			r.Body = &upload{reader: bytes.NewReader(stored.Raw), release: stored.Close}
 		}
 	} else {
+		if !stored.ReserveIndex(indexBytes) {
+			stored.Close()
+			proxyError(w, http.StatusTooManyRequests, ingress.ErrStorage.Error())
+			return
+		}
 		entry := g.bodies.add(stored, wireSize)
 		defer g.bodies.remove(entry.id)
 		r.Header.Set(bodyHeader, entry.id)

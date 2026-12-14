@@ -136,7 +136,7 @@ func TestNestingLimitBeforeProjection(t *testing.T) {
 	quoted, _ := json.Marshal(strings.Repeat("\"\\[{", maxJSONDepth))
 	wide := "[" + strings.Repeat("{},", maxJSONDepth) + "{}]"
 	for _, raw := range []string{nested(maxJSONDepth), string(quoted), wide} {
-		if !json.Valid([]byte(raw)) || exceedsJSONDepth([]byte(raw)) {
+		if _, ok := scanBudget([]byte(raw)); !json.Valid([]byte(raw)) || !ok {
 			t.Fatalf("valid, shallow input refused (%d bytes)", len(raw))
 		}
 	}
@@ -288,6 +288,7 @@ func TestSlowPublicWriterHasDeadline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer res.Body.Close()
 	select {
 	case err := <-done:
 		if err == nil {
@@ -296,7 +297,6 @@ func TestSlowPublicWriterHasDeadline(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("public write deadline did not release the slow client")
 	}
-	_ = res.Body.Close()
 }
 
 func TestSupervisor(t *testing.T) {
@@ -456,5 +456,53 @@ func TestInlineUploadCanReuseBudgetWhileResponseIsOpen(t *testing.T) {
 		if res.StatusCode != http.StatusOK {
 			t.Fatalf("upload did not return capacity before stream completion: %s", res.Status)
 		}
+	}
+}
+
+func TestIndexBudgetHeldUntilFinalReference(t *testing.T) {
+	s := &ingress.Storage{Limits: ingress.Limits{Directory: t.TempDir(), Spill: 2 << 20, UploadBuffer: 1 << 20}}
+	g := &gateway{storage: s}
+	dense := "{\"x\":[" + strings.Repeat("{},", 50000) + "{}]}"
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(dense)))
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("dense index status=%d", w.Code)
+	}
+
+	raw := "{\"padding\":\"" + strings.Repeat("[:{", 50000) + "\"}"
+	b, wire, err := s.Load(httptest.NewRequest("POST", "/", strings.NewReader(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, ok := scanBudget(b.Raw)
+	if !ok || n > 32768 || !b.ReserveIndex(s.UploadBuffer) {
+		t.Fatalf("media budget %d", n)
+	}
+	entry := g.bodies.add(b, wire)
+	held := g.bodies.acquire(entry.id)
+	g.bodies.remove(entry.id)
+	load := func() error {
+		b, _, err := s.Load(httptest.NewRequest("POST", "/", strings.NewReader("x")))
+		if b != nil {
+			b.Close()
+		}
+		return err
+	}
+	if load() != ingress.ErrStorage {
+		t.Fatal("index lease released early")
+	}
+	g.bodies.release(held)
+	if err := load(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSparseIndexAndSurrogates(t *testing.T) {
+	raw := []byte("[" + strings.Repeat("0,"+strings.Repeat(" ", 131), 2000) + "0]")
+	if n, ok := scanBudget(raw); !ok || n < 2000*20 {
+		t.Fatal(n)
+	}
+	if !hasSurrogateEscape([]byte("\\ud800")) || hasSurrogateEscape([]byte("\\\\udata")) {
+		t.Fatal("escaped surrogate")
 	}
 }
