@@ -28,7 +28,7 @@ func scanBudget(raw []byte) (int64, bool) {
 		return 0, true
 	}
 	var depth, peak int
-	var slots, members, escapedKeys int64
+	var slots, members, separators, escapedKeys int64
 	for i := 0; i < len(raw); i++ {
 		switch raw[i] {
 		case '"':
@@ -58,12 +58,16 @@ func scanBudget(raw []byte) (int64, bool) {
 			peak = max(peak, depth)
 		case '}', ']':
 			depth--
+		case ',':
+			separators++
 		case ':':
 			members++
 		}
 	}
 	slots = max(slots, int64(len(raw)/4096+16))
-	return 4096 + 32*slots + 96*members + 128*int64(peak) + 3*escapedKeys, true
+	// Every non-empty array has one initial child and another per comma.
+	// Account for jsondoc's optional 20-byte child entries and slice growth.
+	return 4096 + 32*slots + 64*(slots+separators) + 96*members + 128*int64(peak) + 3*escapedKeys, true
 }
 
 type bodyRegistry struct {
@@ -226,8 +230,10 @@ func (b *requestBody) inspect(input inspectionRequest) inspection {
 
 	// JS joins segments before UTF-8 encoding and preserves unpaired
 	// surrogates in structured fingerprints. Keep that path for all formats.
-	if raw := b.bytes.Raw; bytes.Contains(raw, []byte("\\ud")) || bytes.Contains(raw, []byte("\\uD")) {
-		return out
+	for _, field := range []string{"messages", "contents", "input", "system"} {
+		if hasSurrogateEscape(root.Get(field).Raw()) {
+			return out
+		}
 	}
 	msgs := root.Get("messages")
 	if !msgs.IsArray() {
@@ -270,6 +276,19 @@ func (b *requestBody) inspect(input inspectionRequest) inspection {
 	}
 	out.Message = message
 	return out
+}
+
+func hasSurrogateEscape(raw []byte) bool {
+	for {
+		i := bytes.IndexByte(raw, '\\')
+		if i < 0 || i+6 > len(raw) {
+			return false
+		}
+		if raw[i+1] == 'u' && (raw[i+2] == 'd' || raw[i+2] == 'D') && raw[i+3] >= '8' {
+			return true
+		}
+		raw = raw[i+2:]
+	}
 }
 
 // Probe and warmup guards compare short ASCII words after String.trim().

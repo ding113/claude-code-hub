@@ -2,6 +2,7 @@
 package ingress
 
 import (
+	"bufio"
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
@@ -294,7 +295,7 @@ func (s *Storage) Load(r *http.Request) (*Bytes, int64, error) {
 		if zstdWindow < zstd.MinWindowSize {
 			return nil, 0, ErrStorage
 		}
-		workspace = zstdWindow + zstdScratch
+		workspace = zstdScratch
 	default:
 		return nil, 0, fmt.Errorf("%w: unsupported content encoding", ErrEncoding)
 	}
@@ -315,8 +316,38 @@ func (s *Storage) Load(r *http.Request) (*Bytes, int64, error) {
 	case "br":
 		reader = brotli.NewReader(src)
 	case "zstd":
+		// Bound the decoder to the admitted window across all frames. Read
+		// only the header, including for short or chunked inputs. Keep an
+		// 8 MiB floor for concatenated frames from standard streaming writers.
+		buffered := bufio.NewReader(src)
+		var header zstd.Header
+		for n := 4; ; n++ {
+			p, err := buffered.Peek(n)
+			if err != nil {
+				return nil, 0, decodeError(err, src)
+			}
+			err = header.Decode(p)
+			if err == nil {
+				break
+			}
+			if err != io.ErrUnexpectedEOF || n >= zstd.HeaderMaxSize {
+				return nil, 0, decodeError(err, src)
+			}
+		}
+		window := header.WindowSize
+		if header.SingleSegment {
+			window = header.FrameContentSize
+		}
+		if window > uint64(zstdWindow) {
+			return nil, 0, ErrSize
+		}
+		zstdWindow = max(int64(window), min(zstdWindow, 8<<20))
+		if !reserveBytes(&s.uploads, zstdWindow, s.uploadBudget()) {
+			return nil, 0, ErrStorage
+		}
+		defer s.uploads.Add(-zstdWindow)
 		// s.read separately enforces the configured output limit.
-		z, err := zstd.NewReader(src, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true), zstd.WithDecoderMaxMemory(uint64(zstdWindow)))
+		z, err := zstd.NewReader(buffered, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true), zstd.WithDecoderMaxMemory(uint64(zstdWindow)))
 		if err != nil {
 			return nil, 0, decodeError(err, src)
 		}

@@ -146,7 +146,7 @@ func (f *Fixer) filterInert(data []byte) ([]byte, bool) {
 				e.replace(start, end)
 			}
 			f.frameStarted, skipBlank = false, false
-		case bytes.Contains(line, []byte("chat.completion.chunk")) && isInert(dataLine(line)):
+		case (bytes.Contains(line, []byte("chat.completion.chunk")) || bytes.Contains(line, []byte("\\u"))) && isInert(dataLine(line)):
 			e.replace(start, end)
 			skipBlank = true
 		default:

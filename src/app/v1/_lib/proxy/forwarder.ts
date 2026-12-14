@@ -2115,8 +2115,10 @@ export class ProxyForwarder {
             session,
             response
           );
+          const isHead = session.method === "HEAD";
           const isSSE =
-            normalizedContentType.includes("text/event-stream") || forceCodexResponsesStream;
+            !isHead &&
+            (normalizedContentType.includes("text/event-stream") || forceCodexResponsesStream);
           const isHtml =
             normalizedContentType.includes("text/html") ||
             normalizedContentType.includes("application/xhtml+xml");
@@ -2343,7 +2345,7 @@ export class ProxyForwarder {
           const hasValidContentLength = contentLengthBytes !== null;
 
           // 检测 Content-Length: 0 的情况
-          if (contentLengthBytes === 0) {
+          if (!isHead && contentLengthBytes === 0) {
             throw new EmptyResponseError(currentProvider.id, currentProvider.name, "empty_body");
           }
 
@@ -2356,7 +2358,8 @@ export class ProxyForwarder {
           let inspectedTruncated = false;
           // Replay owner 的 buffered JSON 必须在提交前完整验证，确保 malformed body 能进入
           // 现有 provider fallback，且不会被 ResponseHandler 持久化为 completed Replay。
-          const shouldStrictValidateReplayJson = isJson && session.replayState?.role === "owner";
+          const shouldStrictValidateReplayJson =
+            !isHead && isJson && session.replayState?.role === "owner";
           let replayJsonValidationExceededLimit = false;
           // 普通非 Replay 请求仍不会对“大体积 JSON”做假 200 检测（例如 Content-Length > 32KiB）。
           // 原因：
@@ -2369,7 +2372,8 @@ export class ProxyForwarder {
             contentLengthBytes <= NON_STREAM_BODY_INSPECTION_MAX_BYTES;
           // Fake-200 detection is a core failover guard, so it remains active in
           // high-concurrency mode even though optional diagnostics are disabled.
-          const shouldInspectBody = isHtml || !hasValidContentLength || shouldInspectJson;
+          const shouldInspectBody =
+            !isHead && (isHtml || !hasValidContentLength || shouldInspectJson);
           if (shouldStrictValidateReplayJson) {
             const validationLimit = getEnvConfig().REPLAY_MAX_PAYLOAD_BYTES;
             if (contentLengthBytes !== null && contentLengthBytes > validationLimit) {
@@ -2455,7 +2459,11 @@ export class ProxyForwarder {
 
           // 对于缺失或非法 Content-Length 的情况，需要 clone 并检查响应体
           // 注意：这会增加一定的性能开销，但对于非流式响应是可接受的
-          if ((!contentLength || !hasValidContentLength) && !replayJsonValidationExceededLimit) {
+          if (
+            !isHead &&
+            (!contentLength || !hasValidContentLength) &&
+            !replayJsonValidationExceededLimit
+          ) {
             const responseText = inspectedText ?? "";
 
             if (!responseText || responseText.trim() === "") {

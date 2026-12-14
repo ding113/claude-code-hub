@@ -496,3 +496,13 @@ func TestIndexBudgetHeldUntilFinalReference(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSparseIndexAndSurrogates(t *testing.T) {
+	raw := []byte("[" + strings.Repeat("0,"+strings.Repeat(" ", 131), 2000) + "0]")
+	if n, ok := scanBudget(raw); !ok || n < 2000*20 {
+		t.Fatal(n)
+	}
+	if !hasSurrogateEscape([]byte("\\ud800")) || hasSurrogateEscape([]byte("\\\\udata")) {
+		t.Fatal("escaped surrogate")
+	}
+}
