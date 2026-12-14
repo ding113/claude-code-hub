@@ -1717,7 +1717,11 @@ export class ProxyForwarder {
       audit = session.codexAttempt?.audit;
       return response;
     } catch (error) {
-      audit = session.lastFailedCodexAudit;
+      // An explicit null means the last failed provider inherited the request.
+      audit =
+        session.lastFailedCodexAudit === undefined
+          ? session.lastDispatchedCodexAudit
+          : session.lastFailedCodexAudit;
       await abortReplayOwnership(session, "forward_failed");
       throw error;
     } finally {
@@ -2590,7 +2594,7 @@ export class ProxyForwarder {
           return response; // ⭐ 成功：立即返回，结束所有循环
         } catch (error) {
           lastError = error as Error;
-          session.lastFailedCodexAudit = session.codexAttempt?.audit;
+          if (attemptDispatched) session.lastFailedCodexAudit = session.codexAttempt?.audit ?? null;
 
           // ⭐ 1. 分类错误（供应商错误 vs 系统错误 vs 客户端中断）
           // 使用异步版本确保错误规则已加载
@@ -5533,6 +5537,7 @@ export class ProxyForwarder {
       const markUpstreamDispatch = () => {
         if (dispatchMarked) return;
         dispatchMarked = true;
+        session.lastDispatchedCodexAudit = attempt.session.codexAttempt?.audit;
         attempt.dispatched = true;
         attempt.startedAtMonotonic = performance.now();
         attempt.healthPausedAtMonotonic = null;
@@ -5776,7 +5781,8 @@ export class ProxyForwarder {
       attempt.healthSettlementClaimed = true;
       attempt.healthOutcome = "other_failure";
       lastError = error;
-      session.lastFailedCodexAudit = attempt.session.codexAttempt?.audit;
+      if (attempt.dispatched)
+        session.lastFailedCodexAudit = attempt.session.codexAttempt?.audit ?? null;
 
       let errorCategory = await categorizeErrorAsync(error);
       lastErrorCategory = errorCategory;
@@ -7576,6 +7582,7 @@ export class ProxyForwarder {
         providerSessionRefRetainOnSuccess,
         providerSessionRefReleased: false,
         cancellationKind: null,
+        dispatched: false,
         provider,
         session: attemptSession,
         baseUrl: endpoint.baseUrl,
@@ -7695,7 +7702,10 @@ export class ProxyForwarder {
         attempt.requestAttemptCount,
         true,
         controller.signal,
-        undefined,
+        () => {
+          attempt.dispatched = true;
+          session.lastDispatchedCodexAudit = attempt.session.codexAttempt?.audit;
+        },
         onLocalAdmissionWait
       )
         .then(async (response) => {
@@ -7840,7 +7850,8 @@ export class ProxyForwarder {
                   : null
               : null;
           if (stickyWaveForFallback) stickyWaveForFallback.slots = concurrency;
-          session.lastFailedCodexAudit = attempt.session.codexAttempt?.audit;
+          if (attempt.dispatched)
+            session.lastFailedCodexAudit = attempt.session.codexAttempt?.audit ?? null;
           lastError = error instanceof Error ? error : new Error(String(error));
           lastErrorCategory = await categorizeErrorAsync(lastError);
           const errorMessage =

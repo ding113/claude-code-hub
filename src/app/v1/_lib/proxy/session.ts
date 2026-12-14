@@ -195,7 +195,9 @@ export class ProxySession {
   // Actual serialized request body sent to upstream (after all preprocessing).
   forwardedRequestBody: string | null = null;
 
-  // A parallel attempt may be the last one to fail even when it used a shadow session.
+  // Cancellation may settle before any attempt reports a failure. Both pointers
+  // belong to the parent request, including when a shadow dispatches or fails.
+  lastDispatchedCodexAudit?: ProviderParameterOverrideSpecialSetting | null;
   lastFailedCodexAudit?: ProviderParameterOverrideSpecialSetting | null;
 
   // Keep the Responses override and billing tier local to the attempt.

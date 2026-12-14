@@ -1548,6 +1548,81 @@ describe("proxy hedge transport/lifecycle integration (persistence and control-p
     }
   });
 
+  it("does not audit an override cancelled during request preparation", async () => {
+    const upstream = await startUpstream();
+    const client = new AbortController();
+    const preparing = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    try {
+      const provider = createProvider(1, upstream.baseUrl, 5000);
+      provider.providerType = "codex";
+      provider.codexReasoningEffortPreference = "persistent";
+      const session = await createSession(provider, "/v1/responses", client.signal);
+      state.applyFinal.mockImplementationOnce(async () => {
+        preparing.resolve();
+        await resume.promise;
+      });
+      const rejected = expect(ProxyForwarder.send(session)).rejects.toMatchObject({
+        statusCode: 499,
+      });
+      await preparing.promise;
+      client.abort();
+      await rejected;
+      expect(upstream.requestCount()).toBe(0);
+      expect(
+        session.getSpecialSettings()?.some((s) => s.type === "provider_parameter_override")
+      ).not.toBe(true);
+    } finally {
+      resume.resolve();
+      await upstream.close();
+    }
+  });
+
+  it.each([false, true])(
+    "keeps the dispatched Responses audit when the client cancels before any failure (discovery=%s)",
+    async (discovery) => {
+      const [first, second] = await Promise.all([startUpstream(), startUpstream()]);
+      const client = new AbortController();
+      const resume = Promise.withResolvers<void>();
+      try {
+        state.discoveryEnabled = discovery;
+        const initial = createProvider(1, first.baseUrl, discovery ? 0 : 50);
+        initial.providerType = "codex";
+        initial.codexReasoningEffortPreference = "high";
+        const alternative = createProvider(2, second.baseUrl, 0);
+        alternative.providerType = "codex";
+        alternative.priority = initial.priority;
+        alternative.codexReasoningEffortPreference = "persistent";
+        state.providers.push(alternative);
+        const session = await createSession(initial, "/v1/responses", client.signal);
+        if (discovery) session.sessionId = "discovery-cancel";
+        // Only the alternative has dispatched when the client disconnects.
+        state.applyFinal.mockImplementation(async (attempt) => {
+          if (attempt.provider?.id === initial.id) await resume.promise;
+        });
+        const rejected = expect(ProxyForwarder.send(session)).rejects.toMatchObject({
+          statusCode: 499,
+        });
+        await second.response;
+        expect(first.requestCount()).toBe(0);
+        client.abort();
+        await rejected;
+        const overrides = session
+          .getSpecialSettings()
+          ?.filter((setting) => setting.type === "provider_parameter_override");
+        expect(overrides).toMatchObject([{ providerId: alternative.id }]);
+        expect(overrides?.[0].changes).toContainEqual(
+          expect.objectContaining({ path: "reasoning.effort", after: "persistent" })
+        );
+      } finally {
+        state.applyFinal.mockReset();
+        resume.resolve();
+        client.abort();
+        await Promise.all([first.close(), second.close()]);
+      }
+    }
+  );
+
   it.each([false, true])(
     "retains the final failed shadow's Codex override audit (discovery=%s)",
     async (discovery) => {
