@@ -12,6 +12,7 @@ import {
   type SystemSettings,
   type UpdateSystemSettingsInput,
 } from "@/types/system-config";
+import { coalesceDataReads } from "./_shared/coalesce-read";
 import { toSystemSettings } from "./_shared/transformers";
 
 type TransactionExecutor = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -530,8 +531,12 @@ function buildSelectAttempts(): SelectAttempt[] {
   return attempts;
 }
 
+// The compatibility ladder depends on schema definitions only. Build it once,
+// while still trying the full schema first on every read during upgrades.
+const SELECT_ATTEMPTS = buildSelectAttempts();
+
 async function selectSettingsRow() {
-  for (const attempt of buildSelectAttempts()) {
+  for (const attempt of SELECT_ATTEMPTS) {
     try {
       const [row] = await db
         .select(attempt.selection)
@@ -552,10 +557,16 @@ async function selectSettingsRow() {
   throw new Error("system_settings 降级读取链意外耗尽");
 }
 
+const readSystemSettings = coalesceDataReads(loadSystemSettings, () => "settings");
+
 /**
  * 获取系统设置，如果不存在则创建默认记录
  */
 export async function getSystemSettings(): Promise<SystemSettings> {
+  return readSystemSettings();
+}
+
+async function loadSystemSettings(): Promise<SystemSettings> {
   try {
     const settings = await selectSettingsRow();
 

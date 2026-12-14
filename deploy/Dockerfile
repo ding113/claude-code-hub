@@ -1,5 +1,14 @@
 # syntax=docker/dockerfile:1
 
+FROM --platform=$BUILDPLATFORM golang:1.27.5-trixie AS gateway
+WORKDIR /gateway
+COPY gateway/go.mod gateway/go.sum ./
+RUN go mod download
+COPY gateway/ ./
+ARG TARGETOS TARGETARCH
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -mod=readonly -trimpath -ldflags="-s -w" -o /cch-gateway .
+
 # 构建阶段：使用真实 Node.js 执行 Next.js，Bun 仅负责包管理和 script 调度
 FROM --platform=$BUILDPLATFORM oven/bun:1.4.3-debian AS bun-runtime
 
@@ -35,6 +44,7 @@ RUN bun run build
 # CVE-2026-111497（Brotli 解码越界写入，入站 br 请求体在鉴权前解压）要求 22.23.4 / 24.22.1 / 26.12.1 及以上。
 # 固定到具体补丁版本，保证每个架构的镜像都包含该修复。
 FROM node:26.12.1-trixie-slim AS runner
+COPY --from=gateway /cch-gateway /usr/local/bin/cch-gateway
 ARG APP_VERSION=dev
 ENV NODE_ENV=production
 ENV NEXT_PUBLIC_APP_VERSION=$APP_VERSION
@@ -69,4 +79,4 @@ RUN mkdir -p /app/reports && chown node:node /app/reports
 USER node
 EXPOSE 3000
 
-CMD ["node", "--report-on-fatalerror", "--report-uncaught-exception", "--report-exclude-env", "--report-directory=/app/reports", "cluster.js"]
+CMD ["cch-gateway", "node", "--report-on-fatalerror", "--report-uncaught-exception", "--report-exclude-env", "--report-directory=/app/reports", "cluster.js"]

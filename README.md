@@ -101,6 +101,7 @@ AIGoCode 为 CCH 的用户提供了特别福利，通过此链接注册的用户
 ## ✨ 核心功能 Highlights
 
 - 🤖 **智能负载均衡**：权重 + 优先级 + 分组调度，内置熔断保护与最多 3 次故障转移，保障请求稳定。
+- **Go 路由网关**：镜像内置基于 [llm-routing-core](https://github.com/CCH-HQ/llm-routing-core) 的 `cch-gateway`，由它处理请求体、按优先级与权重选择供应商、维护上游连接并转发流式响应；认证、限流、过滤与计费仍由 Node 负责。高并发下吞吐明显更高，大请求体时峰值内存更低；仍是单镜像，部署方式不变。
 - 🧩 **多供应商管理**：同时接入 Claude、Codex、Gemini CLI、OpenAI Compatible，自定义模型重定向与 HTTP/HTTPS/SOCKS 代理。
 - 🛡️ **限流与并发控制**：RPM、金额（5 小时/周/月）、并发 Session 多维限制，Redis Lua 脚本确保原子性与 Fail-Open 降级。
 - 📘 **自动化 OpenAPI 文档**：39 个 REST 端点由 Server Actions 自动生成 OpenAPI 3.1.0，Swagger + Scalar UI 双界面即刻试用。
@@ -115,6 +116,7 @@ AIGoCode 为 CCH 的用户提供了特别福利，通过此链接注册的用户
 
 - Docker 与 Docker Compose（推荐使用最新版本）
 - 可选（本地开发）：Node.js 22.23.4+ / 24.22.1+ / 26.12.1+（入站请求体解压依赖原生 `node:zlib`，这些版本包含 Brotli 解码越界写入漏洞 CVE-2026-111497 的修复），Bun ≥ 1.4.3
+- 可选（手动部署 `bun run start`）：Go ≥ 1.27.5，用于构建 `cch-gateway`；没有 Go 或在原生 Windows 上可改用 `bun run start:node`
 
 ### 🚀 一键部署脚本（✨ 推荐方式，全自动安装）
 
@@ -238,13 +240,15 @@ Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force
 客户端 / CLI / 第三方系统
         │
         ▼
-Next.js 16 App Router (v1 API 路由)
-        │
-Hono + Proxy Pipeline (认证 → Session 分配 → 限流 → 供应商选择 → 请求转发 → 响应处理)
+cch-gateway (Go：公开端口、请求体解码与暂存、按优先级/权重选择供应商、上游连接、流式直出)
+        │  容器内私有 Unix socket
+        ▼
+Next.js 16 App Router + Hono Proxy Pipeline (认证 → Session 分配 → 限流 → 可用供应商筛选 → 计费与日志)
         │
 多供应商 (Claude / OpenAI / Gemini / 第三方) + PostgreSQL + Redis
 ```
 
+- **网关层**：`gateway/` 中的 `cch-gateway` 是容器主进程，负责对外端口并拉起 Node；只持有处理中的请求体与响应流，不读写数据库和 Redis。详见 [gateway/README.md](gateway/README.md)。
 - **App 层**：`src/app` 中的 dashboard、settings、api actions，提供 UI 与内部 API。
 - **Proxy 核心**：`src/app/v1/_lib/proxy-handler.ts` 串联 Auth、SessionGuard、RateLimitGuard、ProviderResolver、Forwarder、ResponseHandler。
 - **业务逻辑**：`src/lib` 存放限流、Session、熔断器、代理、price-sync；`src/repository` 封装 Drizzle ORM 查询。
@@ -255,8 +259,8 @@ Hono + Proxy Pipeline (认证 → Session 分配 → 限流 → 供应商选择 
 1. **入口**：请求携带 API Key 命中 Next.js API Route → `ProxyAuthenticator` 校验身份。
 2. **上下文管理**：`SessionManager` 从 Redis 读取 5 分钟缓存，控制并发并记录决策链。
 3. **限流**：`RateLimitService` 使用 Lua 脚本原子写入 RPM/金额/并发指标，Redis 不可用则 Fail-Open 降级。
-4. **调度**：`ProviderResolver` 根据权重、优先级、熔断状态与 Session 复用策略选择最佳供应商，至多 3 次重试。
-5. **转发与响应处理**：`ProxyForwarder` 负责上游请求转发，`ProxyResponseHandler` 处理响应流并保留端点原生格式，支持代理与模型重定向。
+4. **调度**：`ProviderResolver` 根据分组、熔断状态与 Session 复用策略筛选可用供应商，再由 `cch-gateway` 按优先级与权重（手动策略，含义与以往一致）选出一个，至多 3 次重试。
+5. **转发与响应处理**：上游连接与流式响应由 `cch-gateway` 完成，客户端断开后仍按原有的断开后计量规则继续读取上游，以记录用量与费用；`ProxyResponseHandler` 负责响应检查、日志与计费并保留端点原生格式，支持代理与模型重定向。
 6. **监控**：日志、排行榜、价格表等 UI 通过 `repository` 查询 PostgreSQL，以小时级聚合呈现指标。
 
 ## 🚢 部署指南 Deployment
@@ -280,6 +284,17 @@ Docker Compose 是**首选部署方式**，自动配置数据库、Redis 和应�
    docker compose pull && docker compose up -d
    ```
    若需停止并清理，执行 `docker compose down`.
+
+#### 从 0.9.8 升级到 0.10.0
+
+0.10.0 起镜像内置 Go 网关 `cch-gateway`，由它监听容器的 3000 端口并在容器内拉起原有的 Node 服务（`node cluster.js`，多进程 worker 规则不变）。升级时无需改动：
+
+- `docker-compose.yaml`、`.env`、端口与健康检查保持不变，直接 `docker compose pull && docker compose up -d`。
+- 没有数据库迁移，也没有新增或移除的配置项；Redis 数据结构不变。
+- 供应商的分组、优先级与权重（包括权重 `0`）含义不变，路由仍为手动策略。
+- 容器启动后、Node 就绪前，请求会收到 `503`（`service_unavailable_error`）；健康检查通过后即正常服务。
+
+如需回滚，把 `docker-compose.yaml` 中 app 的镜像改为 `ghcr.io/ding113/claude-code-hub:v0.9.8`，再执行 `docker compose up -d`，数据可直接沿用。网关的进程模型、内存与临时文件、当前限制等细节见 [gateway/README.md](gateway/README.md)。
 
 ### ☸️ Kubernetes / k3s（生产 / 多节点 / 高可用）
 
@@ -335,8 +350,9 @@ cch doctor            # 诊断集群与部署状态
 2. 设置环境变量（建议通过系统服务或 PM2 注入），确保数据库、Redis 可访问。
 3. 启动生产服务器：
    ```bash
-   bun run start
+   NODE_ENV=production HOSTNAME=0.0.0.0 PORT=3000 bun run start
    ```
+   `bun run start` 会先用 Go（≥ 1.27.5）构建 `.next/cch-gateway`，再以 `./.next/cch-gateway node cluster.js` 启动，仅支持 Linux/macOS 等类 Unix 系统；若 `/tmp` 是 tmpfs（如 Debian 13、Fedora、Arch），大请求体会自动暂存到 `/var/tmp/cch-spool`，也可用 `CCH_MEMORY_SPILL_DIR` 指定其他真实磁盘目录；请让进程管理器停止整个进程组，确保 Node 随网关一起退出。没有 Go 或在原生 Windows 上，可用 `bun run start:node` 直接运行 `node cluster.js`（不含网关，行为与 0.9.8 相同）。`bun run dev` 不受影响。
 4. 注意：首次运行可开启 `AUTO_MIGRATE=true` 自动迁移，生产环境完成后建议改为 `false` 并使用 Drizzle CLI 手动管理。
 
 ## ⚙️ 配置说明 Configuration
@@ -368,6 +384,8 @@ cch doctor            # 诊断集群与部署状态
 | `API_TEST_TIMEOUT_MS`                      | `15000`                  | 供应商 API 测试超时时间（毫秒，范围 5000-120000），跨境网络可适当提高。      |
 
 > 布尔变量支持 `true/false` 或 `1/0`；在 `.env` 文件里写成带引号形式也没问题（dotenv 会解析并去掉引号）。更多字段参考 `.env.example`。
+>
+> `cch-gateway` 同样读取请求体大小限制、大请求体暂存目录与上游超时等变量，默认值与 0.9.8 一致，说明见 [gateway/README.md](gateway/README.md#configuration)。
 
 ## ❓ FAQ
 

@@ -5,6 +5,7 @@ import { getEnvConfig } from "@/lib/config/env.schema";
 import { logger } from "@/lib/logger";
 import { getProxyRuntimeSettings } from "@/lib/system-settings/proxy-runtime";
 import { materializeReplayAuditFromSource } from "@/repository/message";
+import { bodyReference, routingResult } from "../routing-core";
 import type { ProxySession } from "../session";
 import { restoreReplayResponseHeaders } from "./replay-headers";
 import { deriveReplayIdentity, REPLAY_BYPASS_HEADER, type ReplayIdentity } from "./replay-identity";
@@ -52,8 +53,17 @@ export class ProxyReplayGuard {
     try {
       // guard 位于 provider 步骤之前：先刷新运行时覆写快照，管理端刚保存的
       // replayEnabled 首个请求即生效（底层系统设置缓存有 TTL，常态为缓存命中）
-      await getProxyRuntimeSettings();
-      const identity = deriveReplayIdentity(session);
+      const runtime = await getProxyRuntimeSettings();
+      const ref = session.request?.coreBody;
+      const bodyHash =
+        ref && runtime.replayEnabled && session.request.message.stream === true
+          ? await routingResult<string>(
+              "/hash",
+              bodyReference(ref, session.request.message),
+              session.clientAbortSignal
+            )
+          : undefined;
+      const identity = deriveReplayIdentity(session, bodyHash);
       if (!identity) return null;
 
       const env = getEnvConfig();

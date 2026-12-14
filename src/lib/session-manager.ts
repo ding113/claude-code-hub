@@ -880,7 +880,8 @@ export class SessionManager {
   static async getOrCreateSessionId(
     keyId: number,
     messages: unknown,
-    clientSessionId?: string | null
+    clientSessionId?: string | null,
+    initialMessagesHash?: string
   ): Promise<string> {
     const redis = getRedisClient();
 
@@ -912,7 +913,7 @@ export class SessionManager {
         messagesLength: Array.isArray(messages) ? messages.length : 0,
       }
     );
-    const contentHash = SessionManager.calculateMessagesHash(messages);
+    const contentHash = initialMessagesHash ?? SessionManager.calculateMessagesHash(messages);
     if (!contentHash) {
       // 降级：无法计算哈希，生成新 session
       const newId = SessionManager.generateSessionId();

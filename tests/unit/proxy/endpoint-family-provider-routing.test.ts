@@ -372,7 +372,7 @@ describe("endpoint family -> provider routing matrix", () => {
     vi.spyOn(ProxyProviderResolver as any, "selectTopPriority").mockImplementation(
       (...args: unknown[]) => args[0] as Provider[]
     );
-    vi.spyOn(ProxyProviderResolver as any, "selectOptimal").mockImplementation(
+    vi.spyOn(ProxyProviderResolver as any, "weightedRandom").mockImplementation(
       (...args: unknown[]) => (args[0] as Provider[])[0] ?? null
     );
 

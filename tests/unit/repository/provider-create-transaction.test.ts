@@ -80,7 +80,10 @@ function createCreateProviderInput(overrides: Record<string, unknown> = {}) {
 }
 
 function createDbMock(insertedRow: ProviderRow) {
-  const insertReturningMock = vi.fn(async () => [insertedRow]);
+  // Return only the columns requested by the repository, like PostgreSQL.
+  const insertReturningMock = vi.fn(async (columns: Record<string, unknown>) => [
+    Object.fromEntries(Object.keys(columns).map((key) => [key, insertedRow[key]])),
+  ]);
   const insertValuesMock = vi.fn(() => ({ returning: insertReturningMock }));
   const insertMock = vi.fn(() => ({ values: insertValuesMock }));
 
@@ -110,6 +113,7 @@ describe("provider repository - createProvider transactional endpoint seeding", 
     const dbState = createDbMock(
       createProviderRow({
         providerType: "codex",
+        groupPriorities: { team: 3 },
         url: "https://new.example.com/v1/responses",
       })
     );
@@ -132,11 +136,13 @@ describe("provider repository - createProvider transactional endpoint seeding", 
     const provider = await createProvider(
       createCreateProviderInput({
         provider_type: "codex",
+        group_priorities: { team: 3 },
         url: "https://new.example.com/v1/responses",
       })
     );
 
     expect(provider.id).toBe(101);
+    expect(provider.groupPriorities).toEqual({ team: 3 });
     expect(dbState.mocks.transactionMock).toHaveBeenCalledTimes(1);
     expect(dbState.mocks.insertMock).toHaveBeenCalledTimes(1);
 

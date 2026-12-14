@@ -93,6 +93,7 @@ import { bindClientAbortListener } from "./client-abort-listener";
 import {
   CLIENT_ABORT_METER_MAX_RETAINED_BYTES,
   createClientAbortMeteringObserver,
+  mapClientFormatToProtocolFamily,
 } from "./client-abort-metering";
 import { deriveClientSafeUpstreamErrorMessage } from "./client-error-message";
 import { combineAbortSignals } from "./combine-abort-signals";
@@ -139,11 +140,22 @@ import {
 import { ProxyProviderResolver } from "./provider-selector";
 import { abortReplayOwnership, releaseReplayOwnership } from "./replay/replay-spool";
 import { isJsonResponseContentType, isMalformedJsonResponseBody } from "./response-content-type";
+import { getStreamFixerConfig } from "./response-fixer";
 import {
   finalizeHedgeLoserBilling,
   isCodexResponsesStreamRequest,
   shouldForceCodexResponsesStreamHandling,
 } from "./response-handler";
+import {
+  expandBody,
+  forwardWithCore,
+  gateResponse,
+  isControlHeader,
+  isCoreStream,
+  ROUTING_BODY_HEADER,
+  routingSocket,
+  snapshotBody,
+} from "./routing-core";
 import type { ProxySession } from "./session";
 import {
   type DeferredStreamingHedgeBindingAuthority,
@@ -1489,6 +1501,9 @@ async function tryApplyReactiveRectifier(params: {
       };
     }
 
+    if (requestSession.request.coreBody) {
+      await expandBody(requestSession.request, requestSession.clientAbortSignal);
+    }
     const requestDetailsBeforeRectify = buildRequestDetails(requestSession);
     const mutableMessage = structuredClone(
       requestSession.request.message as Record<string, unknown>
@@ -2108,7 +2123,10 @@ export class ProxyForwarder {
                     // 门控等待期沿用供应商静默超时（与提交后 response-handler 的行为对齐）
                     idleTimeoutMs: currentProvider.streamingIdleTimeoutMs,
                     captureCommitMarker: !session.isHighConcurrencyModeEnabled(),
-                    prebufferBudget: getStreamGatePrebufferBudget(),
+                    externalPrefix: isCoreStream(response),
+                    prebufferBudget: isCoreStream(response)
+                      ? undefined
+                      : getStreamGatePrebufferBudget(),
                     prebufferLease: takePreparedGateLease(response),
                     onBudgetWaitStart: () => {
                       runtime.pauseResponseTimeout?.();
@@ -2194,18 +2212,22 @@ export class ProxyForwarder {
                     : {}),
                 });
 
-                streamingResponse = new Response(
-                  ProxyForwarder.buildBufferedPrefixStream(
-                    gate.prefixChunks,
-                    gateReader,
-                    gate.prebufferLease
-                  ),
-                  {
-                    status: response.status,
-                    statusText: response.statusText,
-                    headers: response.headers,
-                  }
-                );
+                if (isCoreStream(response)) {
+                  gateReader.releaseLock();
+                } else {
+                  streamingResponse = new Response(
+                    ProxyForwarder.buildBufferedPrefixStream(
+                      gate.prefixChunks,
+                      gateReader,
+                      gate.prebufferLease
+                    ),
+                    {
+                      status: response.status,
+                      statusText: response.statusText,
+                      headers: response.headers,
+                    }
+                  );
+                }
               }
             }
 
@@ -2656,7 +2678,11 @@ export class ProxyForwarder {
               },
             });
 
-            throw lastError;
+            // The content gate can observe a raw AbortError after the
+            // transport has already returned its headers.
+            throw lastError instanceof ProxyError
+              ? lastError
+              : new ProxyError("Request aborted by client", 499, undefined, true);
           }
 
           if (databaseError) {
@@ -3283,6 +3309,7 @@ export class ProxyForwarder {
     const [session, provider, , , , , externalSignal, , onLocalAdmissionWait] = args;
     if (
       !provider ||
+      (routingSocket() && !args[5] && !provider.proxyUrl?.trim()) ||
       !mapProviderTypeToFamily(provider.providerType) ||
       !isStreamGatePrecommitActive(session.isHighConcurrencyModeEnabled())
     ) {
@@ -3340,8 +3367,6 @@ export class ProxyForwarder {
     if (!provider) {
       throw new Error("Provider is required");
     }
-    const retainForwardedBody = session.shouldPersistSessionDebugArtifacts() || isLangfuseEnabled();
-
     const resolvedCacheTtl = resolveCacheTtlPreference(
       session.authState?.key?.cacheTtlPreference,
       provider.cacheTtlPreference
@@ -3351,6 +3376,22 @@ export class ProxyForwarder {
     // 1M context: GA, no longer needs beta header. Just record if client sent the header.
     const isAnthropicProvider =
       provider.providerType === "claude" || provider.providerType === "claude-auth";
+    if (session.request.coreBody) {
+      const { requestFilterEngine } = await import("@/lib/request-filter-engine");
+      if (
+        provider.proxyUrl?.trim() ||
+        (isAnthropicProvider && resolvedCacheTtl) ||
+        (provider.codexImageGenerationPreference &&
+          provider.codexImageGenerationPreference !== "inherit") ||
+        (!session.getEndpointPolicy().bypassRequestFilters &&
+          (await requestFilterEngine.needsFullBody(session.request)))
+      ) {
+        await expandBody(session.request, session.clientAbortSignal);
+      }
+    }
+    const retainForwardedBody =
+      !session.request.coreBody &&
+      (session.shouldPersistSessionDebugArtifacts() || isLangfuseEnabled());
     if (isAnthropicProvider && session.clientRequestsContext1m()) {
       session.setContext1mApplied(true);
     }
@@ -3755,10 +3796,10 @@ export class ProxyForwarder {
       if (hasBody) {
         if (
           ProxyForwarder.getEndpointPolicy(session).bypassForwarderPreprocessing &&
-          session.request.buffer
+          (session.request.coreBody || session.request.buffer)
         ) {
           // Raw passthrough: preserve original request body bytes as-is
-          requestBody = session.request.buffer;
+          requestBody = session.request.coreBody ? undefined : session.request.buffer;
           session.forwardedRequestBody = retainForwardedBody ? session.request.log : null;
 
           try {
@@ -3862,7 +3903,13 @@ export class ProxyForwarder {
 
           const bodyString = JSON.stringify(messageToSend);
           requestBody = bodyString;
-          session.forwardedRequestBody = retainForwardedBody ? bodyString : null;
+          session.forwardedRequestBody = session.request.coreBody?.artifact
+            ? JSON.stringify(
+                filterPrivateParameters(snapshotBody(session.request.coreBody, messageToSend))
+              )
+            : retainForwardedBody
+              ? bodyString
+              : null;
           isStreaming = messageToSend.stream === true;
 
           if (process.env.NODE_ENV === "development") {
@@ -3926,6 +3973,7 @@ export class ProxyForwarder {
     // ⭐ 扩展 RequestInit 类型以支持 undici dispatcher
     interface UndiciFetchOptions extends RequestInit {
       dispatcher?: Dispatcher;
+      routingHttp2?: boolean;
     }
     const fetchWithDispatch = async (url: string, requestInit: UndiciFetchOptions) => {
       onUpstreamDispatch?.();
@@ -4118,6 +4166,8 @@ export class ProxyForwarder {
           targetUrl: new URL(proxyUrl).origin,
           http2Enabled: proxyConfig.http2Enabled,
         });
+      } else if (enableHttp2 && routingSocket()) {
+        init.routingHttp2 = true;
       } else if (enableHttp2) {
         // 直连场景：使用 Agent Pool 获取缓存的 HTTP/2 Agent（避免内存泄漏）
         const pool = getGlobalAgentPool();
@@ -4496,6 +4546,7 @@ export class ProxyForwarder {
         }
 
         // 如果使用了代理，创建不支持 HTTP/2 的代理 Agent
+        http1FallbackInit.routingHttp2 = false;
         let http1ProxyConfig: typeof proxyConfig = null;
         if (proxyConfig) {
           http1ProxyConfig = await getProxyAgentForProvider(provider, proxyUrl, false);
@@ -8966,6 +9017,7 @@ export class ProxyForwarder {
   }
 
   private static syncWinningAttemptSession(target: ProxySession, source: ProxySession): void {
+    target.request.coreBody = source.request.coreBody;
     target.request.message = source.request.message;
     target.request.buffer = source.request.buffer;
     const logDescriptor = Object.getOwnPropertyDescriptor(source.request, "log");
@@ -9443,7 +9495,7 @@ export class ProxyForwarder {
    */
   private static async fetchWithoutAutoDecode(
     url: string,
-    init: RequestInit & { dispatcher?: Dispatcher },
+    init: RequestInit & { dispatcher?: Dispatcher; routingHttp2?: boolean },
     providerId: number,
     providerName: string,
     session?: ProxySession,
@@ -9487,15 +9539,53 @@ export class ProxyForwarder {
     };
 
     onUpstreamDispatch?.();
-    const undiciRes = await undiciRequest(url, {
-      method: init.method as string,
-      headers: headersObj,
-      body: toUndiciBody(init.body),
-      signal: init.signal,
-      dispatcher: init.dispatcher,
-      bodyTimeout,
-      headersTimeout,
-    });
+    const viaCore = routingSocket() && !init.dispatcher;
+    const owner =
+      viaCore &&
+      !deferDetailSnapshotPersistence &&
+      session?.messageContext &&
+      !session.isStreamingHedgeDisabled() &&
+      !isWebsocketClientRequest(session.headers) &&
+      session.getEndpointPolicy().kind === "default" &&
+      mapProviderTypeToFamily(session.provider?.providerType) ===
+        mapClientFormatToProtocolFamily(session.originalFormat)
+        ? session.context.req.header(ROUTING_BODY_HEADER)
+        : undefined;
+    const stream =
+      owner &&
+      session &&
+      (session.request.message.stream === true ||
+        session.requestUrl.pathname.endsWith(":streamGenerateContent"))
+        ? {
+            owner,
+            format: session.originalFormat,
+            fixer: session.getEndpointPolicy().bypassResponseRectifier
+              ? null
+              : await getStreamFixerConfig(),
+          }
+        : undefined;
+    const direct = viaCore
+      ? await forwardWithCore(
+          url,
+          init,
+          headersObj,
+          init.routingHttp2 === true,
+          session?.request.coreBody,
+          session?.getEndpointPolicy().bypassForwarderPreprocessing,
+          stream
+        )
+      : null;
+    const undiciRes =
+      direct ??
+      (await undiciRequest(url, {
+        method: init.method as string,
+        headers: headersObj,
+        body: toUndiciBody(init.body),
+        signal: init.signal,
+        dispatcher: init.dispatcher,
+        bodyTimeout,
+        headersTimeout,
+      }));
 
     // ⭐ 立即为 undici body 添加错误处理，防止 uncaughtException
     // 必须在任何其他操作之前设置，否则 ECONNRESET 等错误会导致 uncaughtException
@@ -9533,7 +9623,7 @@ export class ProxyForwarder {
     // 构建响应头
     const responseHeaders = new Headers();
     for (const [key, value] of Object.entries(undiciRes.headers)) {
-      if (value === undefined) continue;
+      if (value === undefined || isControlHeader(key)) continue;
       if (Array.isArray(value)) {
         value.forEach((v) => responseHeaders.append(key, v));
       } else {
@@ -9576,6 +9666,19 @@ export class ProxyForwarder {
     }
 
     // 检测响应是否为 gzip 压缩
+    if (direct && stream) {
+      const parked = gateResponse(
+        direct.body,
+        {
+          status: direct.statusCode,
+          headers: responseHeaders,
+        },
+        init.signal,
+        session?.clientAbortSignal
+      );
+      if (parked) return parked;
+    }
+
     const encoding = responseHeaders.get("content-encoding")?.toLowerCase() || "";
     let bodyStream: ReadableStream<Uint8Array>;
 

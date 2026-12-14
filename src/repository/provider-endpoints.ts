@@ -21,6 +21,7 @@ import type {
   ProviderType,
   ProviderVendor,
 } from "@/types/provider";
+import { coalesceDataReads } from "./_shared/coalesce-read";
 
 type TransactionExecutor = Parameters<Parameters<typeof db.transaction>[0]>[0];
 type QueryExecutor = Pick<
@@ -1031,12 +1032,24 @@ export async function findProviderEndpointsByVendorAndType(
   return rows.map(toProviderEndpoint);
 }
 
+const readEnabledEndpoints = coalesceDataReads(
+  loadEnabledEndpoints,
+  (vendorId, providerType) => `${vendorId}:${providerType}`
+);
+
 /**
  * 仅返回启用的端点（运行时热路径），用于减少不必要的数据传输与排序开销。
  *
  * #779：配合索引 `idx_provider_endpoints_pick_enabled`，可按 vendor/type 有序扫描。
  */
 export async function findEnabledProviderEndpointsByVendorAndType(
+  vendorId: number,
+  providerType: ProviderType
+): Promise<ProviderEndpoint[]> {
+  return readEnabledEndpoints(vendorId, providerType);
+}
+
+async function loadEnabledEndpoints(
   vendorId: number,
   providerType: ProviderType
 ): Promise<ProviderEndpoint[]> {

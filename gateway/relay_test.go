@@ -1,0 +1,287 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ding113/claude-code-hub/gateway/internal/ingress"
+	"github.com/ding113/claude-code-hub/gateway/internal/stream"
+)
+
+func TestStreamMarkerOutlivesSuccessfulPublicResponse(t *testing.T) {
+	for _, mode := range []string{"delayed", "timeout", "disconnect"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			path := testSocket(t)
+			socket, err := net.Listen("unix", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var streams relays
+			marker := make(chan struct{})
+			closed := make(chan error, 1)
+			worker := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set(streamHeader, "stream")
+				_, _ = w.Write([]byte{1})
+				w.(http.Flusher).Flush()
+				select {
+				case <-marker:
+					closed <- nil
+				case <-r.Context().Done():
+					closed <- r.Context().Err()
+				case <-ctx.Done():
+				}
+			})}
+			go worker.Serve(socket)
+			defer worker.Close()
+			proxy := nodeProxy(path)
+			proxy.ModifyResponse = streams.attach
+			timeout := 3 * time.Second
+			if mode == "timeout" {
+				timeout = 100 * time.Millisecond
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r.Header.Set(bodyHeader, "owner")
+				streams.proxy(w, r, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					owner, _ := streams.owners.Load("owner")
+					relay := &streamRelay{owner: "owner", control: owner.(*streamOwner), ready: make(chan *io.PipeWriter)}
+					streams.pending.Store("stream", relay)
+					go func() {
+						select {
+						case pipe := <-relay.ready:
+							_, _ = io.WriteString(pipe, "result")
+							if mode == "disconnect" {
+								<-r.Context().Done()
+							}
+							_ = pipe.Close()
+						case <-ctx.Done():
+						}
+					}()
+					proxy.ServeHTTP(w, r)
+				}), timeout)
+			}))
+			defer server.Close()
+			req, _ := http.NewRequestWithContext(ctx, "GET", server.URL, nil)
+			res, err := server.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			if mode == "disconnect" {
+				_ = res.Body.Close()
+			} else {
+				data, err := io.ReadAll(res.Body)
+				if err != nil || string(data) != "result" {
+					t.Fatalf("public result: %q %v", data, err)
+				}
+			}
+			if mode == "delayed" {
+				select {
+				case err := <-closed:
+					t.Fatalf("worker canceled before sending marker EOF: %v", err)
+				case <-time.After(30 * time.Millisecond):
+					close(marker)
+				}
+			}
+			select {
+			case err := <-closed:
+				if (err == nil) != (mode == "delayed") {
+					t.Fatalf("worker ended with %v", err)
+				}
+			case <-ctx.Done():
+				t.Fatal("worker still waiting")
+			}
+		})
+	}
+}
+
+// POST /forward and the client's private control response are different
+// connections. Keep both live to catch deadlocks at the commitment seam.
+func TestStreamHandoff(t *testing.T) {
+	for _, mode := range []string{"direct", "gate", "spill", "no space", "eof", "detached", "detach first", "upstream error", "rejected", "policy canceled", "slow policy", "abort reading"} {
+		t.Run(mode, func(t *testing.T) {
+			storage := &ingress.Storage{Limits: ingress.Limits{Directory: t.TempDir(), Spill: 8192, Prebuffer: 8192}}
+			switch mode {
+			case "spill", "detach first", "rejected", "policy canceled", "abort reading":
+				storage.Prebuffer = 1
+			case "no space":
+				storage.Prebuffer, storage.Spill = 1, 1
+			}
+			g := &gateway{upstream: newTransportPool(), storage: storage}
+			entry := storeFixture(t, g, `{"message":"`+strings.Repeat("x", maxProjectionBytes)+`"}`)
+			const first = "\xef\xbb\xbfdata: first\n\n"
+			last := "data: last\n\n"
+			if mode == "slow policy" {
+				last = strings.Repeat("data: 1234567\n\n", 1<<19)
+			}
+			sendTail := make(chan struct{})
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			g.streams.owners.Store(entry.id, &streamOwner{})
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, first)
+				w.(http.Flusher).Flush()
+				if mode == "eof" {
+					return
+				}
+				select {
+				case <-sendTail:
+				case <-r.Context().Done():
+					return
+				case <-ctx.Done():
+					return
+				}
+				if mode == "upstream error" {
+					panic(http.ErrAbortHandler)
+				}
+				_, _ = io.WriteString(w, last)
+			}))
+			defer upstream.Close()
+			controller := httptest.NewServer(http.HandlerFunc(g.forward))
+			defer controller.Close()
+			r := wireRequest(t, attempt{URL: upstream.URL, Method: "POST",
+				Body: &bodyReference{ID: entry.id}, Stream: &streamOptions{Owner: entry.id, Format: "claude", Fixer: &stream.Config{FixEncoding: true, MaxFixSize: 1024}}}, "")
+			req, _ := http.NewRequestWithContext(ctx, "POST", controller.URL, r.Body)
+			req.Header = r.Header
+			req.ContentLength = r.ContentLength
+			obs, err := controller.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer obs.Body.Close()
+			id := obs.Header.Get(streamHeader)
+			if id == "" {
+				t.Fatal("no stream")
+			}
+			got, ok := g.streams.pending.Load(id)
+			if !ok {
+				t.Fatal("not parked")
+			}
+			relay := got.(*streamRelay)
+			read := func(status int) string {
+				return string(rpcTest(t, g.streams.read, bodyReference{ID: id}, status))
+			}
+			if mode == "no space" {
+				read(429)
+			} else if mode != "direct" && read(200) != first {
+				t.Fatal("gate prefix")
+			}
+			if mode == "eof" {
+				read(204)
+			}
+			if mode == "rejected" || mode == "abort reading" || mode == "no space" {
+				if mode == "abort reading" {
+					// The upstream stalled. Node rejects the pending gate read
+					// on client abort and closes the observation connection.
+					select {
+					case relay.next <- make(chan readResult, 1):
+					case <-ctx.Done():
+						t.Fatal("prefix read did not start")
+					}
+				}
+				obs.Body.Close()
+				select {
+				case <-relay.done:
+				case <-ctx.Done():
+					t.Fatal("rejected stream leaked")
+				}
+				return
+			}
+			response := func(owner string) *http.Response {
+				control := httptest.NewRequest("POST", "/", nil).WithContext(ctx)
+				control.Header.Set(bodyHeader, owner)
+				h := http.Header{}
+				h.Set(streamHeader, id)
+				h.Set("Content-Length", "1")
+				return &http.Response{Request: control, Header: h, ContentLength: 1, Body: io.NopCloser(strings.NewReader("1"))}
+			}
+			if g.attach(response("wrong")) == nil {
+				t.Fatal("foreign response accepted")
+			}
+			res := response(entry.id)
+			if mode == "detach first" {
+				// The response headers haven't arrived. The client has
+				// already left, so Node can drain without a public reader.
+				rpcTest(t, g.streams.detach, bodyReference{}, http.StatusBadRequest)
+				rpcTest(t, g.streams.detach, bodyReference{ID: id}, http.StatusNoContent)
+				rpcTest(t, g.streams.detach, bodyReference{ID: id}, http.StatusNoContent)
+				if g.attach(res) == nil {
+					t.Fatal("delayed response claimed a detached stream")
+				}
+				close(sendTail)
+				data, err := io.ReadAll(obs.Body)
+				if err != nil || string(data) != strings.TrimPrefix(first, "\xef\xbb\xbf")+last {
+					t.Fatalf("lost metering bytes after early detach: %q, %v", data, err)
+				}
+				return
+			}
+			if err := g.attach(res); err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			if g.attach(response(entry.id)) == nil || res.Header.Get(streamHeader) != "" || res.Header.Get("Content-Length") != "" || res.ContentLength != -1 || g.bodies.acquire(entry.id) != nil {
+				t.Fatal("handoff did not consume references")
+			}
+			read(404)
+			if mode == "detached" {
+				res.Body.Close()
+				rpcTest(t, g.streams.detach, bodyReference{ID: id}, http.StatusNoContent)
+			}
+			if mode == "policy canceled" {
+				// The client has not read the prefix. Policy cancellation must
+				// release the upstream even when delivery to the client blocks.
+				obs.Body.Close()
+				select {
+				case <-relay.done:
+				case <-ctx.Done():
+					t.Fatal("policy cancel failed to release stream")
+				}
+				return
+			}
+			close(sendTail)
+			type observation struct {
+				data []byte
+				err  error
+			}
+			metered := make(chan observation, 1)
+			go func() {
+				if mode == "slow policy" {
+					// Let the policy socket fill before draining it.
+					time.Sleep(100 * time.Millisecond)
+				}
+				data, err := io.ReadAll(obs.Body)
+				metered <- observation{data, err}
+			}()
+			client, clientErr := io.ReadAll(res.Body)
+			result := <-metered
+			observed, obsErr := result.data, result.err
+			want := strings.TrimPrefix(first, "\xef\xbb\xbf")
+			switch mode {
+			case "upstream error":
+				if clientErr == nil || obsErr == nil || string(client) != want || string(observed) != want {
+					t.Fatalf("upstream error lost %q %q %v %v", client, observed, clientErr, obsErr)
+				}
+				return
+			case "eof":
+			default:
+				want += last
+			}
+			if mode != "detached" && (string(client) != want || clientErr != nil) {
+				t.Fatalf("client got %d bytes, want %d, error %v", len(client), len(want), clientErr)
+			}
+			if obsErr != nil || string(observed) != want || !json.Valid([]byte(obs.Trailer.Get(auditTrailer))) {
+				t.Fatalf("observed %d bytes, want %d, error %v, trailers %v", len(observed), len(want), obsErr, obs.Trailer)
+			}
+		})
+	}
+}

@@ -402,6 +402,47 @@ describe("createClientAbortMeteringObserver", () => {
     expect(snapshot.text).not.toContain("response.completed");
   });
 
+  it("accounts for the retained prefix and resets the smaller budget at the next boundary", () => {
+    const observer = createClientAbortMeteringObserver("gemini", {
+      attachedMaxFrameBytes: 10 * 1024 * 1024,
+    });
+    const prefix = `{"candidates":[{"content":{"parts":[{"text":"${"x".repeat(80 * 1024)}`;
+    observer.observe(encoder.encode(prefix));
+    observer.switchToDetachedMode();
+    expect(observer.limitInFlightFrameBytes(prefix.length * 2 - 1)).toBe(false);
+    expect(observer.maxInFlightFrameBytes).toBe(20 * 1024 * 1024);
+    expect(observer.limitInFlightFrameBytes(256 * 1024 + 1)).toBe(true);
+    expect(observer.maxInFlightFrameBytes).toBe(256 * 1024);
+    const result = observer.observe(
+      encoder.encode(
+        '"}]}, "finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":3}}\n'
+      )
+    );
+    expect(result.drainComplete).toBe(true);
+    expect(observer.maxInFlightFrameBytes).toBe(128 * 1024);
+    expect(observer.limitInFlightFrameBytes(64 * 1024)).toBe(false);
+    expect(observer.finish().text).toContain('"candidatesTokenCount":3');
+  });
+
+  it("skips only the oversized partial event when the detached budget shrinks", () => {
+    const observer = createClientAbortMeteringObserver("response", {
+      attachedMaxFrameBytes: 1024 * 1024,
+    });
+    observer.observe(encoder.encode('event: response.output_text.delta\ndata: {"delta":"partial'));
+    observer.switchToDetachedMode();
+    expect(observer.limitInFlightFrameBytes(128 * 1024 - 1)).toBe(false);
+    expect(observer.limitInFlightFrameBytes(128 * 1024)).toBe(true);
+    observer.observe(encoder.encode(`${"x".repeat(128 * 1024)}"}\n\n`));
+    observer.observe(
+      encoder.encode(
+        'event: response.completed\ndata: {"type":"response.completed","response":{"usage":{"output_tokens":11}}}\n\n'
+      )
+    );
+    const snapshot = observer.finish();
+    expect(snapshot.skippedOversizedFrames).toBe(1);
+    expect(snapshot.text).toContain('"output_tokens":11');
+  });
+
   it("recovers at the next NDJSON line after tightening an in-flight frame", () => {
     const observer = createClientAbortMeteringObserver("gemini", {
       attachedMaxFrameBytes: 128 * 1024,

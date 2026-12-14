@@ -45,7 +45,10 @@ export function isReplayEnabled(): boolean {
   }
 }
 
-export function deriveReplayIdentity(session: ProxySession): ReplayIdentity | null {
+export function deriveReplayIdentity(
+  session: ProxySession,
+  projectedHash?: string
+): ReplayIdentity | null {
   try {
     if (!isReplayEnabled()) return null;
     if (session.getEndpointPolicy().kind !== "default") return null;
@@ -62,7 +65,10 @@ export function deriveReplayIdentity(session: ProxySession): ReplayIdentity | nu
     const model = session.getOriginalModel();
     const endpoint = session.getEndpoint() ?? "/";
     const scopeTag = buildScopeTag(keyId, format, model);
-    const bodyHash = sha256Hex(stableStringify(message));
+    // An unsupported canonicalization must never cause two different
+    // conversations to share the same metadata-only replay key.
+    const bodyHash = session.request.coreBody ? projectedHash : sha256Hex(stableStringify(message));
+    if (!bodyHash) return null;
     const idempotencyKey =
       session.headers.get("idempotency-key")?.trim() ||
       session.headers.get("x-idempotency-key")?.trim() ||

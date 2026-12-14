@@ -62,12 +62,27 @@ describe("deploy/Dockerfile runtime contract", () => {
     }
   });
 
+  it.each(["deploy/Dockerfile", "Dockerfile"])(
+    "ships the native gateway with Node in %s",
+    (file) => {
+      const dockerfile = readRepoFile(file);
+      const goVersion = readRepoFile("gateway/go.mod").match(/^go (.*)$/m)?.[1];
+      expect(dockerfile).toContain(
+        `FROM --platform=$BUILDPLATFORM golang:${goVersion}-trixie AS gateway`
+      );
+      expect(dockerfile).toContain("CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH");
+      expect(dockerfile).toContain("COPY --from=gateway /cch-gateway /usr/local/bin/cch-gateway");
+      expect(dockerfile).toContain('CMD ["cch-gateway", "node",');
+      expect(dockerfile).toContain('"cluster.js"]');
+    }
+  );
+
   it("runs as node with writable, environment-redacted diagnostic reports", () => {
     const dockerfile = readFileSync(resolve(process.cwd(), "deploy/Dockerfile"), "utf8");
     const reportsDirectory = "RUN mkdir -p /app/reports && chown node:node /app/reports";
     const user = "USER node";
     const command =
-      'CMD ["node", "--report-on-fatalerror", "--report-uncaught-exception", "--report-exclude-env", "--report-directory=/app/reports", "cluster.js"]';
+      'CMD ["cch-gateway", "node", "--report-on-fatalerror", "--report-uncaught-exception", "--report-exclude-env", "--report-directory=/app/reports", "cluster.js"]';
 
     expect(dockerfile).toContain(reportsDirectory);
     expect(dockerfile).toContain(user);

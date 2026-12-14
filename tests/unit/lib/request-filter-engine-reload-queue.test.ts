@@ -95,6 +95,41 @@ describe("RequestFilterEngine reload queue", () => {
     nextId = 1;
   });
 
+  test("a failed cold load expands the request and pins the first successful rules", async () => {
+    mocks.getActiveRequestFilters
+      .mockRejectedValueOnce(new Error("temporary failure"))
+      .mockResolvedValueOnce([
+        buildFilter({
+          scope: "body",
+          action: "json_path",
+          target: "input.text",
+          replacement: "filtered",
+        }),
+        buildFilter({
+          scope: "header",
+          action: "set",
+          executionPhase: "final",
+          target: "x-policy",
+          replacement: "recovered",
+        }),
+      ]);
+    const { requestFilterEngine } = await import("@/lib/request-filter-engine");
+    const request = { message: {}, log: "", model: "model" };
+    expect(await requestFilterEngine.needsFullBody(request)).toBe(true);
+    expect(requestFilterEngine.getStats().isInitialized).toBe(false);
+    request.message = { input: { text: "before", keep: 1 } };
+    type Session = Parameters<typeof requestFilterEngine.applyGlobal>[0];
+    const session = { request } as Session;
+    await requestFilterEngine.applyGlobal(session);
+    expect(request.message).toEqual({ input: { text: "filtered", keep: 1 } });
+    expect(mocks.getActiveRequestFilters).toHaveBeenCalledTimes(2);
+    requestFilterEngine.setFiltersForTest([]);
+    const headers = new Headers();
+    await requestFilterEngine.applyFinal(session, request.message, headers);
+    expect(headers.get("x-policy")).toBe("recovered");
+    expect(await requestFilterEngine.needsFullBody({ ...request })).toBe(false);
+  });
+
   test("applies a reload requested while another reload is in-flight (not dropped)", async () => {
     let resolveFirstLoad: ((value: RequestFilter[]) => void) | undefined;
 

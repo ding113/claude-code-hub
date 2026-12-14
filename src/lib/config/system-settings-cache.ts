@@ -32,6 +32,7 @@ const SUBSCRIPTION_RETRY_MS = 60 * 1000;
 let cachedSettings: SystemSettings | null = null;
 let cachedAt: number = 0;
 let cacheVersion = 0;
+let refreshing: Promise<SystemSettings> | null = null;
 let subscriptionInitialized = false;
 let subscriptionInitPromise: Promise<boolean> | null = null;
 let subscriptionNextAttemptAt = 0;
@@ -191,6 +192,17 @@ export async function getCachedSystemSettings(): Promise<SystemSettings> {
     return cachedSettings;
   }
 
+  if (refreshing) return refreshing;
+  const request = refreshSystemSettings(now);
+  refreshing = request;
+  try {
+    return await request;
+  } finally {
+    if (refreshing === request) refreshing = null;
+  }
+}
+
+async function refreshSystemSettings(now: number): Promise<SystemSettings> {
   try {
     const expectedVersion = cacheVersion;
     // Fetch fresh settings from database
@@ -320,6 +332,7 @@ export async function isOpenaiResponsesWebsocketEnabled(): Promise<boolean> {
  * the next request gets fresh settings.
  */
 function invalidateSystemSettingsCacheLocal(): void {
+  refreshing = null;
   cachedSettings = null;
   cachedAt = 0;
   cacheVersion++;

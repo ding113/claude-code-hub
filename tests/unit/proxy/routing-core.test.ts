@@ -1,0 +1,294 @@
+// @vitest-environment node
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Readable } from "node:stream";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  bodyReference,
+  callRoutingCore,
+  type CoreBody,
+  expandBody,
+  forwardWithCore,
+  gateResponse,
+  handoffStream,
+  isControlHeader,
+  isCoreStream,
+  originalBody,
+  routingResult,
+  snapshotBody,
+} from "@/app/v1/_lib/proxy/routing-core";
+import type { ProxyRequestPayload } from "@/app/v1/_lib/proxy/session";
+import { isLocalCapacityError } from "@/lib/memory/governor";
+import { redactRequestBody, REDACTED_SNAPSHOT_PATHS } from "@/lib/utils/message-redaction";
+
+const dir = mkdtempSync(join(tmpdir(), "cch-test-"));
+const socket = join(dir, "core");
+const original = {
+  model: "old",
+  input: [{ role: "user", content: "secret" }],
+  stream: true,
+  store: false,
+};
+const core: CoreBody = {
+  id: "body",
+  keys: ["model", "input", "store", "stream"],
+  bytes: 200000,
+  wireBytes: 5,
+  messagesLength: 1,
+  messagesHash: "123",
+  codexHash: "456",
+  probe: false,
+  warmup: false,
+  compaction: false,
+  fingerprint: null,
+  artifact: { ...original, input: [{ role: "user", content: "" }] },
+};
+let waitResponseClosed: Promise<void> = Promise.resolve();
+const blocked = Promise.withResolvers<void>();
+const parked = new Map<string, import("node:http").ServerResponse>();
+const server = createServer(async (req, res) => {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const wire = Buffer.concat(chunks);
+  const size = Number(req.headers["x-cch-metadata-bytes"]);
+  const data = JSON.parse(wire.subarray(0, size).toString());
+  if (data.id === "missing") {
+    res.writeHead(404).end();
+  } else if (req.url === "/body") {
+    res.end(JSON.stringify(original));
+  } else if (req.url === "/read") {
+    if (data.id === "blocked") {
+      blocked.resolve();
+      return;
+    }
+    if (data.id === "eof") res.writeHead(204).end();
+    else if (data.id === "no-space") res.writeHead(429).end();
+    else if (data.id === "upstream") res.writeHead(502).end();
+    else res.end("prefix");
+  } else if (req.url === "/park") {
+    parked.set(data.id, res);
+    res.once("close", () => parked.delete(data.id));
+    res.writeHead(200, { "x-cch-routing-stream": data.id });
+    res.flushHeaders();
+  } else if (req.url === "/detach") {
+    parked.get(data.id)?.end("prefix and final usage");
+    res.writeHead(204).end();
+  } else if (req.url === "/stream") {
+    res.writeHead(200, { "x-cch-routing-stream": data.id, trailer: "x-cch-routing-audit" });
+    res.flushHeaders();
+    res.write("prefix");
+    res.addTrailers({ "x-cch-routing-audit": "fixed" });
+    res.end("tail");
+  } else if (data.url === "http://unit.invalid/wait") {
+    waitResponseClosed = new Promise((resolve) => res.once("close", resolve));
+    res.writeHead(200);
+    res.flushHeaders();
+    const interval = setInterval(() => res.write("pending"), 10);
+    res.once("close", () => clearInterval(interval));
+  } else if (data.url === "http://transport-error") {
+    res.writeHead(502, { "x-cch-routing-transport-error": "UND_ERR_SOCKET" }).end();
+  } else res.end(JSON.stringify({ data, body: wire.subarray(size).toString() }));
+});
+beforeAll(async () => {
+  vi.stubEnv("CCH_ROUTING_SOCKET", socket);
+  await new Promise<void>((resolve) => server.listen(socket, resolve));
+});
+afterAll(async () => {
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  rmSync(dir, { recursive: true, force: true });
+  vi.unstubAllEnvs();
+});
+describe("routing control socket", () => {
+  it("keeps original prompt, replay edits, redacted artifacts and outbound bytes separate", async () => {
+    const message = { model: "redirect", input: [], stream: true };
+    expect(bodyReference(core, message)).toEqual({
+      id: "body",
+      replace: { model: "redirect", stream: true },
+      delete: ["store"],
+    });
+    const artifact = snapshotBody(core, message);
+    expect(redactRequestBody(artifact)).toEqual(
+      redactRequestBody({ ...original, model: "redirect", store: undefined })
+    );
+    expect(snapshotBody(undefined, message)).toBe(message);
+    expect(core.artifact?.model).toBe("old");
+    const payload: ProxyRequestPayload = { message, model: "redirect", log: "", coreBody: core };
+    await expandBody(payload);
+    expect(payload.coreBody).toBeUndefined();
+    expect(payload.message).toEqual({ model: "redirect", stream: true, input: original.input });
+    expect(JSON.parse(new TextDecoder().decode(payload.buffer))).toEqual(original);
+    await expandBody(payload);
+  });
+  it("only elides paths that the session writer always redacts", () => {
+    for (const path of REDACTED_SNAPSHOT_PATHS) {
+      const nested = (text: string) =>
+        path
+          .split(".")
+          .reduceRight<unknown>((value, key) => (key === "*" ? [value] : { [key]: value }), text);
+      expect(redactRequestBody(nested("")), path).toEqual(redactRequestBody(nested("secret")));
+    }
+  });
+  it("frames Unicode byte lengths, typed array slices, and references", async () => {
+    for (const data of ["é", new Uint8Array([65, 66]).subarray(1), new Uint8Array([65]).buffer]) {
+      const reply = await forwardWithCore(
+        "https://unit.invalid",
+        { method: "POST", body: data },
+        { "x-title": "é" },
+        true
+      );
+      const result = JSON.parse(
+        await new Response(Readable.toWeb(reply.body) as ReadableStream<Uint8Array>).text()
+      );
+      expect(result.body).toBe(
+        typeof data === "string" ? data : data instanceof ArrayBuffer ? "A" : "B"
+      );
+      expect(result.data.http2).toBe(true);
+    }
+    const reply = await forwardWithCore(
+      "https://unit.invalid",
+      { body: '{"model":"after","input":[]}' },
+      {},
+      false,
+      core
+    );
+    const result = JSON.parse(
+      await new Response(Readable.toWeb(reply.body) as ReadableStream<Uint8Array>).text()
+    );
+    expect(result.data.body.replace).toEqual({ model: "after" });
+    expect(result.body).toBe("");
+    expect(await routingResult("/rank", { id: "ok" })).toEqual({ data: { id: "ok" }, body: "" });
+  });
+  it("propagates transport and control errors without retry", async () => {
+    await expect(routingResult("/rank", { id: "missing" })).rejects.toThrow("404");
+    await expect(originalBody("missing")).rejects.toThrow("no longer available");
+    await expect(forwardWithCore("http://transport-error", {}, {}, false)).rejects.toMatchObject({
+      code: "UND_ERR_SOCKET",
+    });
+    await expect(
+      forwardWithCore("https://unit.invalid", { body: new FormData() }, {}, false)
+    ).rejects.toThrow("Unsupported");
+    await expect(callRoutingCore("/rank", {}, AbortSignal.abort())).rejects.toMatchObject({
+      name: "AbortError",
+    });
+  });
+  it("cancels a pending SSE attempt when the transport signal fires", async () => {
+    const transport = new AbortController();
+    const response = await forwardWithCore(
+      "http://unit.invalid/wait",
+      { signal: transport.signal },
+      {},
+      false,
+      undefined,
+      false,
+      { owner: "request", format: "claude", fixer: null }
+    );
+    transport.abort();
+    await expect(
+      new Response(Readable.toWeb(response.body) as ReadableStream<Uint8Array>).text()
+    ).rejects.toThrow();
+    await waitResponseClosed;
+  });
+  it("closes the parked attempt on a client abort during a blocked prefix read", async () => {
+    const raw = await callRoutingCore("/park", { id: "blocked" });
+    const client = new AbortController();
+    const response = gateResponse(raw, { status: 200 }, undefined, client.signal);
+    if (!response?.body) throw new Error("missing body");
+    const pending = response.body.getReader().read();
+    await blocked.promise;
+    client.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(raw.destroyed).toBe(true);
+    await vi.waitFor(() => expect(parked.has("blocked")).toBe(false));
+  });
+  it.each(["before", "after"])(
+    "starts metering if the client leaves %s handoff without a public reader",
+    async (when) => {
+      const raw = await callRoutingCore("/park", { id: when });
+      const client = new AbortController();
+      const response = gateResponse(raw, { status: 200 }, undefined, client.signal);
+      if (!response?.body) throw new Error("missing body");
+      const gate = response.body.getReader();
+      expect((await gate.read()).done).toBe(false);
+      gate.releaseLock();
+      if (when === "before") client.abort();
+      const metered: string[] = [];
+      const marker = await handoffStream(
+        response,
+        async (source) => {
+          source.on("data", (data) => metered.push(data.toString()));
+          return new Response(Readable.toWeb(source) as ReadableStream<Uint8Array>);
+        },
+        vi.fn()
+      );
+      if (when === "after") client.abort();
+      await marker.arrayBuffer();
+      expect(metered.join("")).toBe("prefix and final usage");
+    }
+  );
+  it("reads a prefix on demand and consumes a single-use stream separately from the client", async () => {
+    const raw = await callRoutingCore("/stream", { id: "live" });
+    const response = gateResponse(raw, { status: 200 });
+    if (!response?.body) throw new Error("missing body");
+    const gate = response.body.getReader();
+    expect(new TextDecoder().decode((await gate.read()).value)).toBe("prefix");
+    gate.releaseLock();
+    expect(isCoreStream(response)).toBe(true);
+    let bytes = "";
+    const audit = vi.fn();
+    const marker = await handoffStream(
+      response,
+      async (source) =>
+        new Response(
+          (Readable.toWeb(source) as ReadableStream<Uint8Array>).pipeThrough(
+            new TransformStream({
+              transform(chunk, controller) {
+                bytes += new TextDecoder().decode(chunk);
+                controller.enqueue(chunk);
+              },
+            })
+          )
+        ),
+      audit
+    );
+    expect(marker.headers.get("x-cch-routing-stream")).toBe("live");
+    expect(isControlHeader("x-cch-routing-stream")).toBe(true);
+    expect(isControlHeader("content-type")).toBe(false);
+    expect(new Uint8Array(await marker.arrayBuffer())).toEqual(new Uint8Array([1]));
+    expect(bytes).toBe("prefixtail");
+    expect(audit).toHaveBeenCalledWith("fixed");
+    expect(isCoreStream(response)).toBe(false);
+    await expect(handoffStream(response, vi.fn(), audit)).rejects.toThrow("not owned");
+  });
+  it.each(["no-space", "upstream"])("distinguishes gate failures from %s", async (id) => {
+    const source = await callRoutingCore("/park", { id });
+    const response = gateResponse(source, {});
+    if (!response) throw new Error("not parked");
+    const error = await response.text().catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(Error);
+    expect(isLocalCapacityError(error)).toBe(id === "no-space");
+    expect(source.destroyed).toBe(true);
+  });
+  it("handles a closed gate, a rejected stream and a normal response", async () => {
+    const plain = await callRoutingCore("/rank", {});
+    expect(gateResponse(plain, {})).toBeNull();
+    plain.resume();
+    const closed = await callRoutingCore("/stream", { id: "eof" });
+    expect(await gateResponse(closed, {})?.text()).toBe("");
+    closed.destroy();
+    const broken = await callRoutingCore("/stream", { id: "live" });
+    const response = gateResponse(broken, {});
+    if (!response) throw new Error("not parked");
+    await expect(
+      handoffStream(
+        response,
+        async () => {
+          throw new Error("rejected");
+        },
+        vi.fn()
+      )
+    ).rejects.toThrow("rejected");
+    expect(broken.destroyed).toBe(true);
+  });
+});

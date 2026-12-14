@@ -1,4 +1,14 @@
 # syntax=docker/dockerfile:1
+
+FROM --platform=$BUILDPLATFORM golang:1.27.5-trixie AS gateway
+WORKDIR /gateway
+COPY gateway/go.mod gateway/go.sum ./
+RUN go mod download
+COPY gateway/ ./
+ARG TARGETOS TARGETARCH
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -mod=readonly -trimpath -ldflags="-s -w" -o /cch-gateway .
+
 FROM oven/bun:1.4.3-debian AS deps
 WORKDIR /app
 COPY package.json ./
@@ -13,9 +23,11 @@ ENV CI=true
 RUN --mount=type=cache,target=/app/.next/cache bun run build
 
 FROM node:26.12.1-trixie-slim AS runner
+COPY --from=gateway /cch-gateway /usr/local/bin/cch-gateway
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=3000
+ENV HOSTNAME=0.0.0.0
 EXPOSE 3000
 
 # 关键：确保复制了所有必要的文件，特别是 drizzle 文件夹
@@ -34,4 +46,4 @@ RUN mkdir -p /app/reports
 # --report-exclude-env：诊断报告不得持久化 ADMIN_TOKEN、DSN、Redis、Langfuse
 # 与 Provider credentials 等运行时环境变量
 # --report-directory：指向 /app/reports 以便挂卷持久化
-CMD ["node", "--report-on-fatalerror", "--report-uncaught-exception", "--report-exclude-env", "--report-directory=/app/reports", "cluster.js"]
+CMD ["cch-gateway", "node", "--report-on-fatalerror", "--report-uncaught-exception", "--report-exclude-env", "--report-directory=/app/reports", "cluster.js"]

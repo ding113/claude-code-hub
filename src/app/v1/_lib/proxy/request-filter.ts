@@ -1,5 +1,6 @@
 import { logger } from "@/lib/logger";
 import { requestFilterEngine } from "@/lib/request-filter-engine";
+import { expandBody } from "./routing-core";
 import type { ProxySession } from "./session";
 
 /**
@@ -16,6 +17,9 @@ export class ProxyRequestFilter {
       return;
     }
 
+    if (session.request?.coreBody && (await requestFilterEngine.needsFullBody(session.request))) {
+      await expandBody(session.request, session.clientAbortSignal);
+    }
     try {
       await requestFilterEngine.applyGlobal(session);
     } catch (error) {

@@ -1,0 +1,32 @@
+# Test-only overlay for the unchanged repository docker-compose.yaml.
+#
+# It changes only what a test run must control: the app image under test, a
+# loopback-only host port, and an in-network mock upstream. Everything else
+# (services, env, volumes, healthchecks, restart policy) comes from the shipped
+# compose file, so a passing run also proves that file needs no changes.
+services:
+  app:
+    image: ${CCH_E2E_IMAGE:?CCH_E2E_IMAGE is required}
+    ports: !override
+      - "127.0.0.1:${CCH_E2E_APP_PORT:?CCH_E2E_APP_PORT is required}:3000"
+
+  mock:
+    image: ${CCH_E2E_HELPER_IMAGE:-alpine:3.21}
+    restart: unless-stopped
+    command:
+      - /e2e/bin/mockupstream
+      - -listen=:8080
+      - -control=:8081
+      - -record=${CCH_E2E_MOCK_RECORD:-true}
+    volumes:
+      - ${CCH_E2E_BIN_DIR:?CCH_E2E_BIN_DIR is required}:/e2e/bin:ro
+    ports:
+      - "127.0.0.1:${CCH_E2E_MOCK_CONTROL_PORT:?CCH_E2E_MOCK_CONTROL_PORT is required}:8081"
+
+  loadgen:
+    profiles: ["load"]
+    image: ${CCH_E2E_HELPER_IMAGE:-alpine:3.21}
+    entrypoint: ["/e2e/bin/loadgen"]
+    volumes:
+      - ${CCH_E2E_BIN_DIR:?CCH_E2E_BIN_DIR is required}:/e2e/bin:ro
+      - ${CCH_E2E_RESULTS_DIR:-./results}:/e2e/results

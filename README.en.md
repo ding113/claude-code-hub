@@ -101,6 +101,7 @@ Register now via <a href="https://pateway.ai/?ch=1ycdoum&aff=T8FV5H42">this link
 ## ✨ Core Highlights
 
 - 🤖 **Intelligent load balancing**: Weight + priority + grouping scheduler with built-in circuit breaker and up to three failover retries to keep requests stable.
+- **Go routing gateway**: The image ships `cch-gateway`, built on [llm-routing-core](https://github.com/CCH-HQ/llm-routing-core). It handles request bodies, picks providers by priority and weight, holds upstream connections and relays response streams; authentication, rate limits, filters and billing stay in Node. Throughput is much higher under heavy concurrency, and peak memory is lower with large request bodies. It is still a single image with the same deployment.
 - 🧩 **Multi-provider management**: Connect Claude, Codex, Gemini CLI, and OpenAI-compatible vendors simultaneously with per-provider model redirection and HTTP/HTTPS/SOCKS proxy rules.
 - 🛡️ **Rate limiting & concurrency control**: Enforce RPM, monetary quotas (5-hour / weekly / monthly), and session concurrency via Redis Lua scripts with atomic counters and fail-open degradation.
 - 📘 **Automated OpenAPI docs**: 39 REST endpoints exported from Server Actions into OpenAPI 3.1.0, instantly browsable in Swagger and Scalar UI.
@@ -115,6 +116,7 @@ Register now via <a href="https://pateway.ai/?ch=1ycdoum&aff=T8FV5H42">this link
 
 - Docker and Docker Compose (latest version recommended)
 - Optional (for local development): Node.js 22.23.4+ / 24.22.1+ / 26.12.1+ (inbound request-body decompression uses native `node:zlib`; these releases fix the Brotli decoder out-of-bounds write CVE-2026-111497), Bun ≥ 1.4.3
+- Optional (manual deployment with `bun run start`): Go ≥ 1.27.5 to build `cch-gateway`; without Go or on native Windows, use `bun run start:node`
 
 ### 🚀 One-Click Deployment Script (✨ Recommended - Fully Automated)
 
@@ -233,13 +235,15 @@ Once started:
 Clients / CLI / Integrations
         │
         ▼
-Next.js 16 App Router (v1 API routes)
-        │
-Hono + Proxy Pipeline (Auth → Session Allocation → Rate Limiting → Provider Selection → Forwarding → Response Handling)
+cch-gateway (Go: public port, body decoding and buffering, priority/weight provider pick, upstream connections, stream relay)
+        │  private Unix socket inside the container
+        ▼
+Next.js 16 App Router + Hono Proxy Pipeline (Auth → Session Allocation → Rate Limiting → Eligible Providers → Billing and Logs)
         │
 Multi-provider pool (Claude / OpenAI / Gemini / others) + PostgreSQL + Redis
 ```
 
+- **Gateway layer**: `cch-gateway` in `gateway/` is the container's main process. It owns the public port and starts Node; it holds only in-flight request bodies and response streams and never touches the database or Redis. See [gateway/README.md](gateway/README.md).
 - **App layer**: `src/app` hosts dashboards, settings, and API actions for UI and internal APIs.
 - **Proxy core**: `src/app/v1/_lib/proxy-handler.ts` chains `ProxyAuthenticator`, `ProxySessionGuard`, `ProxyRateLimitGuard`, `ProxyProviderResolver`, `ProxyForwarder`, and `ProxyResponseHandler`.
 - **Business logic**: `src/lib` contains rate limiting, session manager, circuit breaker, proxy utilities, and price-sync; `src/repository` encapsulates Drizzle ORM queries.
@@ -250,8 +254,8 @@ Multi-provider pool (Claude / OpenAI / Gemini / others) + PostgreSQL + Redis
 1. **Ingress**: Requests with API keys hit the Next.js route and pass through `ProxyAuthenticator`.
 2. **Context control**: `SessionManager` fetches the five-minute cache from Redis, enforces concurrency, and records the decision chain.
 3. **Rate limiting**: `RateLimitService` applies Lua-driven atomic counters for RPM, spend, and session caps, falling back gracefully if Redis is unavailable.
-4. **Routing**: `ProxyProviderResolver` scores vendors with weights, priorities, breaker states, and session reuse, retrying up to three times.
-5. **Forwarding & response handling**: `ProxyForwarder` sends requests upstream; `ProxyResponseHandler` processes response streams while preserving endpoint-native formats, with proxy support and model redirects.
+4. **Routing**: `ProxyProviderResolver` filters eligible vendors by group, breaker state, and session reuse; `cch-gateway` then picks one by priority and weight (manual strategy, same meaning as before), retrying up to three times.
+5. **Forwarding & response handling**: `cch-gateway` handles upstream connections and response streams, and after a client disconnects keeps reading the upstream under the existing detached-stream rules so usage and cost are still recorded; `ProxyResponseHandler` runs response checks, logging, and billing while preserving endpoint-native formats, with proxy support and model redirects.
 6. **Observability**: Dashboards, leaderboards, and price sheets query PostgreSQL via repositories with hourly aggregations.
 
 ## 🚢 Deployment
@@ -275,6 +279,17 @@ Docker Compose is the **preferred deployment method** — it automatically provi
    docker compose pull && docker compose up -d
    ```
    Stop and clean up with `docker compose down` when necessary.
+
+#### Upgrading from 0.9.8 to 0.10.0
+
+Starting with 0.10.0 the image runs the Go gateway `cch-gateway`. It listens on the container's port 3000 and starts the existing Node server (`node cluster.js`, same multi-worker rules) inside the container. No changes are needed to upgrade:
+
+- `docker-compose.yaml`, `.env`, ports and the health check stay the same; run `docker compose pull && docker compose up -d`.
+- There is no database migration and no added or removed setting; Redis data is unchanged.
+- Provider groups, priorities and weights (including weight `0`) keep their meaning; routing stays manual.
+- After the container starts and before Node is ready, requests get `503` (`service_unavailable_error`); once the health check passes, service is normal.
+
+To roll back, set the app image in `docker-compose.yaml` to `ghcr.io/ding113/claude-code-hub:v0.9.8` and run `docker compose up -d`; existing data works as is. See [gateway/README.md](gateway/README.md) for the process model, memory and temporary files, and current limitations.
 
 ### ☸️ Kubernetes / k3s (Production / HA / Multi-node)
 
@@ -330,8 +345,9 @@ See **[docs/k8s-deployment.md](docs/k8s-deployment.md)** for full options, place
 2. Export environment variables via your process manager (systemd, PM2, etc.) and ensure PostgreSQL/Redis endpoints are reachable.
 3. Launch production server:
    ```bash
-   bun run start
+   NODE_ENV=production HOSTNAME=0.0.0.0 PORT=3000 bun run start
    ```
+   `bun run start` first builds `.next/cch-gateway` with Go (≥ 1.27.5), then starts `./.next/cch-gateway node cluster.js`. It supports Unix-like systems such as Linux and macOS only. If `/tmp` is a tmpfs (for example Debian 13, Fedora, Arch), large request bodies are spooled to `/var/tmp/cch-spool` instead; set `CCH_MEMORY_SPILL_DIR` to use another directory on a real disk. Configure your process manager to stop the whole process group so Node exits with the gateway. Without Go or on native Windows, `bun run start:node` runs `node cluster.js` directly (no gateway, same behaviour as 0.9.8). `bun run dev` is unchanged.
 4. You may keep `AUTO_MIGRATE=true` for the first run, then disable it and manage migrations explicitly with Drizzle CLI.
 
 ## ⚙️ Configuration
@@ -355,6 +371,8 @@ See **[docs/k8s-deployment.md](docs/k8s-deployment.md)** for full options, place
 | `API_TEST_TIMEOUT_MS`                      | `15000`                  | Timeout (ms) for provider API connectivity tests. Accepts 5000-120000 for regional tuning.           |
 
 > Boolean values support `true/false` or `1/0`. Quoting in `.env` is also fine (dotenv will strip quotes). See `.env.example` for the full list.
+>
+> `cch-gateway` also reads the request body size limits, the spill directory for large request bodies, and upstream timeouts, with the same defaults as 0.9.8. See [gateway/README.md](gateway/README.md#configuration).
 
 ## ❓ FAQ
 

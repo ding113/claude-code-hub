@@ -1,5 +1,9 @@
 import type { Context } from "hono";
-import { isCountTokensEndpointPath, V1_ENDPOINT_PATHS } from "@/app/v1/_lib/proxy/endpoint-paths";
+import {
+  isCountTokensEndpointPath,
+  normalizeEndpointPath,
+  V1_ENDPOINT_PATHS,
+} from "@/app/v1/_lib/proxy/endpoint-paths";
 import { isRemoteCompactionV2Request } from "@/app/v1/_lib/proxy/remote-compaction";
 import { loadRequestBody, retainRequestMemory } from "@/lib/body-store/request-body-store";
 import { logger } from "@/lib/logger";
@@ -17,6 +21,7 @@ import {
 } from "@/lib/session-request-artifact-limit";
 import { clientRequestsContext1m as clientRequestsContext1mHelper } from "@/lib/special-attributes";
 import { ERROR_CODES, getErrorMessageServer } from "@/lib/utils/error-messages";
+import { REDACTED_SNAPSHOT_PATHS } from "@/lib/utils/message-redaction";
 import {
   type ResolvedPricing,
   resolvePricingForModelRecords,
@@ -40,7 +45,11 @@ import {
 } from "@/types/routing-trace";
 import type { SessionIdentityMetadata } from "@/types/session";
 import type { SpecialSetting } from "@/types/special-settings";
-import type { BillingModelSource, CodexPriorityBillingSource } from "@/types/system-config";
+import type {
+  BillingModelSource,
+  CodexPriorityBillingSource,
+  SystemSettings,
+} from "@/types/system-config";
 import type { User } from "@/types/user";
 import type { AffinityLookupResult } from "./affinity/affinity-store";
 import type { FingerprintChain } from "./affinity/fingerprint";
@@ -57,6 +66,14 @@ import {
   parseOpenAIImageMultipartMetadata,
 } from "./openai-image-compat";
 import type { ReplayIdentity } from "./replay/replay-identity";
+import {
+  type CoreBody,
+  type CoreInspection,
+  originalBody,
+  ROUTING_BODY_HEADER,
+  routingResult,
+  routingSocket,
+} from "./routing-core";
 
 /** F2 Replay 的会话内状态：guard 阶段抢到 owner 租约后填充。 */
 export interface SessionReplayState {
@@ -117,6 +134,7 @@ export interface MessageContext {
 }
 
 export interface ProxyRequestPayload {
+  coreBody?: CoreBody;
   message: Record<string, unknown>;
   buffer?: ArrayBuffer;
   log: string;
@@ -126,6 +144,7 @@ export interface ProxyRequestPayload {
 }
 
 interface RequestBodyResult {
+  coreBody?: CoreBody;
   requestMessage: Record<string, unknown>;
   requestBodyLog: string;
   lazyLog?: boolean;
@@ -335,17 +354,26 @@ export class ProxySession {
     this.messageContext = null;
     this.sessionId = null;
     this.providerChain = [];
-    this.managedEndpoint = resolveSessionManagedEndpoint(init.requestUrl, init.request.message);
+    this.managedEndpoint =
+      init.request.coreBody?.compaction &&
+      normalizeEndpointPath(init.requestUrl.pathname) === V1_ENDPOINT_PATHS.RESPONSES
+        ? V1_ENDPOINT_PATHS.RESPONSES_COMPACT
+        : resolveSessionManagedEndpoint(init.requestUrl, init.request.message);
     this.endpointPolicy = resolveEndpointPolicy(this.managedEndpoint);
   }
 
-  static async fromContext(c: Context): Promise<ProxySession> {
+  // Keep policy and settlement on the same persisted settings for this request.
+  // A cold-start fallback (id=0) must still retry the live billing read.
+  clientVersionCheckEnabled?: boolean;
+
+  static async fromContext(c: Context, settings?: SystemSettings | null): Promise<ProxySession> {
     const startTime = Date.now();
     const method = c.req.method.toUpperCase();
     const requestUrl = new URL(c.req.url);
     const headers = new Headers(c.req.header());
+    headers.delete(ROUTING_BODY_HEADER);
     const headerLog = formatHeadersForLog(headers);
-    const bodyResult = await parseRequestBody(c);
+    const bodyResult = await parseRequestBody(c, settings);
 
     // 已在代理内解压请求体：剥离 content-encoding，避免上游对明文再次解码
     // （raw passthrough 也会转发解压后的字节；content-length 由出站黑名单重算）。
@@ -400,6 +428,7 @@ export class ProxySession {
     }
 
     const request: ProxyRequestPayload = {
+      ...(bodyResult.coreBody ? { coreBody: bodyResult.coreBody } : {}),
       message: bodyResult.requestMessage,
       buffer: bodyResult.requestBodyBuffer,
       log: bodyResult.requestBodyLog,
@@ -420,6 +449,12 @@ export class ProxySession {
       context: c,
       clientAbortSignal,
     });
+    if (settings?.id) {
+      session.clientVersionCheckEnabled = settings.enableClientVersionCheck;
+      session.cachedBillingModelSource = settings.billingModelSource;
+      session.cachedCodexPriorityBillingSource = settings.codexPriorityBillingSource;
+      session.billingSettingsSource = "cache";
+    }
     // 后台所有者卡住且宽限到期时，租约已被强制归还；同步丢弃正文引用，避免被卡住的闭包继续钉住内存。
     onRequestMemoryForcedEnd(() => session.dropRequestBodyAfterForcedMemoryRelease());
     return session;
@@ -610,6 +645,7 @@ export class ProxySession {
   }
 
   shouldPersistSessionRequestArtifacts(): boolean {
+    if (this.request.coreBody) return !!this.request.coreBody.artifact;
     const byteSize = getSessionRequestArtifactByteSize(
       this.request.message,
       this.isOpenAIImageMultipartRequest() ? undefined : this.request.buffer?.byteLength
@@ -768,6 +804,7 @@ export class ProxySession {
    * 获取 messages 数组长度（支持 Claude、Codex 和 Gemini 格式）
    */
   getMessagesLength(): number {
+    if (this.request.coreBody) return this.request.coreBody.messagesLength;
     const msg = this.request.message as Record<string, unknown>;
     // Claude 格式: messages[]
     if (Array.isArray(msg.messages)) {
@@ -1344,6 +1381,7 @@ export class ProxySession {
    * - [{"role":"user","content":"count"}]
    */
   isProbeRequest(): boolean {
+    if (this.request.coreBody) return this.request.coreBody.probe;
     const messages = this.getMessages();
 
     // 必须是单条消息
@@ -1379,6 +1417,7 @@ export class ProxySession {
     if (endpoint !== "/v1/messages") {
       return false;
     }
+    if (this.request.coreBody) return this.request.coreBody.warmup;
 
     const msg = this.request.message as Record<string, unknown>;
     const messages = msg.messages;
@@ -1703,7 +1742,10 @@ function parseContentLengthHeader(value: string | undefined): number | null {
   return parsed;
 }
 
-async function parseRequestBody(c: Context): Promise<RequestBodyResult> {
+async function parseRequestBody(
+  c: Context,
+  settings?: SystemSettings | null
+): Promise<RequestBodyResult> {
   const method = c.req.method.toUpperCase();
   const hasBody = method !== "GET" && method !== "HEAD";
 
@@ -1718,7 +1760,53 @@ async function parseRequestBody(c: Context): Promise<RequestBodyResult> {
   const multipart = Boolean(
     getOpenAIImageEndpoint(pathname) && isOpenAIImageMultipartContentType(contentType)
   );
-  const loaded = await loadRequestBody(c.req.raw, !multipart);
+  const ref = routingSocket() && c.req.header(ROUTING_BODY_HEADER);
+  let source = c.req.raw;
+  if (ref && !ref.startsWith("inline-")) {
+    const { detectFormatByEndpoint } = await import("./format-mapper");
+    const { getEnvConfig } = await import("@/lib/config/env.schema");
+    const { isLangfuseEnabled } = await import("@/lib/langfuse");
+    const format = detectFormatByEndpoint(pathname);
+    const env = getEnvConfig();
+    if (format && settings && !isLangfuseEnabled()) {
+      const { message, ...facts } = await routingResult<CoreInspection>(
+        "/inspect",
+        {
+          id: ref,
+          format,
+          artifactMax: settings.enableHighConcurrencyMode ? 0 : getSessionRequestArtifactMaxBytes(),
+          artifactPaths:
+            env.STORE_SESSION_MESSAGES || settings.enableHighConcurrencyMode
+              ? undefined
+              : REDACTED_SNAPSHOT_PATHS,
+          window: env.PREFIX_AFFINITY_WINDOW,
+          fingerprint:
+            settings.affinityIgnoreClientSessionId ||
+            env.ENABLE_PREFIX_AFFINITY ||
+            (settings.cacheEffectivenessEnabled ?? env.ENABLE_CACHE_EFFECTIVENESS),
+        },
+        source.signal
+      );
+      if (message) {
+        return {
+          requestMessage: message,
+          requestBodyLog: "",
+          lazyLog: true,
+          coreBody: { ...facts, id: ref, keys: Object.keys(message) },
+          actualBodyBytes: facts.wireBytes,
+        };
+      }
+    }
+    // Exact payloads for session artifacts and legacy formats use the
+    // normal admission policy. The Go ingress has already decoded them.
+    source = new Request(c.req.url, {
+      method,
+      body: await originalBody(ref, source.signal),
+      signal: source.signal,
+      duplex: "half",
+    } as RequestInit);
+  }
+  const loaded = await loadRequestBody(source, !multipart);
   retainRequestMemory(c.req.raw, loaded.lease);
   const rawBodyBuffer = loaded.buffer;
   const receivedBodyBytes = loaded.originalByteLength;
