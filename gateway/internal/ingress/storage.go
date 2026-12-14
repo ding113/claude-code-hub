@@ -69,13 +69,31 @@ type Storage struct {
 }
 
 type Bytes struct {
-	Raw       []byte
-	storage   *Storage
-	heapBytes int64
+	Raw        []byte
+	storage    *Storage
+	heapBytes  int64
+	indexBytes int64
+}
+
+func (s *Storage) uploadBudget() int64 {
+	if s.UploadBuffer == 0 {
+		return defaultUploadBudget
+	}
+	return s.UploadBuffer
+}
+
+// ReserveIndex ties the scan budget to the last reference to this mapped body.
+func (b *Bytes) ReserveIndex(size int64) bool {
+	if b.storage == nil || b.indexBytes != 0 || !reserveBytes(&b.storage.uploads, size, b.storage.uploadBudget()) {
+		return false
+	}
+	b.indexBytes = size
+	return true
 }
 
 func (b *Bytes) Close() {
 	if b.storage != nil {
+		b.storage.uploads.Add(-b.indexBytes)
 		if b.heapBytes > 0 {
 			b.storage.uploads.Add(-b.heapBytes)
 		} else {
@@ -98,10 +116,7 @@ var (
 // body transfers the reservation to the Node upload until transport Close.
 func (s *Storage) read(r io.Reader, limit, length int64) (*Bytes, error) {
 	limited := &io.LimitedReader{R: r, N: min(limit, int64(maxDocument)) + 1}
-	budget := s.UploadBuffer
-	if budget == 0 {
-		budget = defaultUploadBudget
-	}
+	budget := s.uploadBudget()
 	size := int64(4096)
 	if length > heapThreshold {
 		size = 32 << 10
@@ -263,6 +278,24 @@ func (s *Storage) Load(r *http.Request) (*Bytes, int64, error) {
 	if r.ContentLength > compressedLimit {
 		return nil, 0, ErrSize
 	}
+	// Charge history windows and scratch before even a header read can block.
+	zstdWindow := max(min(s.Decoded, int64(maxDocument)), 8<<20)
+	var workspace int64
+	switch encoding {
+	case "gzip", "x-gzip", "deflate":
+		workspace = 256 << 10
+	case "br":
+		// Up to 16 MiB of history plus the old ring during resize and tables.
+		workspace = 32 << 20
+	case "zstd":
+		workspace = zstdWindow + (4 << 20)
+	default:
+		return nil, 0, fmt.Errorf("%w: unsupported content encoding", ErrEncoding)
+	}
+	if !reserveBytes(&s.uploads, workspace, s.uploadBudget()) {
+		return nil, 0, ErrStorage
+	}
+	defer s.uploads.Add(-workspace)
 	src := &io.LimitedReader{R: r.Body, N: compressedLimit + 1}
 	var reader io.Reader
 	switch encoding {
@@ -278,7 +311,7 @@ func (s *Storage) Load(r *http.Request) (*Bytes, int64, error) {
 	case "zstd":
 		// Standard zstd writers may declare an 8 MiB window even for a tiny
 		// decoded body. Enforce the configured output limit in read.
-		z, err := zstd.NewReader(src, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true), zstd.WithDecoderMaxMemory(uint64(max(s.Decoded, 8<<20))))
+		z, err := zstd.NewReader(src, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true), zstd.WithDecoderMaxMemory(uint64(zstdWindow)))
 		if err != nil {
 			return nil, 0, decodeError(err, src)
 		}
@@ -298,8 +331,6 @@ func (s *Storage) Load(r *http.Request) (*Bytes, int64, error) {
 		}
 		defer z.Close()
 		reader = z
-	default:
-		return nil, 0, fmt.Errorf("%w: unsupported content encoding", ErrEncoding)
 	}
 	data, err := s.read(reader, s.Decoded, -1)
 	if err == nil {

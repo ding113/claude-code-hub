@@ -17,17 +17,18 @@ type Config struct {
 }
 
 type Fixer struct {
-	config      Config
-	responses   bool
-	passthrough bool
-	pending     []byte
-	start       time.Time
-	total       int64
-	encoding    string
-	sse         bool
-	filtered    bool
-	skipBlank   bool
-	json        bool
+	config       Config
+	responses    bool
+	passthrough  bool
+	pending      []byte
+	start        time.Time
+	total        int64
+	encoding     string
+	sse          bool
+	filtered     bool
+	skipBlank    bool
+	frameStarted bool
+	json         bool
 }
 
 // New returns a transform for one upstream stream. A nil config disables
@@ -122,7 +123,7 @@ func (f *Fixer) process(data []byte, emit func([]byte) error) error {
 		data, changed = fixJSONLines(data, f.config)
 		f.json = f.json || changed
 	}
-	if f.responses && (f.skipBlank || bytes.Contains(data, []byte(`"chat.completion.chunk"`))) {
+	if f.responses {
 		var changed bool
 		data, changed = f.filterInert(data)
 		f.filtered = f.filtered || changed

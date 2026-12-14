@@ -1535,13 +1535,21 @@ export class ProxyProviderResolver {
     let selected: Provider;
     // Legacy batch edits could store negative weights. Preserve the original
     // cumulative selection for these tiers, including a zero sum.
-    if (routingSocket() && !topPriorityProviders.some((p) => p.weight < 0)) {
+    const compatible = eligible.every(
+      (p) => Number.isSafeInteger(p.priority) && Number.isSafeInteger(p.weight)
+    );
+    const negativeWeights = topPriorityProviders.some((p) => p.weight < 0);
+    if (routingSocket() && compatible && !negativeWeights) {
       const id = await routingResult<number>("/rank", eligible, signal);
       const provider = topPriorityProviders.find((item) => item.id === id);
       if (!provider) throw new Error("Routing core selected an ineligible provider");
       selected = provider;
     } else {
-      selected = ProxyProviderResolver.weightedRandom(topPriorityProviders);
+      selected = ProxyProviderResolver.weightedRandom(
+        negativeWeights
+          ? [...topPriorityProviders].sort((a, b) => a.costMultiplier - b.costMultiplier)
+          : topPriorityProviders
+      );
     }
     return { selected, priorities, candidates };
   }

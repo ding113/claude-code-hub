@@ -113,19 +113,12 @@ func TestMemoryBackedTempDir(t *testing.T) {
 	}
 	body := strings.Repeat("b", heapThreshold+1)
 	req := func() *http.Request { return httptest.NewRequest("POST", "/", strings.NewReader(body)) }
-	b, _, err := s.Load(req())
-	if err != nil {
-		t.Fatal(err)
+	var fs syscall.Statfs_t
+	if syscall.Statfs(temp, &fs) != nil || !memoryBacked(fs) {
+		t.Skip("requires tmpfs")
 	}
-	if string(b.Raw) != body {
-		t.Error("missing request")
-	}
-	if _, _, err := s.Load(req()); err != ErrStorage {
-		t.Errorf("wanted shared cap, got %v", err)
-	}
-	b.Close()
-	if s.used.Load() != 0 {
-		t.Error("reservation leaked")
+	if _, _, err := s.Load(req()); err != ErrStorage || s.used.Load() != 0 {
+		t.Errorf("memory-backed spool accepted: %v", err)
 	}
 }
 

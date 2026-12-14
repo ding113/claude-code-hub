@@ -207,6 +207,7 @@ case "$cmd" in
       CCH_E2E_ADMIN_TOKEN="$token" run_loadgen "$name" -e CCH_E2E_ADMIN_TOKEN loadgen seed
     fi
     compose "$name" up -d --force-recreate --wait --wait-timeout 300 app
+    "$BIN_DIR/cgsample" -container "cch-re-$name-app-1" -check
     run_loadgen "$name" loadgen run -name warmup -c 16 -d 20s >/dev/null
     ts="$(date +%Y%m%dT%H%M%S)"
     prefix="$dir/results/bench-$scenario-$ts"

@@ -226,3 +226,19 @@ func TestCompressedLimitDoesNotOverflow(t *testing.T) {
 		t.Fatal(n)
 	}
 }
+
+func TestDecoderReservationBeforeRead(t *testing.T) {
+	for _, encoding := range []string{"gzip", "deflate", "br", "zstd"} {
+		s := Storage{Limits: Limits{Compressed: 1 << 20, Decoded: 1 << 20, UploadBuffer: heapThreshold}}
+		src := strings.NewReader("invalid")
+		r := httptest.NewRequest("POST", "/", src)
+		r.Header.Set("Content-Encoding", encoding)
+		if _, _, err := s.Load(r); err != ErrStorage || src.Len() != 7 || s.uploads.Load() != 0 {
+			t.Fatal(encoding, err)
+		}
+		s.UploadBuffer = defaultUploadBudget
+		if _, _, err := s.Load(r); err == nil || s.uploads.Load() != 0 {
+			t.Fatal(encoding, err)
+		}
+	}
+}

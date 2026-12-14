@@ -140,14 +140,17 @@ func (f *Fixer) filterInert(data []byte) ([]byte, bool) {
 		if lf {
 			end++
 		}
-		if skipBlank && (len(line) == 0 || bytes.Equal(line, []byte("\r"))) {
-			e.replace(start, end)
-			skipBlank = false
-		} else {
-			skipBlank = isInert(dataLine(line))
-			if skipBlank {
+		switch {
+		case len(line) == 0 || bytes.Equal(line, []byte("\r")):
+			if skipBlank && !f.frameStarted {
 				e.replace(start, end)
 			}
+			f.frameStarted, skipBlank = false, false
+		case bytes.Contains(line, []byte("chat.completion.chunk")) && isInert(dataLine(line)):
+			e.replace(start, end)
+			skipBlank = true
+		default:
+			f.frameStarted = true
 		}
 		start = end
 	}

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -22,19 +23,28 @@ import (
 func main() {
 	container := flag.String("container", "", "container name or id")
 	interval := flag.Duration("interval", time.Second, "sampling interval")
+	check := flag.Bool("check", false, "validate cgroup counters and exit")
 	out := flag.String("out", "", "append samples as JSON lines to this file")
 	summaryPath := flag.String("summary", "", "write the summary JSON to this file")
 	flag.Parse()
 	if *container == "" {
 		log.Fatal("-container is required")
 	}
-	id, err := exec.Command("docker", "inspect", "-f", "{{.Id}}", *container).Output()
+	pid, err := exec.Command("docker", "inspect", "--type", "container", "-f", "{{.State.Pid}}", "--", *container).Output()
 	if err != nil {
 		log.Fatalf("docker inspect %s: %v", *container, err)
 	}
-	dir := cgstat.Dir(strings.TrimSpace(string(id)))
-	if _, err := os.Stat(dir); err != nil {
-		log.Fatalf("cgroup dir: %v", err)
+	dir, err := cgstat.Dir(strings.TrimSpace(string(pid)))
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, name := range []string{"memory.current", "memory.stat", "cpu.stat", "pids.current", "memory.events", "memory.max", "cgroup.procs"} {
+		if _, err := os.ReadFile(filepath.Join(dir, name)); err != nil {
+			log.Fatalf("bench requires readable local cgroup v2 counters: %v", err)
+		}
+	}
+	if *check {
+		return
 	}
 	var sink *json.Encoder
 	if *out != "" {

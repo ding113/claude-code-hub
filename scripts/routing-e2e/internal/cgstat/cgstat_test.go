@@ -29,6 +29,7 @@ func TestReadAndSummarize(t *testing.T) {
 		t.Fatalf("first sample %+v", first)
 	}
 	second := first
+	writeFile(t, dir, "memory.events", "oom_kill 2\n")
 	second.Time = first.Time.Add(2 * time.Second)
 	second.CPUUsageUsec = first.CPUUsageUsec + 4_000_000
 	second.MemoryBytes = 150 << 20
@@ -69,7 +70,14 @@ func TestReadAndSummarize(t *testing.T) {
 		t.Errorf("expected nil rss map when no process readable")
 	}
 
-	if Dir("abc") != "/sys/fs/cgroup/system.slice/docker-abc.scope" {
-		t.Errorf("Dir = %s", Dir("abc"))
+	writeFile(t, filepath.Join(proc, "10"), "cgroup", "0::/custom/docker-abc.scope\n")
+	if dir, err := Dir("10"); err != nil || dir != "/sys/fs/cgroup/custom/docker-abc.scope" {
+		t.Fatal(dir, err)
+	}
+	for _, line := range []string{"0::/\n", "1:memory:/container", "0::/../other"} {
+		writeFile(t, filepath.Join(proc, "10"), "cgroup", line)
+		if _, err := Dir("10"); err == nil {
+			t.Fatal(line)
+		}
 	}
 }

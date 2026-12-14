@@ -117,6 +117,7 @@ import {
   isProviderLocalModelUnavailableError,
   isRetryableUpstreamStorageCapacityError,
   isSSLCertificateError,
+  LocalRequestError,
   ProxyError,
   sanitizeUrl,
 } from "./errors";
@@ -155,6 +156,7 @@ import {
   isControlHeader,
   isCoreStream,
   ROUTING_BODY_HEADER,
+  rejectCoreStream,
   routingSocket,
   snapshotBody,
 } from "./routing-core";
@@ -708,6 +710,7 @@ type ReactiveRectifierType =
   | "gemini_function_id_rectifier";
 
 type ReactiveRectifierResult =
+  | { expansionError: Error; aborted: boolean }
   | { matched: false }
   | {
       matched: true;
@@ -1471,6 +1474,7 @@ async function tryApplyReactiveRectifier(params: {
   retryState: ReactiveRectifierRetryState;
 }): Promise<ReactiveRectifierResult> {
   if (
+    params.error instanceof LocalRequestError ||
     isProviderLocalModelUnavailableError(params.error) ||
     isRetryableUpstreamStorageCapacityError(params.error)
   ) {
@@ -1523,7 +1527,21 @@ async function tryApplyReactiveRectifier(params: {
     }
 
     if (requestSession.request.coreBody) {
-      await expandBody(requestSession.request, requestSession.clientAbortSignal);
+      try {
+        await expandBody(requestSession.request, requestSession.clientAbortSignal);
+      } catch (cause) {
+        const aborted =
+          requestSession.clientAbortSignal?.aborted === true ||
+          (cause instanceof Error && isClientAbortError(cause));
+        return {
+          aborted,
+          expansionError: aborted
+            ? new ProxyError("Request aborted by client", 499, undefined, true)
+            : cause instanceof Error
+              ? cause
+              : new Error("Request body expansion failed", { cause }),
+        };
+      }
     }
     const requestDetailsBeforeRectify = buildRequestDetails(requestSession);
     const mutableMessage = structuredClone(
@@ -2193,6 +2211,7 @@ export class ProxyForwarder {
                     runtime.responseController?.signal.aborted === true &&
                     session.clientAbortSignal?.aborted !== true;
 
+                  rejectCoreStream(response);
                   void gateReader.cancel("stream_gate_precommit").catch(() => undefined);
                   // response-handler 不会接手该响应：本层负责清理计时器与 agent 引用
                   runtime.clearResponseTimeout?.();
@@ -2772,6 +2791,9 @@ export class ProxyForwarder {
             retryState: reactiveRectifierRetryState,
           });
 
+          if ("expansionError" in reactiveRectifierResult) {
+            throw reactiveRectifierResult.expansionError;
+          }
           if (reactiveRectifierResult.matched) {
             if (!reactiveRectifierResult.applied) {
               if (reactiveRectifierResult.reason === "not_applicable") {
@@ -3351,7 +3373,6 @@ export class ProxyForwarder {
     const [session, provider, , , , , externalSignal, , onLocalAdmissionWait] = args;
     if (
       !provider ||
-      (routingSocket() && !args[5] && !provider.proxyUrl?.trim()) ||
       !mapProviderTypeToFamily(provider.providerType) ||
       !isStreamGatePrecommitActive(session.isHighConcurrencyModeEnabled())
     ) {
@@ -3379,7 +3400,9 @@ export class ProxyForwarder {
     };
     try {
       const response = await ProxyForwarder.doForwardPrepared(...preparedArgs);
+      // The response encoding determines whether Go can own this stream.
       if (
+        isCoreStream(response) ||
         !response.body ||
         (!response.headers.get("content-type")?.toLowerCase().includes("text/event-stream") &&
           !shouldForceCodexResponsesStreamHandling(session, response))
@@ -3877,7 +3900,7 @@ export class ProxyForwarder {
               attemptMessage.tools != null &&
               !Array.isArray(attemptMessage.tools)
             ) {
-              throw new ProxyError("Invalid request: tools must be an array.", 400);
+              throw new LocalRequestError("Invalid request: tools must be an array.");
             }
             const { request, audit } = applyCodexProviderOverridesWithAudit(
               provider,
@@ -5898,6 +5921,13 @@ export class ProxyForwarder {
         retryState: attempt.reactiveRectifierRetryState,
       });
 
+      if ("expansionError" in reactiveRectifierResult) {
+        if (settled || winnerCommitted || attempt.settled) return;
+        const { aborted, expansionError } = reactiveRectifierResult;
+        abortAllAttempts(undefined, aborted ? "client_abort" : "local_capacity_exceeded");
+        await settleFailure(expansionError);
+        return;
+      }
       if (reactiveRectifierResult.matched) {
         if (!reactiveRectifierResult.applied) {
           if (reactiveRectifierResult.reason === "not_applicable") {
@@ -7945,6 +7975,25 @@ export class ProxyForwarder {
             retryAttemptNumber: attempt.requestAttemptCount + 1,
             retryState: attempt.reactiveRectifierRetryState,
           });
+          if ("expansionError" in rectifier) {
+            const { aborted, expansionError } = rectifier;
+            if (aborted) {
+              attempt.pending = false;
+              coordinator.cancelRequest();
+              cleanupAttempt(attempt, "client_abort");
+              await settleFailure(expansionError, {
+                preserveBinding: true,
+                cancellationKind: "client_abort",
+              });
+            } else {
+              cleanupAttempt(attempt, null, {
+                statusCode: isLocalCapacityError(expansionError) ? 429 : 500,
+                reason: "local_overload",
+              });
+              await settleFailure(expansionError, { preserveBinding: true });
+            }
+            return;
+          }
           if (rectifier.matched && rectifier.applied) {
             const reservationEpoch = coordinator.epochs;
             const retrySetupReservation: DiscoveryRetrySetupReservation = {

@@ -292,7 +292,8 @@ async function refreshSystemSettings(now: number): Promise<SystemSettings> {
       quotaLeasePercentMonthly: 0.05,
       quotaLeaseCapUsd: null,
       ipExtractionConfig: null,
-      ipGeoLookupEnabled: true,
+      // Never initiate external IP lookups on a cold-cache read failure.
+      ipGeoLookupEnabled: false,
       createdAt: new Date(),
       updatedAt: new Date(),
     } satisfies SystemSettings;

@@ -247,6 +247,15 @@ export function gateResponse(
   return result;
 }
 
+// At EOF the prefix reader is already closed, so cancel() cannot
+// release the parked upstream. Only reject it after the gate decides.
+export function rejectCoreStream(response: Response): void {
+  const relay = streams.get(response);
+  if (!relay) return;
+  streams.delete(response);
+  relay.observations.destroy();
+}
+
 export function isCoreStream(response: Response): boolean {
   return streams.has(response);
 }

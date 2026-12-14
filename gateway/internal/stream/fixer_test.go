@@ -196,7 +196,8 @@ func TestAudit(t *testing.T) {
 	first := "\xef\xbb\xbfdata:{\"key\":\r\n"
 	second := "data: x\x00\n"
 	got, f := run(t, &config, "response", first, second, inert)
-	if got != "data: {\"key\":null}\ndata: x\n" {
+	// The first two data fields still need the final frame separator.
+	if got != "data: {\"key\":null}\ndata: x\n\n" {
 		t.Fatal(got)
 	}
 	raw, err := json.Marshal(f.Audit())
@@ -297,5 +298,15 @@ func BenchmarkStream(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestKeepEventSeparator(t *testing.T) {
+	const after = "data: {\"type\":\"response.completed\"}\n\n"
+	const input = "event: chat\n" + inert + after
+	for _, cut := range []int{0, len("event: chat\n"), len("event: chat\n") + len(inert) - 1} {
+		if got, _ := run(t, &defaults, "response", input[:cut], input[cut:]); got != "event: chat\n\n"+after {
+			t.Errorf("cut %d: %q", cut, got)
+		}
 	}
 }

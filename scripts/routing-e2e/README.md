@@ -20,6 +20,8 @@ Everything runs locally:
 
 Requirements: Docker with Compose v2.24.4+, Go 1.26+, `jq`, `openssl`.
 
+The `bench` command also requires a local Linux Docker engine with readable host PID and cgroup v2 counters. It checks these before warmup.
+
 ## Layout
 
 | Path | Purpose |

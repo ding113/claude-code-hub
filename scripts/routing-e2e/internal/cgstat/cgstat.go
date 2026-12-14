@@ -5,6 +5,7 @@ package cgstat
 import (
 	"bufio"
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 
 // Sample is one reading.
 type Sample struct {
+	OOMKills     int64     `json:"oomKills"`
 	Time         time.Time `json:"time"`
 	MemoryBytes  int64     `json:"memoryBytes"`
 	AnonBytes    int64     `json:"anonBytes"`
@@ -42,10 +44,23 @@ type Summary struct {
 	MemoryMaxBytes   int64              `json:"memoryMaxBytes"`
 }
 
-// Dir returns the cgroup v2 directory of a docker container id on a
-// systemd-driver host.
-func Dir(containerID string) string {
-	return filepath.Join("/sys/fs/cgroup/system.slice", "docker-"+containerID+".scope")
+// Dir requires the local Docker host's PID and cgroup namespaces.
+func Dir(pid string) (string, error) {
+	n, err := strconv.Atoi(pid)
+	if err != nil || n <= 0 {
+		return "", fmt.Errorf("invalid container PID %q", pid)
+	}
+	data, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(n), "cgroup"))
+	if err != nil {
+		return "", err
+	}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		path, ok := strings.CutPrefix(line, "0::")
+		if ok && filepath.IsAbs(path) && path != "/" && filepath.Clean(path) == path {
+			return filepath.Join("/sys/fs/cgroup", path), nil
+		}
+	}
+	return "", fmt.Errorf("no visible container cgroup v2 for PID %d", n)
 }
 
 func readInt(path string) int64 {
@@ -125,6 +140,7 @@ func Read(dir string) Sample {
 	cpu := readKeyed(filepath.Join(dir, "cpu.stat"))
 	return Sample{
 		Time:         time.Now(),
+		OOMKills:     readKeyed(filepath.Join(dir, "memory.events"))["oom_kill"],
 		MemoryBytes:  readInt(filepath.Join(dir, "memory.current")),
 		AnonBytes:    stat["anon"],
 		FileBytes:    stat["file"],
@@ -169,7 +185,7 @@ func Summarize(dir string, samples []Sample) Summary {
 	s.PeakAnonMiB = float64(peakAnon) / mib
 	s.EndMemoryMiB = float64(last.MemoryBytes) / mib
 	s.CgroupPeakMiB = float64(readInt(filepath.Join(dir, "memory.peak"))) / mib
-	s.OOMKillEvents = readKeyed(filepath.Join(dir, "memory.events"))["oom_kill"]
+	s.OOMKillEvents = max(0, readKeyed(filepath.Join(dir, "memory.events"))["oom_kill"]-first.OOMKills)
 	s.MemoryMaxBytes = readInt(filepath.Join(dir, "memory.max"))
 	if len(peakRSS) > 0 {
 		s.PeakRSSMiBByComm = map[string]float64{}

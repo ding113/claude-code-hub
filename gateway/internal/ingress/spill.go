@@ -30,7 +30,7 @@ func defaultSpoolRoot(tempDir, alternative string) string {
 var warnMemorySpool sync.Once
 
 // Both processes spill on the same filesystem. Match the Node byte store's
-// free-space ceiling at file creation, including memory-backed filesystems.
+// free-space ceiling at file creation, and reject memory-backed mounts.
 func (s *Storage) capacity() (int64, error) {
 	root := s.Directory
 	if root == "" {
@@ -45,8 +45,9 @@ func (s *Storage) capacity() (int64, error) {
 	}
 	if memoryBacked(fs) {
 		warnMemorySpool.Do(func() {
-			slog.Warn("Request storage counts towards memory. Set CCH_MEMORY_SPILL_DIR to a disk-backed directory.", "root", root)
+			slog.Warn("Request spill requires a disk-backed directory. Set CCH_MEMORY_SPILL_DIR to a disk-backed directory.", "root", root)
 		})
+		return 0, ErrStorage
 	}
 	free := int64(fs.Bavail) * int64(fs.Bsize)
 	return min(s.Spill, free/10), nil

@@ -23,6 +23,20 @@ vi.mock("@/lib/rate-limit", () => ({
   },
 }));
 
+test("历史小数优先级和负权重配置保留本地排序", async () => {
+  vi.stubEnv("CCH_ROUTING_SOCKET", "/unreachable");
+  const choose = (ProxyProviderResolver as any).chooseManual;
+  const a = { id: 1, priority: 0, weight: 1, costMultiplier: 2 };
+  const b = { ...a, id: 2, groupPriorities: { default: 0.5 } };
+  const c = { ...a, id: 3, costMultiplier: 1 };
+  try {
+    expect((await choose([a, b], "default")).selected).toBe(a);
+    expect((await choose([a, { ...b, weight: -1 }, c], null)).selected).toBe(c);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 describe("ProxyProviderResolver.selectProviderByType - /v1/models 分组隔离", () => {
   beforeEach(() => {
     vi.clearAllMocks();

@@ -280,7 +280,7 @@ export class ByteStore {
       this.checkActive();
       // tmpfs / ramfs 仍占用同一物理内存，不能充当溢写层。
       const socketPath = process.env.CCH_ROUTING_SOCKET;
-      if (!socketPath && (stats.type === 0x01021994 || stats.type === 0x858458f6)) {
+      if (stats.type === 0x01021994 || stats.type === 0x858458f6) {
         if (!warnedSpoolRoots.has(root)) {
           warnedSpoolRoots.add(root);
           logger.warn("memory_spool_unavailable", {

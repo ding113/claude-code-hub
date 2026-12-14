@@ -551,6 +551,13 @@ export class ProxyError extends Error {
   }
 }
 
+/** Request validation failed locally before dispatch to any upstream. */
+export class LocalRequestError extends ProxyError {
+  constructor(message: string) {
+    super(message, 400);
+  }
+}
+
 /**
  * 错误分类：区分供应商错误和系统错误
  */
@@ -991,6 +998,7 @@ export function isEmptyResponseError(error: unknown): error is EmptyResponseErro
  * @returns 错误分类（CLIENT_ABORT、LOCAL_OVERLOAD、NON_RETRYABLE_CLIENT_ERROR、PROVIDER_ERROR 或 SYSTEM_ERROR）
  */
 export async function categorizeErrorAsync(error: Error): Promise<ErrorCategory> {
+  if (error instanceof LocalRequestError) return ErrorCategory.NON_RETRYABLE_CLIENT_ERROR;
   // 优先级 1: 真实上游 HTTP 5xx 始终表示供应商故障
   // 必须先于基于 message/cause 的中断与传输错误启发式，避免上游正文误导分类。
   // FAKE_200_* 的 5xx 是 CCH 根据 HTTP 200 响应体合成的，不能作为权威传输状态。
