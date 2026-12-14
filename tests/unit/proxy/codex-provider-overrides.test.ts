@@ -905,3 +905,120 @@ describe("Codex 供应商级参数覆写", () => {
     });
   });
 });
+
+describe("Codex Responses persistent reasoning", () => {
+  const provider = {
+    id: 12,
+    providerType: "codex",
+    codexReasoningEffortPreference: "persistent",
+  } as const;
+
+  it("writes the persistent object and one clock without mutating other fields", () => {
+    const request = {
+      input: [{ type: "message", content: "hello" }],
+      reasoning: { effort: "high", summary: "auto", experimental: { other: 42 } },
+      tools: [{ type: "function", name: "search" }],
+      tool_choice: "none",
+    };
+    const original = structuredClone(request);
+    const result = applyCodexProviderOverridesWithAudit(provider, request);
+    expect(request).toEqual(original);
+    expect(result.request.input).toBe(request.input);
+    expect(result.request).toEqual({
+      ...original,
+      reasoning: { summary: "auto", experimental: { other: 42, persistent: { deadline: "24h" } } },
+      tools: [...original.tools, { type: "clock" }],
+    });
+    expect(result.audit?.changes.filter((change) => change.changed)).toEqual([
+      { path: "reasoning.effort", before: "high", after: "persistent", changed: true },
+      { path: "tools.clock", before: false, after: true, changed: true },
+      {
+        path: "reasoning.experimental.persistent.deadline",
+        before: null,
+        after: "24h",
+        changed: true,
+      },
+    ]);
+    const retry = applyCodexProviderOverridesWithAudit(provider, result.request);
+    expect(retry.request).toEqual(result.request);
+    expect(retry.audit?.changed).toBe(false);
+  });
+
+  it.each(["disabled", "persistent", null])(
+    "preserves the client's %s wire value and custom deadline",
+    (effort) => {
+      const body = {
+        reasoning: { effort, experimental: { persistent: { deadline: "2h", extension: true } } },
+        tools: [{ type: "clock" }, { type: "web_search" }],
+      };
+      const result = applyCodexProviderOverridesWithAudit(provider, body);
+      expect(result.request).toEqual(body);
+      expect(result.audit?.changed).toBe(false);
+      expect(result.audit?.changes).toContainEqual({
+        path: "reasoning.effort",
+        before: "persistent",
+        after: "persistent",
+        changed: false,
+      });
+    }
+  );
+
+  it("combines summary and image generation with missing reasoning and tools", () => {
+    const result = applyCodexProviderOverrides(
+      {
+        ...provider,
+        codexReasoningSummaryPreference: "detailed",
+        codexImageGenerationPreference: "true",
+      },
+      { tools: null }
+    );
+    expect(result).toEqual({
+      reasoning: { experimental: { persistent: { deadline: "24h" } }, summary: "detailed" },
+      tools: [{ type: "image_generation" }, { type: "clock" }],
+    });
+  });
+
+  it("removes persistent mode for a normal override and leaves user tools and sibling settings intact", () => {
+    const input = {
+      reasoning: { effort: "disabled", experimental: { persistent: { deadline: "3h" }, other: 1 } },
+      tools: [{ type: "clock" }],
+    };
+    const high = { ...provider, codexReasoningEffortPreference: "high" } as const;
+    const result = applyCodexProviderOverridesWithAudit(high, input);
+    expect(result.request.reasoning).toEqual({ effort: "high", experimental: { other: 1 } });
+    expect(result.request.tools).toBe(input.tools);
+    expect(input.reasoning.experimental.persistent.deadline).toBe("3h");
+    expect(result.audit?.changes).toContainEqual({
+      path: "reasoning.effort",
+      before: "persistent",
+      after: "high",
+      changed: true,
+    });
+    expect(
+      applyCodexProviderOverrides(high, {
+        reasoning: { experimental: { persistent: {} } },
+      })
+    ).toEqual({ reasoning: { effort: "high" } });
+  });
+
+  it("keeps inherit, summary-only and non-Codex requests independent", () => {
+    const input = { reasoning: { experimental: { persistent: { deadline: "10m" } } } };
+    expect(
+      applyCodexProviderOverrides({ ...provider, providerType: "openai-compatible" }, input)
+    ).toBe(input);
+    expect(
+      applyCodexProviderOverridesWithAudit(
+        { ...provider, codexReasoningEffortPreference: "inherit" },
+        input
+      )
+    ).toEqual({ request: input, audit: null });
+    expect(
+      applyCodexProviderOverrides(
+        { providerType: "codex", codexReasoningSummaryPreference: "auto" },
+        input
+      )
+    ).toEqual({
+      reasoning: { ...input.reasoning, summary: "auto" },
+    });
+  });
+});

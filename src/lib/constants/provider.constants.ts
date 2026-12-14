@@ -37,6 +37,18 @@ export const PROVIDER_DEFAULTS = {
   MAX_RETRY_ATTEMPTS: 2,
 } as const;
 
+export const CODEX_REASONING_EFFORT_PREFERENCE_VALUES = [
+  "inherit",
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "persistent",
+] as const;
+
 export const CODEX_IMAGE_GENERATION_PREFERENCE_VALUES = ["inherit", "true", "false"] as const;
 
 export const PROVIDER_GROUP = {

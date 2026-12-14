@@ -90,6 +90,69 @@ func TestNativeFormats(t *testing.T) {
 	}
 }
 
+// The baseline image predates the persistent preference. Exercise the actual
+// upstream wire format and ensure a failed attempt cannot affect the next one.
+func TestCodexPersistentOverride(t *testing.T) {
+	if !candidate {
+		t.Skip("persistent override requires the candidate image")
+	}
+	t.Parallel()
+	w := newWorld(t, []providerSpec{
+		{Name: "primary", Type: "codex", Extra: map[string]any{
+			"codex_reasoning_effort_preference": "persistent",
+			"codex_service_tier_preference":     "priority",
+			"max_retry_attempts":                1,
+		}},
+		{Name: "backup", Type: "codex", Priority: 1},
+	}, nil, nil)
+	mockCtl.setBehavior(t, w.tag("primary"), mock.Behavior{Status: 500, ErrorMessage: "primary down"})
+	t.Cleanup(func() { mockCtl.clearBehavior(t, w.tag("primary")) })
+	body := responsesBody("gpt-5.1-codex", "persistent failover", false, "")
+	body["reasoning"] = map[string]any{"effort": "high", "summary": "auto"}
+	body["tools"] = []any{map[string]any{"type": "function", "name": "lookup"}}
+	res := call(t, "/v1/responses", w.Key.Secret, body)
+	if res.Status != http.StatusOK || res.mockProvider() != w.tag("backup") {
+		t.Fatalf("expected failover to backup: %s", res)
+	}
+	for _, name := range []string{"primary", "backup"} {
+		records := mockCtl.requests(t, w.tag(name))
+		if len(records) != 1 {
+			t.Fatalf("%s saw %d attempts, want 1", name, len(records))
+		}
+		var sent struct {
+			Reasoning struct {
+				Effort       string
+				Summary      string
+				Experimental *struct{ Persistent struct{ Deadline string } }
+			}
+			ServiceTier string `json:"service_tier"`
+			Tools       []struct{ Type, Name string }
+		}
+		if err := json.Unmarshal([]byte(records[0].Body), &sent); err != nil {
+			t.Fatalf("%s: decode upstream request: %v", name, err)
+		}
+		if sent.Reasoning.Summary != "auto" || len(sent.Tools) == 0 || sent.Tools[0].Name != "lookup" {
+			t.Fatalf("%s lost the original summary or tool: %+v", name, sent)
+		}
+		if name == "primary" {
+			if sent.Reasoning.Effort != "" || sent.Reasoning.Experimental == nil ||
+				sent.Reasoning.Experimental.Persistent.Deadline != "24h" || sent.ServiceTier != "priority" ||
+				len(sent.Tools) != 2 || sent.Tools[1].Type != "clock" {
+				t.Errorf("wrong persistent request: %+v", sent)
+			}
+		} else if sent.Reasoning.Effort != "high" || sent.Reasoning.Experimental != nil ||
+			sent.ServiceTier != "" || len(sent.Tools) != 1 {
+			t.Errorf("primary overrides leaked to backup: %+v", sent)
+		}
+	}
+	rows := requireUsage(t, w.Key.ID, 1, 15*time.Second)
+	for _, setting := range rows[0].SpecialSettings {
+		if setting.Type == "provider_parameter_override" || setting.EffectivePriority {
+			t.Errorf("failed provider overrode the winner's audit: %+v", setting)
+		}
+	}
+}
+
 // TestNativeOnlyAdmission checks that a client format never reaches a provider
 // of another wire format (CCH has no automatic cross-format routing).
 func TestNativeOnlyAdmission(t *testing.T) {

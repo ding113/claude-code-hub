@@ -1306,7 +1306,8 @@ export async function updateProvidersBatch(
     setClauses.context1mPreference = updates.context1mPreference;
   }
   if (updates.codexReasoningEffortPreference !== undefined) {
-    setClauses.codexReasoningEffortPreference = updates.codexReasoningEffortPreference;
+    // Direct batch updates may target several provider types in one statement.
+    setClauses.codexReasoningEffortPreference = sql`case when ${providers.providerType} = 'codex' then ${updates.codexReasoningEffortPreference} else ${providers.codexReasoningEffortPreference} end`;
   }
   if (updates.codexReasoningSummaryPreference !== undefined) {
     setClauses.codexReasoningSummaryPreference = updates.codexReasoningSummaryPreference;

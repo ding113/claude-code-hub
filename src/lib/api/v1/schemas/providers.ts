@@ -2,6 +2,7 @@ import { z } from "@hono/zod-openapi";
 import { HIDDEN_PROVIDER_TYPES as HIDDEN_PROVIDER_TYPE_VALUES } from "@/lib/api/v1/_shared/constants";
 import {
   CODEX_IMAGE_GENERATION_PREFERENCE_VALUES,
+  CODEX_REASONING_EFFORT_PREFERENCE_VALUES,
   NEW_API_ACCESS_TOKEN_MAX_LENGTH,
   NEW_API_USER_ID_MAX,
   PROVIDER_KEY_MAX_LENGTH,
@@ -20,6 +21,7 @@ const PROVIDER_BALANCE_SOURCE_VALUES = Object.values(PROVIDER_BALANCE_SOURCES) a
   ProviderBalanceSource,
   ...ProviderBalanceSource[],
 ];
+const CodexReasoningEffortPreferenceSchema = z.enum(CODEX_REASONING_EFFORT_PREFERENCE_VALUES);
 const CodexImageGenerationPreferenceSchema = z.enum(CODEX_IMAGE_GENERATION_PREFERENCE_VALUES);
 
 export const ProviderListQuerySchema = z.object({
@@ -126,7 +128,9 @@ export const ProviderSummarySchema = z
     cacheTtlPreference: z.string().nullable().describe("Cache TTL preference."),
     swapCacheTtlBilling: z.boolean().describe("Whether cache TTL billing swap is enabled."),
     context1mPreference: z.string().nullable().describe("1M context preference."),
-    codexReasoningEffortPreference: z.string().nullable().describe("Codex reasoning effort."),
+    codexReasoningEffortPreference: CodexReasoningEffortPreferenceSchema.nullable().describe(
+      "Codex reasoning effort or persistent reasoning mode."
+    ),
     codexReasoningSummaryPreference: z.string().nullable().describe("Codex reasoning summary."),
     codexTextVerbosityPreference: z.string().nullable().describe("Codex text verbosity."),
     codexParallelToolCallsPreference: z
@@ -274,6 +278,9 @@ const ProviderBatchUpdateFieldsSchema = z
     limit_daily_usd: z.number().min(0).nullable().optional().describe("Daily USD limit."),
     daily_reset_mode: z.enum(["fixed", "rolling"]).optional().describe("Daily reset mode."),
     daily_reset_time: z.string().optional().describe("Daily reset time."),
+    codex_reasoning_effort_preference: CodexReasoningEffortPreferenceSchema.nullable()
+      .optional()
+      .describe("Codex reasoning effort or persistent reasoning mode."),
     codex_image_generation_preference: CodexImageGenerationPreferenceSchema.nullable()
       .optional()
       .describe("Codex image generation tool preference."),
@@ -563,7 +570,9 @@ export const ProviderCreateSchema = z
       .optional()
       .describe("Whether cache TTL billing swap is enabled."),
     context_1m_preference: z.string().nullable().optional().describe("1M context preference."),
-    codex_reasoning_effort_preference: z.string().optional().describe("Codex reasoning effort."),
+    codex_reasoning_effort_preference: CodexReasoningEffortPreferenceSchema.optional().describe(
+      "Codex reasoning effort or persistent reasoning mode."
+    ),
     codex_reasoning_summary_preference: z.string().optional().describe("Codex reasoning summary."),
     codex_text_verbosity_preference: z.string().optional().describe("Codex text verbosity."),
     codex_parallel_tool_calls_preference: z

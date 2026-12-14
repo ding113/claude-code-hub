@@ -13,6 +13,8 @@ const THINKING_EFFORT_BADGE_STYLES: Record<string, string> = {
   // xhigh 介于 high 与 max 之间，需要独立样式以维持强度等级的视觉顺序。
   xhigh:
     "border-red-200 bg-red-50 text-red-700 dark:border-red-800 dark:bg-red-950/30 dark:text-red-300",
+  persistent:
+    "border-teal-300 bg-teal-50 text-teal-800 dark:border-teal-700 dark:bg-teal-950/40 dark:text-teal-200",
   max: "border-red-300 bg-red-100 text-red-800 dark:border-red-700 dark:bg-red-950/40 dark:text-red-200",
 };
 

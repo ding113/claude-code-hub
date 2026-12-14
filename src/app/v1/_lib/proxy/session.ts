@@ -44,7 +44,10 @@ import {
   type RoutingTraceV1,
 } from "@/types/routing-trace";
 import type { SessionIdentityMetadata } from "@/types/session";
-import type { SpecialSetting } from "@/types/special-settings";
+import type {
+  ProviderParameterOverrideSpecialSetting,
+  SpecialSetting,
+} from "@/types/special-settings";
 import type {
   BillingModelSource,
   CodexPriorityBillingSource,
@@ -191,6 +194,13 @@ export class ProxySession {
 
   // Actual serialized request body sent to upstream (after all preprocessing).
   forwardedRequestBody: string | null = null;
+
+  // Only the winning Responses attempt contributes its override audit and billing tier.
+  // Keep these small values even when retaining the forwarded body is disabled.
+  codexAttempt?: {
+    audit: ProviderParameterOverrideSpecialSetting | null;
+    serviceTier: string | null;
+  };
 
   /** 仅在请求内存被强制归还后调用：此时响应早已结束，正文不再属于任何受管额度。 */
   dropRequestBodyAfterForcedMemoryRelease(): void {
