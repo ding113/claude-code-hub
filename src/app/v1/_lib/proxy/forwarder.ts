@@ -7975,6 +7975,7 @@ export class ProxyForwarder {
             retryAttemptNumber: attempt.requestAttemptCount + 1,
             retryState: attempt.reactiveRectifierRetryState,
           });
+          if (committed || settled || !attempt.pending) return;
           if ("expansionError" in rectifier) {
             const { aborted, expansionError } = rectifier;
             if (aborted) {

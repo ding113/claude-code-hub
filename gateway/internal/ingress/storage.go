@@ -279,7 +279,10 @@ func (s *Storage) Load(r *http.Request) (*Bytes, int64, error) {
 		return nil, 0, ErrSize
 	}
 	// Charge history windows and scratch before even a header read can block.
-	zstdWindow := max(min(s.Decoded, int64(maxDocument)), 8<<20)
+	// The decoded length is an output cap. A larger configured cap must
+	// not consume the entire pool before we can read a small zstd frame.
+	const zstdScratch = 4 << 20
+	zstdWindow := min(max(s.Decoded, 8<<20), s.uploadBudget()-zstdScratch-2*heapThreshold)
 	var workspace int64
 	switch encoding {
 	case "gzip", "x-gzip", "deflate":
@@ -288,7 +291,10 @@ func (s *Storage) Load(r *http.Request) (*Bytes, int64, error) {
 		// Up to 16 MiB of history plus the old ring during resize and tables.
 		workspace = 32 << 20
 	case "zstd":
-		workspace = zstdWindow + (4 << 20)
+		if zstdWindow < zstd.MinWindowSize {
+			return nil, 0, ErrStorage
+		}
+		workspace = zstdWindow + zstdScratch
 	default:
 		return nil, 0, fmt.Errorf("%w: unsupported content encoding", ErrEncoding)
 	}
@@ -309,8 +315,7 @@ func (s *Storage) Load(r *http.Request) (*Bytes, int64, error) {
 	case "br":
 		reader = brotli.NewReader(src)
 	case "zstd":
-		// Standard zstd writers may declare an 8 MiB window even for a tiny
-		// decoded body. Enforce the configured output limit in read.
+		// s.read separately enforces the configured output limit.
 		z, err := zstd.NewReader(src, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true), zstd.WithDecoderMaxMemory(uint64(zstdWindow)))
 		if err != nil {
 			return nil, 0, decodeError(err, src)

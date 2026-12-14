@@ -242,3 +242,21 @@ func TestDecoderReservationBeforeRead(t *testing.T) {
 		}
 	}
 }
+
+func TestZstdOutputLimitAboveUploadBudget(t *testing.T) {
+	s := Storage{Limits: Limits{Compressed: 1 << 20, Decoded: 256 << 20, UploadBuffer: 16 << 20}}
+	packed := compressed(t, "zstd", []byte("small"))
+	req := httptest.NewRequest("POST", "/", bytes.NewReader(packed))
+	req.Header.Set("Content-Encoding", "zstd")
+	b, _, err := s.Load(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b.Raw) != "small" {
+		t.Error("incorrect zstd output")
+	}
+	b.Close()
+	if s.uploads.Load() != 0 {
+		t.Error("leaked workspace")
+	}
+}
