@@ -237,3 +237,21 @@ func TestEarlyReplyStreamingUpload(t *testing.T) {
 		t.Fatal(err, string(data))
 	}
 }
+
+func TestUploadCloseDropsBodyAndLease(t *testing.T) {
+	for range 64 {
+		releases := 0
+		u := &upload{reader: bytes.NewReader(make([]byte, maxProjectionBytes)), release: func() { releases++ }}
+		var wg sync.WaitGroup
+		wg.Go(func() { _, _ = io.Copy(io.Discard, u) })
+		wg.Go(func() { _ = u.Close() })
+		wg.Go(func() { _ = u.Close() })
+		wg.Wait()
+		if u.reader != nil || u.release != nil || releases != 1 {
+			t.Fatalf("retained reader=%v, callback=%v, releases=%d", u.reader != nil, u.release != nil, releases)
+		}
+		if n, err := u.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+			t.Fatalf("read after close: %d, %v", n, err)
+		}
+	}
+}

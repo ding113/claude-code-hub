@@ -1708,6 +1708,12 @@ function applyClaudeMetadataUserIdInjectionWithAudit(
   };
 }
 
+interface UndiciFetchOptions extends RequestInit {
+  dispatcher?: Dispatcher;
+  routingHttp2?: boolean;
+  preserveUnderscores?: boolean;
+}
+
 export class ProxyForwarder {
   static async send(session: ProxySession): Promise<Response> {
     let audit: ProxySession["lastFailedCodexAudit"];
@@ -3458,8 +3464,9 @@ export class ProxyForwarder {
     let proxyUrl: string;
     let isApiKey = false;
 
-    // --- GEMINI HANDLING ---
-    if (provider.providerType === "gemini" || provider.providerType === "gemini-cli") {
+    // Keep the body policy local to this attempt, including HTTP/1.1 retries.
+    const isGemini = provider.providerType === "gemini" || provider.providerType === "gemini-cli";
+    if (isGemini) {
       // 1. 直接透传请求体（不转换）- 仅对有 body 的请求
       const hasBody = session.method !== "GET" && session.method !== "HEAD";
       if (hasBody) {
@@ -3996,11 +4003,6 @@ export class ProxyForwarder {
       }
     }
 
-    // ⭐ 扩展 RequestInit 类型以支持 undici dispatcher
-    interface UndiciFetchOptions extends RequestInit {
-      dispatcher?: Dispatcher;
-      routingHttp2?: boolean;
-    }
     const fetchWithDispatch = async (url: string, requestInit: UndiciFetchOptions) => {
       onUpstreamDispatch?.();
       return await fetchWithDispatcher(url, requestInit);
@@ -4143,6 +4145,7 @@ export class ProxyForwarder {
 
     const init: UndiciFetchOptions = {
       method: session.method,
+      preserveUnderscores: isGemini,
       headers: processedHeaders,
       signal: transportController.signal, // 使用组合信号
       ...(requestBody ? { body: requestBody } : {}),
@@ -9516,7 +9519,7 @@ export class ProxyForwarder {
    */
   private static async fetchWithoutAutoDecode(
     url: string,
-    init: RequestInit & { dispatcher?: Dispatcher; routingHttp2?: boolean },
+    init: UndiciFetchOptions,
     providerId: number,
     providerName: string,
     session?: ProxySession,
@@ -9580,6 +9583,7 @@ export class ProxyForwarder {
         ? {
             owner,
             format: session.originalFormat,
+            idleTimeoutMs: session.provider?.streamingIdleTimeoutMs ?? 0,
             fixer: session.getEndpointPolicy().bypassResponseRectifier
               ? null
               : await getStreamFixerConfig(),

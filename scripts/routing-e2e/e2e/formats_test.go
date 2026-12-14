@@ -344,3 +344,24 @@ func TestLargeAndCompressedBodies(t *testing.T) {
 		t.Errorf("gzip body not decoded upstream: %.300s", last.Body)
 	}
 }
+
+// Gemini schemas and function arguments are user data, including underscore
+// names. The same compact JSON should reach the upstream on either body path.
+func TestGeminiPreservesSchemaFields(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t, []providerSpec{{Name: "gemini", Type: "gemini"}}, nil, nil)
+	for i, size := range []int{32, 6 << 20} {
+		payload := []byte(`{"contents":[{"parts":[{"functionCall":{"name":"lookup","args":{"_id":"item"}}},{"text":"` + strings.Repeat("a", size) + `"}]}],"generationConfig":{"responseSchema":{"type":"OBJECT","properties":{"_id":{"type":"STRING"}},"required":["_id"]}},"tools":[{"functionDeclarations":[{"name":"lookup","parameters":{"type":"OBJECT","properties":{"_id":{"type":"STRING"}},"required":["_id"]}}]}]}`)
+		res := call(t, "/v1beta/models/gemini-2.5-pro:generateContent", w.Key.Secret, nil, callOpts{raw: payload})
+		if res.Status != http.StatusOK {
+			t.Fatalf("Gemini size %d: %s", size, res)
+		}
+		records := mockCtl.requests(t, w.tag("gemini"))
+		if len(records) != i+1 {
+			t.Fatalf("got %d Gemini requests, want %d", len(records), i+1)
+		}
+		if records[i].BodySHA256 != fmt.Sprintf("%x", sha256.Sum256(payload)) {
+			t.Errorf("Gemini size %d changed: sent %d bytes, received %d", size, len(payload), records[i].BodyBytes)
+		}
+	}
+}

@@ -230,3 +230,24 @@ func TestSnapshotIsolation(t *testing.T) {
 		}
 	}
 }
+
+func TestComposeGeminiFields(t *testing.T) {
+	raw := `{"_schema":true,"contents":[{"parts":[{"functionCall":{"args":{"_id":9}}}]}],"generationConfig":{"properties":{"_id":{}}},"tools":[],"remove":42}`
+	entry := storeFixture(t, &gateway{}, raw)
+	var ref bodyReference
+	if err := json.Unmarshal([]byte(`{"preserveUnderscores":true,"replace":{"tools":[{"googleSearch":{}}],"_new":"field"},"delete":["remove"]}`), &ref); err != nil {
+		t.Fatal(err)
+	}
+	reader, size, err := ref.compose(entry, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := io.ReadAll(reader)
+	if err != nil || int64(len(wire)) != size {
+		t.Fatalf("read: %v, size %d/%d", err, len(wire), size)
+	}
+	want := `{"_schema":true,"contents":[{"parts":[{"functionCall":{"args":{"_id":9}}}]}],"generationConfig":{"properties":{"_id":{}}},"tools":[{"googleSearch":{}}],"_new":"field"}`
+	if string(wire) != want {
+		t.Errorf("wrong Gemini request: %s", wire)
+	}
+}

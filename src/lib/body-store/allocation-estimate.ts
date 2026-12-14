@@ -19,9 +19,13 @@ export class AllocationEstimate {
     }
   }
 
-  get capacityBytes(): number {
+  static baseCapacity(bytes: number): number {
     // 明文字节、UTF-16 解析临时值、对象中的字符串及出站序列化工作集。
-    return 8192 + this.bytes * 8 + this.structureBytes;
+    return 8192 + bytes * 8;
+  }
+
+  get capacityBytes(): number {
+    return AllocationEstimate.baseCapacity(this.bytes) + this.structureBytes;
   }
 
   /**

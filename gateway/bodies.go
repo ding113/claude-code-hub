@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -359,9 +360,11 @@ func (g *gateway) inspect(w http.ResponseWriter, r *http.Request) {
 }
 
 type bodyReference struct {
-	ID      string                     `json:"id"`
-	Replace map[string]json.RawMessage `json:"replace"`
-	Delete  []string                   `json:"delete"`
+	// Gemini forwards user-defined schema and argument names verbatim.
+	PreserveUnderscores bool                       `json:"preserveUnderscores,omitempty"`
+	ID                  string                     `json:"id"`
+	Replace             map[string]json.RawMessage `json:"replace"`
+	Delete              []string                   `json:"delete"`
 }
 
 func (g *gateway) readBody(w http.ResponseWriter, r *http.Request) {
@@ -377,6 +380,7 @@ func (g *gateway) readBody(w http.ResponseWriter, r *http.Request) {
 	}
 	defer g.bodies.release(entry)
 	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.Itoa(len(entry.bytes.Raw)))
 	_, _ = w.Write(entry.bytes.Raw)
 }
 
@@ -433,12 +437,16 @@ func (input bodyReference) compose(entry *requestBody, raw bool) (io.Reader, int
 		replaced[key] = true
 	}
 	for key, value := range doc.Root().Members() {
-		if replaced[key] || strings.HasPrefix(key, "_") || key == "__proto__" {
+		if replaced[key] || (!input.PreserveUnderscores && strings.HasPrefix(key, "_")) {
 			continue
 		}
 		if replacement, ok := input.Replace[key]; ok {
 			writeField(key, replacement)
 			replaced[key] = true
+			continue
+		}
+		if input.PreserveUnderscores {
+			writeField(key, value.Raw())
 			continue
 		}
 		if comma {
@@ -451,7 +459,7 @@ func (input bodyReference) compose(entry *requestBody, raw bool) (io.Reader, int
 		writePublic(&writer, value)
 	}
 	for key, value := range input.Replace {
-		if !replaced[key] && !strings.HasPrefix(key, "_") && key != "__proto__" {
+		if !replaced[key] && (input.PreserveUnderscores || !strings.HasPrefix(key, "_")) {
 			writeField(key, value)
 		}
 	}

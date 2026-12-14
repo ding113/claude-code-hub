@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ding113/claude-code-hub/gateway/internal/ingress"
@@ -23,9 +24,10 @@ const (
 // policy gate commits, every read is demand-driven and a failed attempt can
 // be discarded without sending headers or bytes to the public connection.
 type streamOptions struct {
-	Owner  string         `json:"owner"`
-	Format string         `json:"format"`
-	Fixer  *stream.Config `json:"fixer"`
+	Owner         string         `json:"owner"`
+	IdleTimeoutMS int            `json:"idleTimeoutMs"`
+	Format        string         `json:"format"`
+	Fixer         *stream.Config `json:"fixer"`
 }
 type streamRelay struct {
 	owner   string
@@ -44,7 +46,8 @@ type relays struct {
 }
 
 type streamOwner struct {
-	marker io.ReadCloser // set by ModifyResponse on the public handler goroutine
+	marker       io.ReadCloser // set by ModifyResponse on the public handler goroutine
+	providerIdle atomic.Bool
 }
 
 // Node sees real disconnects immediately, but a successful public EOF must
@@ -61,7 +64,10 @@ func (rs *relays) proxy(w http.ResponseWriter, r *http.Request, next http.Handle
 	complete := false
 	defer func() {
 		connected := stop()
-		if !complete || !connected || owner.marker == nil {
+		// A provider timeout also truncates the public pipe. Let Node see
+		// the /forward trailer before closing its control response, or
+		// that close could be mistaken for a client disconnect.
+		if (!complete && !owner.providerIdle.Load()) || !connected || owner.marker == nil {
 			cancel()
 			if owner.marker != nil {
 				_ = owner.marker.Close()
@@ -195,7 +201,7 @@ func (g *gateway) serveStream(ctx context.Context, cancel context.CancelFunc, w 
 	defer close(relay.done)
 	w.Header().Del("Content-Length")
 	w.Header().Set(streamHeader, id)
-	w.Header().Set("Trailer", auditTrailer)
+	w.Header().Set("Trailer", auditTrailer+", "+transportError)
 	w.WriteHeader(resp.StatusCode)
 	w = &deadlineResponseWriter{ResponseWriter: w, timeout: timeout}
 	rc := http.NewResponseController(w)
@@ -205,24 +211,28 @@ func (g *gateway) serveStream(ctx context.Context, cancel context.CancelFunc, w 
 	buf := streamBuffers.Get()
 	defer streamBuffers.Put(buf)
 	var deadline *time.Timer
-	if timeout > 0 {
-		deadline = time.AfterFunc(timeout, cancel)
-		deadline.Stop()
-		defer deadline.Stop()
-	}
 	var readErr error
+	seenBytes := false
+	readTimeout, onTimeout := timeout, cancel
+	// Only time the actual upstream read. Prefix replay, stream repair
+	// and both downstream writes can block independently of the provider.
 	read := func() []byte {
 		if readErr != nil {
 			return nil
 		}
-		if deadline != nil {
-			deadline.Reset(timeout)
+		if readTimeout > 0 {
+			if deadline == nil {
+				deadline = time.AfterFunc(readTimeout, onTimeout)
+			} else {
+				deadline.Reset(readTimeout)
+			}
 			defer deadline.Stop()
 		}
 		for {
 			var n int
 			n, readErr = resp.Body.Read(buf)
 			if n != 0 || readErr != nil {
+				seenBytes = seenBytes || n > 0
 				return buf[:n]
 			}
 		}
@@ -286,7 +296,20 @@ gate:
 	if err := rc.Flush(); err != nil {
 		return err
 	}
+	// Node owns the gate and first-byte timeout. After the first byte,
+	// switch once to the provider idle limit if it is the earlier deadline.
+	providerIdle := time.Duration(options.IdleTimeoutMS) * time.Millisecond
+	useProviderIdle := providerIdle > 0 && (timeout <= 0 || providerIdle <= timeout)
 	for readErr == nil {
+		if useProviderIdle && seenBytes {
+			useProviderIdle = false
+			deadline = nil // the old timer was stopped when the previous read returned
+			readTimeout = providerIdle
+			onTimeout = func() {
+				owner.providerIdle.Store(true)
+				cancel()
+			}
+		}
 		chunk := read()
 		if err := fixer.Push(chunk, false, emit); err != nil {
 			return err
@@ -294,6 +317,12 @@ gate:
 		if err := rc.Flush(); err != nil {
 			return err
 		}
+	}
+	if owner.providerIdle.Load() {
+		// The public pipe must fail, but let the private HTTP response
+		// finish so its trailer distinguishes idle from transport errors.
+		w.Header().Set(transportError, "streaming_idle")
+		return nil
 	}
 	if readErr != io.EOF {
 		return readErr

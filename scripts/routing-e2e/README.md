@@ -120,7 +120,9 @@ go run ./cmd/benchreport -a ~/.cache/cch-routing-e2e/base/results -b ~/.cache/cc
 runs `loadgen` inside the stack network, and samples the container's cgroup
 memory, CPU and per-process RSS (Go gateway vs Node) from the host. It also checks accounting: every request the
 client saw succeed must have a finished request row with tokens and cost (rows
-are matched by a per-run User-Agent tag). `e2e` switches a stack back from
+are matched by a per-run User-Agent tag). The harness allows up to 60 seconds
+for asynchronous writes, saves the final counts in the benchmark result, and
+exits with an error if accounting is incomplete. `e2e` switches a stack back from
 bench mode and rebuilds/restarts the mock when its source changed. Upstream timing is scripted, so the reported
 overhead is the gateway's own added latency. Run baseline and candidate on the
 same host with the same envelope; other load on the host affects absolute

@@ -224,7 +224,16 @@ func TestStalledReaderMetering(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req, err := http.NewRequest(http.MethodPost, baseURL+"/v1/messages", bytes.NewReader(data))
+	deadline := fetchBodyTimeout()
+	assertDeadline := candidate && deadline <= 2*time.Minute
+	stall := 20 * time.Second
+	if assertDeadline {
+		stall = deadline + 15*time.Second
+	}
+	// Leave time for the initial event and the post-stall read probe.
+	ctx, cancel := context.WithTimeout(context.Background(), stall+time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/messages", bytes.NewReader(data))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,12 +252,6 @@ func TestStalledReaderMetering(t *testing.T) {
 		t.Fatalf("first line: %v", err)
 	}
 
-	deadline := fetchBodyTimeout()
-	assertDeadline := candidate && deadline <= 2*time.Minute
-	stall := 20 * time.Second
-	if assertDeadline {
-		stall = deadline + 15*time.Second
-	}
 	tag := w.tag("claude")
 	stallEnd := time.Now().Add(stall)
 	upstreamDone, meteredWhileStalled := false, false

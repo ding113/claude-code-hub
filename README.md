@@ -294,7 +294,7 @@ Docker Compose 是**首选部署方式**，自动配置数据库、Redis 和应�
 - 供应商的分组、优先级与权重（包括权重 `0`）含义不变，路由仍为手动策略。
 - 容器启动后、Node 就绪前，请求会收到 `503`（`service_unavailable_error`）；健康检查通过后即正常服务。
 
-如需回滚，把 `docker-compose.yaml` 中 app 的镜像改为 `ghcr.io/ding113/claude-code-hub:v0.9.8`，再执行 `docker compose up -d`，数据可直接沿用。网关的进程模型、内存与临时文件、当前限制等细节见 [gateway/README.md](gateway/README.md)。
+如需回滚，先在 0.10.0 中把已启用 `persistent` 覆写的 Codex 供应商恢复为原有推理等级或「不覆写（跟随客户端）」。0.9.8 不会补齐持续推理所需的时限和 `clock` 工具。再把 `docker-compose.yaml` 中 app 的镜像改为 `ghcr.io/ding113/claude-code-hub:v0.9.8`，执行 `docker compose up -d`，保留数据库和 Redis 数据。网关的进程模型、内存与临时文件、当前限制等细节见 [gateway/README.md](gateway/README.md)。
 
 ### ☸️ Kubernetes / k3s（生产 / 多节点 / 高可用）
 

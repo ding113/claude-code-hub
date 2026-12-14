@@ -1,5 +1,4 @@
 import { type IncomingMessage, request } from "node:http";
-import { Readable } from "node:stream";
 import { LocalCapacityError } from "@/lib/memory/governor";
 import type { ResponseFixerConfig } from "@/types/system-config";
 import type { FingerprintChain } from "./affinity/fingerprint";
@@ -98,12 +97,16 @@ export function snapshotBody(body: CoreBody | undefined, message: Record<string,
 }
 
 export async function originalBody(id: string, signal?: AbortSignal | null) {
+  const { loadStoredBody } = await import("@/lib/body-store/request-body-store");
   const reply = await callRoutingCore("/body", { id }, signal);
-  if (reply.statusCode !== 200) {
-    reply.resume();
-    throw new Error("Routing body is no longer available");
+  try {
+    if (reply.statusCode !== 200) throw new Error("Routing body is no longer available");
+    return await loadStoredBody(reply, Number(reply.headers["content-length"]), signal);
+  } finally {
+    // Admission may fail before an iterator is attached. Close the private
+    // request in that case so a blocked Go writer releases the body reference.
+    if (!reply.complete) reply.destroy();
   }
-  return Readable.toWeb(reply) as ReadableStream<Uint8Array>;
 }
 
 // A body-dependent override must see the original message plus any edits
@@ -111,16 +114,8 @@ export async function originalBody(id: string, signal?: AbortSignal | null) {
 export async function expandBody(payload: ProxyRequestPayload, signal?: AbortSignal | null) {
   const body = payload.coreBody;
   if (!body) return;
-  const { loadRequestBody, retainRequestMemory } = await import(
-    "@/lib/body-store/request-body-store"
-  );
-  const request = new Request("http://cch-control/body", {
-    method: "POST",
-    body: await originalBody(body.id, signal),
-    signal,
-    duplex: "half",
-  } as RequestInit);
-  const loaded = await loadRequestBody(request, false);
+  const { retainRequestMemory } = await import("@/lib/body-store/request-body-store");
+  const loaded = await originalBody(body.id, signal);
   retainRequestMemory(payload, loaded.lease);
   const message = JSON.parse(new TextDecoder().decode(loaded.buffer)) as Record<string, unknown>;
   const changes = bodyReference(body, payload.message);
@@ -134,12 +129,17 @@ export async function expandBody(payload: ProxyRequestPayload, signal?: AbortSig
 
 export async function forwardWithCore(
   url: string,
-  init: RequestInit,
+  init: RequestInit & { preserveUnderscores?: boolean },
   headers: Record<string, string>,
   http2: boolean,
   body?: CoreBody,
   raw = false,
-  stream?: { owner: string; format: string; fixer: ResponseFixerConfig | null }
+  stream?: {
+    owner: string;
+    format: string;
+    fixer: ResponseFixerConfig | null;
+    idleTimeoutMs: number;
+  }
 ) {
   const wire = init.body;
   const data =
@@ -151,7 +151,12 @@ export async function forwardWithCore(
           ? new Uint8Array(wire.buffer, wire.byteOffset, wire.byteLength)
           : null;
   if (wire != null && data == null) throw new Error("Unsupported routing body");
-  const reference = body ? bodyReference(body, raw ? {} : JSON.parse(String(wire))) : undefined;
+  const reference = body
+    ? {
+        ...bodyReference(body, raw ? {} : JSON.parse(String(wire))),
+        preserveUnderscores: init.preserveUnderscores,
+      }
+    : undefined;
   const response = await callRoutingCore(
     "/forward",
     { url, method: init.method, headers, http2, body: reference, raw, stream },
@@ -164,6 +169,16 @@ export async function forwardWithCore(
     throw Object.assign(new Error("Upstream transport error"), { code });
   }
   return { statusCode: response.statusCode, headers: response.headers, body: response };
+}
+
+// Check after the pump has consumed all buffered bytes. A provider timeout
+// truncates the public response but the private meter gets an HTTP trailer.
+export function checkCoreStreamEnd(source: IncomingMessage): void {
+  if (source.trailers["x-cch-routing-transport-error"] === "streaming_idle") {
+    const error = new Error("streaming_idle");
+    error.name = "AbortError";
+    throw error;
+  }
 }
 
 const STREAM_HEADER = "x-cch-routing-stream";

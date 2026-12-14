@@ -122,7 +122,11 @@ func TestCostLimit(t *testing.T) {
 // session holds a stalled stream.
 func TestConcurrentSessionLimit(t *testing.T) {
 	t.Parallel()
-	w := newWorld(t, []providerSpec{{Name: "claude", Type: "claude"}}, nil, map[string]any{"limitConcurrentSessions": 1})
+	// The holder never finishes. Give it an explicit idle deadline independent
+	// of the configured lifetime of a detached replay.
+	w := newWorld(t, []providerSpec{{Name: "claude", Type: "claude", Extra: map[string]any{
+		"streaming_idle_timeout_ms": 60_000,
+	}}}, nil, map[string]any{"limitConcurrentSessions": 1})
 	ctx, cancel := context.WithCancel(context.Background())
 	held := make(chan *result, 1)
 	go func() {
@@ -150,8 +154,7 @@ func TestConcurrentSessionLimit(t *testing.T) {
 	if e.Error.LimitType != "concurrent_sessions" {
 		t.Errorf("limit type %q body %s", e.Error.LimitType, res.Body)
 	}
-	// The held stream stalls, so after the client leaves CCH drains it until its
-	// client-abort drain timeout; only require that it ends.
+	// The provider idle deadline still applies after client cancellation.
 	start := time.Now()
 	if !eventually(90*time.Second, func() bool { return mockCtl.stats(t)[tag].Inflight == 0 }) {
 		t.Errorf("stalled upstream still open 90s after client left")

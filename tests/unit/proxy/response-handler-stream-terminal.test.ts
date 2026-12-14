@@ -1,3 +1,5 @@
+import { IncomingMessage } from "node:http";
+import { Socket } from "node:net";
 import { Context } from "hono";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ProxyResponseHandler } from "@/app/v1/_lib/proxy/response-handler";
@@ -5,6 +7,7 @@ import {
   acquireDetachedStreamLease,
   getDetachedStreamBudgetSnapshot,
 } from "@/app/v1/_lib/proxy/detached-stream-budget";
+import { gateResponse } from "@/app/v1/_lib/proxy/routing-core";
 import { ProxySession, type MessageContext } from "@/app/v1/_lib/proxy/session";
 import { setDeferredStreamingFinalization } from "@/app/v1/_lib/proxy/stream-finalization";
 import type { Key } from "@/types/key";
@@ -418,6 +421,84 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
     expect(releaseAgent).toHaveBeenCalledOnce();
   });
 
+  it.each(["resumed", "idle", "detached idle", "Gemini idle", "detached before data"])(
+    "uses the gateway read deadline for a direct SSE stream (%s)",
+    async (outcome) => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      const responseController = new AbortController();
+      const source = new IncomingMessage(new Socket());
+      try {
+        const { session, releaseAgent } = await createSession({ responseController });
+        const gemini = outcome === "Gemini idle";
+        session.setProvider({
+          ...createProvider(),
+          providerType: gemini ? "gemini" : "claude",
+          streamingIdleTimeoutMs: 60_000,
+        });
+        if (gemini) session.originalFormat = "gemini";
+        else setReplayOwner(session, "gateway");
+        setReplayFinalization(session);
+        source.headers["x-cch-routing-stream"] = "direct";
+        const parked = gateResponse(source, { headers: { "content-type": "text/event-stream" } });
+        if (!parked) throw new Error("missing parked stream");
+        const response = await ProxyResponseHandler.dispatch(session, parked);
+        const marker = response.body!.getReader();
+        await marker.read();
+        const done = marker.read();
+        if (outcome === "detached before data") {
+          await marker.cancel();
+          await vi.advanceTimersByTimeAsync(60_000);
+          expect(responseController.signal.reason).toMatchObject({ message: "streaming_idle" });
+        } else {
+          source.push(
+            Buffer.from(
+              gemini
+                ? 'data: {"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}\n\n'
+                : 'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}\n\n'
+            )
+          );
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          if (!gemini) expect(mocks.replayObserve).toHaveBeenCalledOnce();
+        }
+        if (outcome === "resumed") {
+          // The relay cannot send the meter another chunk while the client write blocks.
+          await vi.advanceTimersByTimeAsync(70_000);
+          expect(responseController.signal.aborted).toBe(false);
+          source.push(
+            Buffer.from(
+              'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":42}}\n\n' +
+                'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+            )
+          );
+        } else if (outcome !== "detached before data") {
+          if (outcome === "detached idle") await marker.cancel();
+          source.trailers["x-cch-routing-transport-error"] = "streaming_idle";
+        }
+        if (!source.destroyed) source.push(null);
+        await done;
+        await settleTasks();
+
+        const expected =
+          outcome === "resumed"
+            ? { statusCode: 200, inputTokens: 10, outputTokens: 42 }
+            : outcome === "idle" || gemini
+              ? { statusCode: 502, errorMessage: "STREAM_IDLE_TIMEOUT" }
+              : { statusCode: 499, errorMessage: "CLIENT_ABORTED" };
+        expect(mocks.durable).toHaveBeenCalledWith(
+          MESSAGE.id,
+          expect.objectContaining(expected),
+          expect.objectContaining({ onCommitted: expect.any(Function) })
+        );
+        expect(mocks.replayComplete).toHaveBeenCalledTimes(outcome === "resumed" ? 1 : 0);
+        expect(getDetachedStreamBudgetSnapshot().activeStreams).toBe(0);
+        expect(releaseAgent).toHaveBeenCalledOnce();
+      } finally {
+        source.destroy();
+        vi.useRealTimers();
+      }
+    }
+  );
+
   it("keeps an admitted detached Replay complete and replayable", async () => {
     const chunks = [
       'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}\n\n',
@@ -450,6 +531,57 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
     expect(replayedText).toContain('"text":"kept"');
     expect(replayedText).toContain("message_stop");
     expect(getDetachedStreamBudgetSnapshot().activeStreams).toBe(0);
+  });
+
+  it("keeps final usage after a long pause within the default detached Replay window", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("REPLAY_MAX_DETACHED_MS", undefined);
+    try {
+      const responseController = new AbortController();
+      const { session, releaseAgent } = await createSession({ responseController });
+      setReplayOwner(session, "reasoning-pause");
+      setReplayFinalization(session);
+      const encoder = new TextEncoder();
+      let upstream!: ReadableStreamDefaultController<Uint8Array>;
+      const source = new ReadableStream<Uint8Array>({
+        start(controller) {
+          upstream = controller;
+          controller.enqueue(
+            encoder.encode(
+              'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}\n\n'
+            )
+          );
+        },
+      });
+      const returned = await ProxyResponseHandler.dispatch(session, sseResponse(source));
+      const reader = returned.body?.getReader();
+      await reader?.read();
+      await reader?.cancel(new Error("client disconnected"));
+
+      await vi.advanceTimersByTimeAsync(70_000);
+      expect(responseController.signal.aborted).toBe(false);
+      upstream.enqueue(
+        encoder.encode(
+          'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":42}}\n\n' +
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        )
+      );
+      upstream.close();
+      await settleTasks();
+
+      expect(mocks.durable).toHaveBeenCalledWith(
+        MESSAGE.id,
+        expect.objectContaining({ statusCode: 200, inputTokens: 10, outputTokens: 42 }),
+        expect.objectContaining({ onCommitted: expect.any(Function) })
+      );
+      expect(mocks.replayAbort).not.toHaveBeenCalled();
+      expect(mocks.replayComplete).toHaveBeenCalledWith(MESSAGE.id);
+      expect(getDetachedStreamBudgetSnapshot().activeStreams).toBe(0);
+      expect(releaseAgent).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllEnvs();
+      vi.useRealTimers();
+    }
   });
 
   it("persists OpenAI Chat Replay through the wire [DONE] marker", async () => {

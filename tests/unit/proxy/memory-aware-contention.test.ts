@@ -6,8 +6,8 @@ import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DiscoveryPrebuffer } from "@/app/v1/_lib/proxy/discovery-prebuffer";
 import { StreamGatePrebufferBudget } from "@/app/v1/_lib/proxy/stream-gate/prebuffer-budget";
-import { loadRequestBody } from "@/lib/body-store/request-body-store";
-import { getMemoryGovernor } from "@/lib/memory/governor";
+import { loadRequestBody, loadStoredBody } from "@/lib/body-store/request-body-store";
+import { getMemoryGovernor, LocalCapacityError } from "@/lib/memory/governor";
 import { createMemoryCoordinator } from "../../../server-lib/memory-coordinator";
 import { MemoryGovernor } from "../../../server-lib/memory-governor";
 
@@ -117,4 +117,77 @@ describe("request capacity contention", () => {
       }
     }
   );
+});
+
+describe("stored body materialization", () => {
+  it("reads the original bytes into a single allocation without a second spill", async () => {
+    const raw = Buffer.from(JSON.stringify({ input: "a".repeat(512 * 1024) }));
+    const governor = getMemoryGovernor();
+    governor.setEnabled(true);
+    const before = governor.snapshot().usedBytes;
+    const loaded = await loadStoredBody(
+      (async function* () {
+        yield raw.subarray(0, 1024);
+        yield raw.subarray(1024);
+      })(),
+      raw.length
+    );
+    try {
+      expect(Buffer.from(loaded.buffer).equals(raw)).toBe(true);
+      expect(loaded.lease.reservedBytes).toBe(8192 + raw.length * 8 + 80 + 64);
+      expect(loaded.retainedBytes).toBe(8192 + raw.length * 4 + 80 + 64);
+    } finally {
+      loaded.lease.release();
+    }
+    expect(governor.snapshot().usedBytes).toBe(before);
+  });
+
+  it("releases the body reservation on truncation, overflow and cancellation", async () => {
+    const governor = getMemoryGovernor();
+    const before = governor.snapshot().usedBytes;
+    const signal = new AbortController();
+    async function* bytes() {
+      yield Buffer.from("abc");
+    }
+    await expect(loadStoredBody(bytes(), 4)).rejects.toThrow("Truncated");
+    await expect(loadStoredBody(bytes(), 2)).rejects.toThrow(RangeError);
+    await expect(loadStoredBody(bytes(), Number.NaN)).rejects.toThrow("length");
+    await expect(
+      loadStoredBody(
+        (async function* () {
+          signal.abort(new Error("disconnected"));
+          yield Buffer.from("abc");
+        })(),
+        3,
+        signal.signal
+      )
+    ).rejects.toThrow("disconnected");
+    expect(governor.snapshot().usedBytes).toBe(before);
+  });
+
+  it("charges dense JSON structures before parsing and releases on refusal", async () => {
+    const raw = Buffer.from(JSON.stringify(Array.from({ length: 6000 }, () => ({}))));
+    const governor = new MemoryGovernor({
+      limit: 384 * 1024,
+      remote: false,
+      monitor: false,
+      enabled: true,
+    });
+    const admission = vi
+      .spyOn(getMemoryGovernor(), "acquire")
+      .mockImplementation((...args) => governor.acquire(...args));
+    const bytes = async function* () {
+      yield raw;
+    };
+    try {
+      await expect(loadStoredBody(bytes(), raw.length)).rejects.toBeInstanceOf(LocalCapacityError);
+      expect(governor.snapshot().usedBytes).toBe(0);
+      governor.setEnabled(false);
+      const loaded = await loadStoredBody(bytes(), raw.length);
+      expect(loaded.lease.reservedBytes).toBeGreaterThan(384 * 1024);
+      loaded.lease.release();
+    } finally {
+      admission.mockRestore();
+    }
+  });
 });

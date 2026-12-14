@@ -220,14 +220,17 @@ case "$cmd" in
     (( load_status == 0 )) || exit "$load_status"
     # Accounting completeness: every request the client saw succeed must have a
     # finished request row with tokens and a non-zero cost. Rows are flushed
-    # asynchronously, so give the write buffer time first.
-    sleep 10
+    # asynchronously. Keep the last sample even when the deadline expires.
+    expected="$(jq -er .summary.ok "$prefix-load.json")"
     agent="$(jq -er .userAgent "$prefix-load.json")"
     key_id="$(jq -er .keyId "$prefix-load.json")"
     db_user="$(grep '^DB_USER=' "$dir/.env" | cut -d= -f2-)"
     db_name="$(grep '^DB_NAME=' "$dir/.env" | cut -d= -f2-)"
-    compose "$name" exec -T postgres psql -U "$db_user" -d "$db_name" -XAt \
-      -v ON_ERROR_STOP=1 -v key_id="$key_id" -v agent="$agent" >"$prefix-accounting.json" <<'SQL'
+    accounting_ok=false
+    deadline=$((SECONDS + 60))
+    while true; do
+      compose "$name" exec -T postgres psql -U "$db_user" -d "$db_name" -XAt \
+        -v ON_ERROR_STOP=1 -v key_id="$key_id" -v agent="$agent" >"$prefix-accounting.json" <<'SQL'
       select json_build_object(
         'rows', count(*),
         'unfinished', count(*) filter (where status_code is null),
@@ -237,6 +240,15 @@ case "$cmd" in
       from message_request
       where key = (select key from keys where id = :'key_id'::int) and user_agent = :'agent';
 SQL
+      if jq -e --argjson expected "$expected" '
+          .ok == $expected and .unfinished == 0 and .okWithoutTokens == 0 and .okWithoutCost == 0
+        ' "$prefix-accounting.json" >/dev/null; then
+        accounting_ok=true
+        break
+      fi
+      (( SECONDS < deadline )) || break
+      sleep 2
+    done
     # loadgen prints logs to stderr and the result JSON to stdout.
     jq -n --arg image "$(grep '^CCH_E2E_IMAGE=' "$dir/stack.env" | cut -d= -f2-)" \
       --slurpfile load "$prefix-load.json" --slurpfile cg "$prefix-cgroup.json" \
@@ -244,6 +256,9 @@ SQL
       '{image: $image, scenario: $load[0].name, load: $load[0].summary, app: $cg[0], accounting: $acct[0]}' >"$prefix.json"
     echo "bench result -> $prefix.json"
     jq -c '{image, scenario, ok: .load.ok, errors: .load.errors, rps: .load.rps, ttfbP99: .load.ttfbMs.p99, overheadP99: .load.overheadTotalMs.p99, peakMiB: .app.peakMemoryMiB, rssByComm: .app.peakRssMiBByComm, cpu: .app.avgCpuCores, oom: .app.oomKillEvents, accounting}' "$prefix.json"
+    if [[ "$accounting_ok" != true ]]; then
+      die "accounting mismatch for $expected successful requests (see $prefix.json)"
+    fi
     ;;
   ps)
     compose "$1" ps

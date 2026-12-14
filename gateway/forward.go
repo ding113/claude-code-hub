@@ -98,12 +98,33 @@ type attempt struct {
 // RoundTrip is allowed to finish before the last upload read. The transport's
 // Close owns the reference, including early returns and client cancellation.
 type upload struct {
-	io.Reader
-	once    sync.Once
+	reader  io.Reader
+	mu      sync.Mutex
 	release func()
 }
 
-func (u *upload) Close() error { u.once.Do(u.release); return nil }
+// Both inline and mapped uploads are memory readers. The reverse proxy can
+// retain a closed request throughout a long stream, so drop both references
+// under the same lock as Read before giving the bytes back to the budget.
+func (u *upload) Read(p []byte) (int, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.reader == nil {
+		return 0, io.EOF
+	}
+	return u.reader.Read(p)
+}
+
+func (u *upload) Close() error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.reader != nil {
+		u.reader = nil
+		u.release()
+		u.release = nil
+	}
+	return nil
+}
 
 func (g *gateway) prepare(r *http.Request, a *attempt) (*http.Request, *http.Transport, error) {
 	// Wire format = fixed-length metadata followed by optional request
@@ -143,7 +164,7 @@ func (g *gateway) prepare(r *http.Request, a *attempt) (*http.Request, *http.Tra
 			g.bodies.release(entry)
 			return nil, nil, err
 		}
-		req.Body = &upload{Reader: reader, release: func() { g.bodies.release(entry) }}
+		req.Body = &upload{reader: reader, release: func() { g.bodies.release(entry) }}
 		req.ContentLength = length
 	case r.ContentLength > size:
 		req.ContentLength = r.ContentLength - size

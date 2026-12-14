@@ -1,3 +1,4 @@
+import type { IncomingMessage } from "node:http";
 import {
   isThinkingEnabled,
   resolveAnthropicStreamActualResponseModel,
@@ -81,7 +82,7 @@ import {
   releaseReplayOwnership,
 } from "./replay/replay-spool";
 import { isJsonResponseContentType, isMalformedJsonResponseBody } from "./response-content-type";
-import { handoffStream, isCoreStream } from "./routing-core";
+import { checkCoreStreamEnd, handoffStream, isCoreStream } from "./routing-core";
 import type { ProxySession } from "./session";
 import {
   consumeDeferredStreamingFinalization,
@@ -2736,7 +2737,8 @@ export class ProxyResponseHandler {
             new Response(nodeStreamToWebStreamSafe(source, provider.id, provider.name), {
               status: response.status,
               headers,
-            })
+            }),
+            source
           );
         },
         (audit) => recordStreamFixerAudit(session, audit)
@@ -3843,7 +3845,11 @@ export class ProxyResponseHandler {
     return finalResponse;
   }
 
-  private static async handleStream(session: ProxySession, response: Response): Promise<Response> {
+  private static async handleStream(
+    session: ProxySession,
+    response: Response,
+    gatewayStream?: IncomingMessage
+  ): Promise<Response> {
     const messageContext = session.messageContext;
     const provider = session.provider;
     const discoveryLeaseLifecycle = startDiscoveryLeaseLifecycle(session);
@@ -3861,6 +3867,13 @@ export class ProxyResponseHandler {
     }
 
     startHedgeBindingHeartbeat(session);
+
+    // A gateway stream is a metering copy. Only Go sees when the upstream
+    // read is pending after the first byte. Node still bounds pre-body drains.
+    const idleTimeoutMs =
+      provider.streamingIdleTimeoutMs > 0
+        ? provider.streamingIdleTimeoutMs
+        : Number.POSITIVE_INFINITY;
 
     let processedStream: ReadableStream<Uint8Array> = response.body;
     const interpretsStreamProtocol = session.getEndpointPolicy().kind !== "raw_passthrough";
@@ -4098,10 +4111,6 @@ export class ProxyResponseHandler {
           };
 
           // 静默期 Watchdog：透传也需要支持中途卡住（无新数据推送）
-          const idleTimeoutMs =
-            provider.streamingIdleTimeoutMs > 0
-              ? provider.streamingIdleTimeoutMs
-              : Number.POSITIVE_INFINITY;
           let idleTimeoutId: NodeJS.Timeout | null = null;
           const clearIdleTimer = () => {
             if (idleTimeoutId) {
@@ -4110,7 +4119,7 @@ export class ProxyResponseHandler {
             }
           };
           const startIdleTimer = () => {
-            if (idleTimeoutMs === Infinity) return;
+            if (idleTimeoutMs === Infinity || (gatewayStream && !isFirstChunk)) return;
             clearIdleTimer();
             idleTimeoutId = setTimeout(() => {
               abortReason = "STREAM_IDLE_TIMEOUT";
@@ -4247,6 +4256,7 @@ export class ProxyResponseHandler {
             streamEndedNormally = pumpCompletion.streamEndedNormally;
             pumpClientAborted = pumpCompletion.clientAborted;
             if (pumpCompletion.error) throw pumpCompletion.error;
+            if (gatewayStream && streamEndedNormally) checkCoreStreamEnd(gatewayStream);
 
             clearIdleTimer();
             const streamSnapshot = flushAndSnapshot();
@@ -4533,10 +4543,6 @@ export class ProxyResponseHandler {
       abortController,
       taskId
     );
-    const idleTimeoutMs =
-      provider.streamingIdleTimeoutMs > 0
-        ? provider.streamingIdleTimeoutMs
-        : Number.POSITIVE_INFINITY;
     const streamTaskStaleTimeoutMs = resolveStreamTaskStaleTimeoutMs();
     // F2：owner 请求（活跃 spool）的断线引流窗口延长到 REPLAY_MAX_DETACHED_MS，
     // 让上游响应在客户端断开后继续被缓存直至完成；非 replay 请求维持 60s 现状。
@@ -4555,32 +4561,18 @@ export class ProxyResponseHandler {
     let idleTimeoutId: NodeJS.Timeout | null = null;
     let clientAbortDrainTimeoutId: NodeJS.Timeout | null = null;
     let clientAbortDrainStartedAt: number | null = null;
-    // Explicit replay windows also cover providers that pause for long reasoning.
-    const useDefaultReplayWindow = !process.env.REPLAY_MAX_DETACHED_MS;
-    let replayIdleTimer: NodeJS.Timeout | null = null;
-    const refreshDetachedReplayIdle = () => {
-      if (!useDefaultReplayWindow || clientAbortDrainMode !== "replay") return;
-      // The longer replay window is useful only while the upstream is active.
-      if (replayIdleTimer) replayIdleTimer.refresh();
-      else {
-        replayIdleTimer = setTimeout(expireClientAbortDrain, CLIENT_ABORT_DRAIN_MAX_MS);
-        replayIdleTimer.unref?.();
-      }
-    };
     const streamTextAccumulator = new BoundedStreamTextAccumulator();
     let lastStreamTextSnapshot: BoundedStreamTextSnapshot | null = null;
     const getCollectedChunkCount = () =>
       lastStreamTextSnapshot?.chunkCount ?? streamTextAccumulator.chunkCount;
     const clearClientAbortDrainTimer = () => {
-      if (replayIdleTimer) clearTimeout(replayIdleTimer);
-      replayIdleTimer = null;
       if (clientAbortDrainTimeoutId) {
         clearTimeout(clientAbortDrainTimeoutId);
         clientAbortDrainTimeoutId = null;
       }
     };
     const expireClientAbortDrain = () => {
-      clearClientAbortDrainTimer();
+      clientAbortDrainTimeoutId = null;
       clientAbortDrainStartedAt = null;
       logger.info("ResponseHandler: Client abort drain window exceeded", {
         taskId,
@@ -4628,7 +4620,7 @@ export class ProxyResponseHandler {
       }
     };
     const startIdleTimer = () => {
-      if (idleTimeoutMs === Infinity) return; // 禁用时跳过
+      if (idleTimeoutMs === Infinity || (gatewayStream && !isFirstChunk)) return;
       clearIdleTimer(); // 清除旧的
       idleTimeoutId = setTimeout(() => {
         logger.warn("ResponseHandler: Streaming idle timeout triggered", {
@@ -4819,7 +4811,6 @@ export class ProxyResponseHandler {
       }
       clientAbortDrainStartedAt = Date.now();
       scheduleClientAbortDrainTimeout(clientAbortDrainTimeoutMs);
-      refreshDetachedReplayIdle();
       const initialMetering = clientAbortMeter?.observe(new Uint8Array());
       if (meteringEndsDetachedDrain(initialMetering)) {
         responsePump?.finishDrain(new Error("client_abort_metering_complete"));
@@ -4834,8 +4825,7 @@ export class ProxyResponseHandler {
 
     // 不在首次读取前启动 idle timer（避免与首字节超时职责重叠）
     // idle timer 仅在首块数据到达后启动，用于检测流中途静默。
-    // 客户端断开后例外：后台 drain 也会启动 idle timer，避免 pre-body
-    // 静默一直等到 60s drain 总上限。
+    // 客户端断开后，后台引流仍受供应商静默超时和各自的引流总时限约束。
 
     const flushAndJoin = (): string => {
       if (clientDetachHandled) {
@@ -5421,7 +5411,6 @@ export class ProxyResponseHandler {
         }
         if (!replaySpool?.isTerminal) replaySpool?.observe(value);
       } else if (clientAbortDrainMode === "replay" && replaySpool && !replaySpool.isTerminal) {
-        if (value.byteLength > 0) refreshDetachedReplayIdle();
         replaySpool.observe(value);
       }
 
@@ -5499,6 +5488,7 @@ export class ProxyResponseHandler {
           throw pumpCompletion.error;
         }
         const streamEndedNormally = pumpCompletion.streamEndedNormally;
+        if (gatewayStream && streamEndedNormally) checkCoreStreamEnd(gatewayStream);
 
         // 流式读取完成：清除静默期计时器
         clearIdleTimer();

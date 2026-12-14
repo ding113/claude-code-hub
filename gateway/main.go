@@ -314,7 +314,12 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// snapshots. Send it with the request, saving two private round trips.
 		r.Header.Set(bodyHeader, "inline-"+rand.Text())
 		r.ContentLength = int64(len(stored.Raw))
-		r.Body = io.NopCloser(bytes.NewReader(stored.Raw))
+		if len(stored.Raw) == 0 {
+			stored.Close()
+			r.Body = http.NoBody
+		} else {
+			r.Body = &upload{reader: bytes.NewReader(stored.Raw), release: stored.Close}
+		}
 	} else {
 		entry := g.bodies.add(stored, wireSize)
 		defer g.bodies.remove(entry.id)

@@ -20,7 +20,7 @@ import {
   snapshotBody,
 } from "@/app/v1/_lib/proxy/routing-core";
 import type { ProxyRequestPayload } from "@/app/v1/_lib/proxy/session";
-import { isLocalCapacityError } from "@/lib/memory/governor";
+import { getMemoryGovernor, isLocalCapacityError, LocalCapacityError } from "@/lib/memory/governor";
 import { redactRequestBody, REDACTED_SNAPSHOT_PATHS } from "@/lib/utils/message-redaction";
 
 const dir = mkdtempSync(join(tmpdir(), "cch-test-"));
@@ -56,6 +56,10 @@ const server = createServer(async (req, res) => {
   const data = JSON.parse(wire.subarray(0, size).toString());
   if (data.id === "missing") {
     res.writeHead(404).end();
+  } else if (req.url === "/body" && data.id === "denied") {
+    waitResponseClosed = new Promise((resolve) => res.once("close", resolve));
+    res.writeHead(200, { "content-length": 8 * 1024 * 1024 });
+    res.write(Buffer.alloc(256 * 1024));
   } else if (req.url === "/body") {
     res.end(JSON.stringify(original));
   } else if (req.url === "/read") {
@@ -121,6 +125,25 @@ describe("routing control socket", () => {
     expect(JSON.parse(new TextDecoder().decode(payload.buffer))).toEqual(original);
     await expandBody(payload);
   });
+  it("releases a blocked Go writer if admission fails before reading the reference", async () => {
+    const admission = vi
+      .spyOn(getMemoryGovernor(), "acquire")
+      .mockRejectedValueOnce(new LocalCapacityError());
+    const payload: ProxyRequestPayload = {
+      message: { model: "old" },
+      model: "old",
+      log: "",
+      coreBody: { ...core, id: "denied" },
+    };
+    try {
+      await expect(expandBody(payload)).rejects.toBeInstanceOf(LocalCapacityError);
+      await waitResponseClosed;
+      expect(payload.coreBody?.id).toBe("denied");
+    } finally {
+      admission.mockRestore();
+    }
+  });
+
   it("only elides paths that the session writer always redacts", () => {
     for (const path of REDACTED_SNAPSHOT_PATHS) {
       const nested = (text: string) =>
@@ -160,6 +183,25 @@ describe("routing control socket", () => {
     expect(result.body).toBe("");
     expect(await routingResult("/rank", { id: "ok" })).toEqual({ data: { id: "ok" }, body: "" });
   });
+  it("keeps Gemini field names while applying edits to the referenced body", async () => {
+    const reply = await forwardWithCore(
+      "https://unit.invalid",
+      { body: '{"contents":[],"tools":[{"googleSearch":{}}]}', preserveUnderscores: true },
+      {},
+      false,
+      { ...core, keys: ["contents", "tools"] }
+    );
+    const result = JSON.parse(
+      await new Response(Readable.toWeb(reply.body) as ReadableStream<Uint8Array>).text()
+    );
+    expect(result.data.body).toEqual({
+      id: "body",
+      preserveUnderscores: true,
+      replace: { tools: [{ googleSearch: {} }] },
+      delete: [],
+    });
+    expect(result.body).toBe("");
+  });
   it("propagates transport and control errors without retry", async () => {
     await expect(routingResult("/rank", { id: "missing" })).rejects.toThrow("404");
     await expect(originalBody("missing")).rejects.toThrow("no longer available");
@@ -182,7 +224,7 @@ describe("routing control socket", () => {
       false,
       undefined,
       false,
-      { owner: "request", format: "claude", fixer: null }
+      { owner: "request", format: "claude", fixer: null, idleTimeoutMs: 60_000 }
     );
     transport.abort();
     await expect(

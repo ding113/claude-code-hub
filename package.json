@@ -10,7 +10,7 @@
     "dev:server": "NODE_ENV=development node server.js",
     "build": "tsgo -p tsconfig.json --noEmit && next build && (node scripts/copy-version-to-standalone.cjs || bun scripts/copy-version-to-standalone.cjs) && (node scripts/copy-custom-server-to-standalone.cjs || bun scripts/copy-custom-server-to-standalone.cjs)",
     "build:gateway": "go build -C gateway -mod=readonly -trimpath -o ../.next/cch-gateway .",
-    "start": "bun run build:gateway && ./.next/cch-gateway node cluster.js",
+    "start": "bun run build:gateway && node scripts/start-gateway.cjs",
     "start:node": "node cluster.js",
     "lint": "biome check .",
     "lint:fix": "biome check --write .",

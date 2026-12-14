@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { isRawPassthroughEndpointPolicy } from "@/app/v1/_lib/proxy/endpoint-policy";
 import { V1_ENDPOINT_PATHS } from "@/app/v1/_lib/proxy/endpoint-paths";
+import { DbPoolAdmissionError } from "@/drizzle/admitted-client";
 import { invalidateSystemSettingsCache } from "@/lib/config";
 import type { ModelPrice, ModelPriceData } from "@/types/model-price";
 import type { SystemSettings } from "@/types/system-config";
@@ -309,6 +310,64 @@ describe("ProxySession.getCachedPriceDataByBillingSource", () => {
     expect(findLatestPriceByModel).toHaveBeenCalledTimes(2);
     expect(findLatestPriceByModel).toHaveBeenNthCalledWith(1, "original-model");
     expect(findLatestPriceByModel).toHaveBeenNthCalledWith(2, "redirected-model");
+  });
+
+  it("keeps the preferred price when its lookup recovers after admission pressure", async () => {
+    const preferredPrice = { input_cost_per_request: 1 };
+    vi.mocked(getSystemSettings).mockResolvedValue(makeSystemSettings("original"));
+    vi.mocked(findLatestPriceByModel)
+      .mockRejectedValueOnce(new DbPoolAdmissionError("data", 32))
+      .mockResolvedValueOnce(makePriceRecord("original-model", preferredPrice));
+    const session = createSession({
+      originalModel: "original-model",
+      redirectedModel: "redirected-model",
+    });
+
+    expect(await session.getCachedPriceDataByBillingSource()).toEqual(preferredPrice);
+    expect(await session.getCachedPriceDataByBillingSource()).toEqual(preferredPrice);
+    expect(vi.mocked(findLatestPriceByModel).mock.calls).toEqual([
+      ["original-model"],
+      ["original-model"],
+    ]);
+  });
+
+  it("bounds fallback retries and leaves a failed lookup uncached", async () => {
+    const pressure = new DbPoolAdmissionError("data", 32);
+    const fallbackPrice = { input_cost_per_request: 2 };
+    vi.mocked(getSystemSettings).mockResolvedValue(makeSystemSettings("original"));
+    vi.mocked(findLatestPriceByModel)
+      .mockResolvedValueOnce(null)
+      .mockRejectedValueOnce(pressure)
+      .mockRejectedValueOnce(pressure)
+      .mockRejectedValueOnce(pressure)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(makePriceRecord("redirected-model", fallbackPrice));
+    const session = createSession({
+      originalModel: "original-model",
+      redirectedModel: "redirected-model",
+    });
+
+    await expect(session.getCachedPriceDataByBillingSource()).rejects.toBe(pressure);
+    expect(vi.mocked(findLatestPriceByModel).mock.calls).toEqual([
+      ["original-model"],
+      ["redirected-model"],
+      ["redirected-model"],
+      ["redirected-model"],
+    ]);
+    expect(await session.getCachedPriceDataByBillingSource()).toEqual(fallbackPrice);
+  });
+
+  it("does not retry unrelated lookup errors or choose a fallback price", async () => {
+    const error = new Error("price query failed");
+    vi.mocked(getSystemSettings).mockResolvedValue(makeSystemSettings("original"));
+    vi.mocked(findLatestPriceByModel).mockRejectedValueOnce(error);
+    const session = createSession({
+      originalModel: "original-model",
+      redirectedModel: "redirected-model",
+    });
+
+    await expect(session.getCachedPriceDataByBillingSource()).rejects.toBe(error);
+    expect(vi.mocked(findLatestPriceByModel).mock.calls).toEqual([["original-model"]]);
   });
 
   it("应在 getSystemSettings 失败且无缓存时回退到 redirected 并继续价格解析", async () => {
