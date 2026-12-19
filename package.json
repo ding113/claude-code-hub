@@ -3,7 +3,7 @@
   "version": "0.9.0",
   "private": true,
   "engines": {
-    "node": "^22.23.4 || ^24.22.1 || >=26.12.1"
+    "node": "^22.23.4 || ^24.22.1 || >=26.15.1"
   },
   "scripts": {
     "dev": "tsgo -p tsconfig.json --noEmit && next dev --port 13500",
@@ -109,7 +109,7 @@
     "jspdf": "^4.2.1",
     "lucide-react": "^1.61.0",
     "maplibre-gl": "^6.15.0",
-    "next": "16.4.2",
+    "next": "16.4.6",
     "next-intl": "^4.14.9",
     "next-themes": "^0.4.6",
     "pino": "^10.4.0",

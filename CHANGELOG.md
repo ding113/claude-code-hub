@@ -37,6 +37,14 @@
 
 ### 安全
 
+- 修复 Node.js V8 JSON 解析器 use-after-free 漏洞 CVE-2026-143945（Critical，深度嵌套畸形 JSON 可致进程崩溃与
+  远程代码执行，`try/catch` 无法防护）：本服务在鉴权前后都会 `JSON.parse` 攻击者可控请求体，属高危暴露面。
+  仅 Node 26 线受影响，生产镜像运行时固定为 `node:26.15.1-trixie-slim`，`package.json` engines 收紧为
+  `^22.23.4 || ^24.22.1 || >=26.15.1`（22.x / 24.x 不受影响，下限维持 CVE-2026-111497 修复版），CI 继续
+  统一从 `.node-version` 读取 Node 版本。已部署用户需用新镜像重建容器，仅重启不够
+- Next.js 升级 16.4.2 → 16.4.6：16.4.2 命中 7 条 npm moderate 级 advisory（缓存跨租户泄露/信息披露/SVG
+  校验绕过/HttpOnly cookie 暴露/自托管响应注入等，受影响范围均 `<=16.4.4`），且 Next.js 构建期安全闸门
+  检测到命中后直接 `SecurityFatalError` 终止构建，16.4.5+ 已全部修复（npm bulk advisory 校验为空）
 - 修复 Node.js Brotli 解码越界写入漏洞 CVE-2026-111497（高危，可远程执行代码）：入站 `content-encoding: br`
   请求体在鉴权前解压，生产镜像运行时固定为包含修复的 `node:26.12.1-trixie-slim`，`package.json` engines 收紧为
   `^22.23.4 || ^24.22.1 || >=26.12.1`，CI 统一从 `.node-version` 读取 Node 版本；Bun 升级到 1.4.3
