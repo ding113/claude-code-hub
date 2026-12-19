@@ -4,7 +4,8 @@ import semver from "semver";
 import { describe, expect, it } from "vitest";
 
 // CVE-2026-111497（Brotli 解码越界写入）的修复版本：22.23.4 / 24.22.1 / 26.12.1
-const PATCHED_NODE_ENGINES = "^22.23.4 || ^24.22.1 || >=26.12.1";
+// CVE-2026-143945（V8 JSON 解析器 use-after-free）的修复版本：仅 26 线受影响，26.15.1
+const PATCHED_NODE_ENGINES = "^22.23.4 || ^24.22.1 || >=26.15.1";
 
 function readRepoFile(path: string): string {
   return readFileSync(resolve(process.cwd(), path), "utf8");
@@ -27,7 +28,7 @@ describe("deploy/Dockerfile runtime contract", () => {
     expect(dockerfile).toContain("COPY --from=bun-runtime /usr/local/bin/bun /usr/local/bin/bun");
   });
 
-  it("pins every Node image to the .node-version release that carries the Brotli decoder fix", () => {
+  it("pins every Node image to the .node-version release that carries the Brotli and JSON.parse fixes", () => {
     const nodeVersion = readRepoFile(".node-version").trim();
     const nodeImage = `node:${nodeVersion}-trixie-slim`;
 

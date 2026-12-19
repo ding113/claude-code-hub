@@ -27,14 +27,15 @@ RUN --mount=type=cache,target=/app/.next/cache \
     bun run build
 
 # 运行阶段：使用 Node.js（避免 Bun 流式响应内存泄漏 Issue #18488）
-FROM node:26.12.1-trixie-slim AS runner
+# CVE-2026-143945（V8 JSON 解析器 use-after-free）要求 Node 26 >= 26.15.1
+FROM node:26.15.1-trixie-slim AS runner
 ENV NODE_ENV=production
 ENV PORT=3000
 ENV HOST=0.0.0.0
 WORKDIR /app
 
 # 安装 PostgreSQL 客户端工具（用于数据库备份/恢复功能）和 curl（用于健康检查）
-# node:26.12.1-trixie-slim 基于 Debian Trixie，需手动安装 postgresql-client
+# node:26.15.1-trixie-slim 基于 Debian Trixie，需手动安装 postgresql-client
 # 使用 BuildKit 缓存挂载加速 APT 安装
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
