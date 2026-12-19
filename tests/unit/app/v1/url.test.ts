@@ -16,6 +16,14 @@ function expectBuiltUrl(baseUrl: string, requestPath: string, expectedUrl: strin
 }
 
 describe("buildProxyUrl", () => {
+  test.each(["https://api.minimax.io", "https://api.minimaxi.com", "https://api.minimax.cn"])(
+    "保留 MiniMax 区域端点 %s 的协议路径",
+    (origin) => {
+      expectBuiltUrl(`${origin}/v1`, "/v1/chat/completions", `${origin}/v1/chat/completions`);
+      expectBuiltUrl(`${origin}/anthropic`, "/v1/messages", `${origin}/anthropic/v1/messages`);
+    }
+  );
+
   test("标准拼接：baseUrl 无路径时使用 requestPath + search", () => {
     expectBuiltUrl(
       "https://api.example.com",

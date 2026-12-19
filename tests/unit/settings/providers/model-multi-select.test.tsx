@@ -233,8 +233,10 @@ describe("ModelMultiSelect", () => {
 
   test("supports all model types when the caller opts into all-type catalog scope", async () => {
     const messages = loadMessages();
+    const onChange = vi.fn();
 
     modelPricesActionMocks.getAvailableModelCatalog.mockResolvedValueOnce([
+      { modelName: "MiniMax-M2.7", litellmProvider: "minimax", updatedAt: "" },
       {
         modelName: "gpt-image-2",
         litellmProvider: "openai",
@@ -258,7 +260,7 @@ describe("ModelMultiSelect", () => {
           providerType="openai-compatible"
           catalogScope="all"
           selectedModels={[]}
-          onChange={vi.fn()}
+          onChange={onChange}
         />
       </NextIntlClientProvider>
     );
@@ -273,6 +275,24 @@ describe("ModelMultiSelect", () => {
       document.querySelectorAll('[data-model-group="available"] [data-slot="command-item"]')
     ).map((element) => element.textContent?.trim() || "");
     expect(items.some((text) => text.includes("gpt-image-2"))).toBe(true);
+
+    const filter = document.querySelector<HTMLSelectElement>(
+      '[data-testid="provider-filter-select"]'
+    )!;
+    await act(async () => {
+      filter.value = "minimax";
+      filter.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flushTicks(2);
+    const filtered = Array.from(
+      document.querySelectorAll<HTMLElement>(
+        '[data-model-group="available"] [data-slot="command-item"]'
+      )
+    );
+    expect(filtered).toHaveLength(1);
+    expect(filtered[0].textContent).toContain("MiniMax-M2.7");
+    await act(async () => filtered[0].click());
+    expect(onChange).toHaveBeenCalledWith(["MiniMax-M2.7"]);
 
     unmount();
   });
@@ -319,6 +339,110 @@ describe("ModelMultiSelect", () => {
     expect(onChange).toHaveBeenLastCalledWith(["anthropic-mid", "openai-new", "openai-old"]);
 
     unmount();
+  });
+
+  test.each([
+    "https://api.minimax.io/anthropic",
+    "https://api.minimaxi.com/v1",
+    "https://api.minimax.cn/v1",
+    "https://api.minimax.cn/anthropic",
+  ])(
+    "offers Flash first at %s while retaining saved legacy and custom selections",
+    async (providerUrl) => {
+      const onChange = vi.fn();
+      modelPricesActionMocks.getAvailableModelCatalog.mockResolvedValueOnce([
+        { modelName: "MiniMax-M2.7", vendor: "minimax", updatedAt: "" },
+        { modelName: "MiniMax-M2.5", vendor: "minimax", updatedAt: "" },
+        { modelName: "MiniMax-H3", vendor: "minimax", updatedAt: "" },
+        { modelName: "gpt-5.5", vendor: "openai", updatedAt: "" },
+      ]);
+      const { unmount } = render(
+        <NextIntlClientProvider locale="en" messages={loadMessages()} timeZone="UTC">
+          <ModelMultiSelect
+            providerType="claude"
+            providerUrl={providerUrl}
+            selectedModels={["MiniMax-M2.7", "my-custom-minimax"]}
+            onChange={onChange}
+          />
+        </NextIntlClientProvider>
+      );
+      await openPicker();
+      const available = Array.from(
+        document.querySelectorAll('[data-model-group="available"] [data-slot="command-item"]')
+      ).map((element) => element.textContent || "");
+      expect(available[0]).toContain("MiniMax-M3.1-Flash");
+      expect(available[1]).toContain("MiniMax-M4");
+      expect(available[2]).toContain("MiniMax-M3");
+      expect(available.some((text) => text.includes("MiniMax-M2"))).toBe(false);
+      expect(available.some((text) => text.includes("MiniMax-H3"))).toBe(true);
+      expect(available.some((text) => text.includes("gpt-5.5"))).toBe(true);
+      const selected = document.querySelector('[data-model-group="selected"]');
+      expect(selected?.textContent).toContain("MiniMax-M2.7");
+      expect(selected?.textContent).toContain("my-custom-minimax");
+      expect(onChange).not.toHaveBeenCalled();
+      const m4 = document.querySelectorAll(
+        '[data-model-group="available"] [data-slot="command-item"]'
+      )[1] as HTMLElement;
+      await act(async () => {
+        m4.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+      expect(onChange).toHaveBeenLastCalledWith([
+        "MiniMax-M2.7",
+        "my-custom-minimax",
+        "MiniMax-M4",
+      ]);
+      unmount();
+    }
+  );
+
+  test.each([
+    { vendor: "minimax", litellmProvider: "other" },
+    { vendor: null, litellmProvider: "minimax" },
+  ])("keeps a selected legacy model in its catalog vendor filter (%o)", async (group) => {
+    const onChange = vi.fn();
+    modelPricesActionMocks.getAvailableModelCatalog.mockResolvedValueOnce([
+      { modelName: "MiniMax-M2.7", ...group, updatedAt: "" },
+      { modelName: "MiniMax-M2.5", ...group, updatedAt: "" },
+      { modelName: "MiniMax-M4", ...group, updatedAt: "" },
+      { modelName: "other-model", litellmProvider: "other", updatedAt: "" },
+    ]);
+    const { unmount } = render(
+      <NextIntlClientProvider locale="en" messages={loadMessages()} timeZone="UTC">
+        <ModelMultiSelect
+          providerType="openai-compatible"
+          selectedModels={["MiniMax-M2.7", "other-model"]}
+          onChange={onChange}
+        />
+      </NextIntlClientProvider>
+    );
+
+    try {
+      await openPicker();
+      const filter = document.querySelector<HTMLSelectElement>(
+        '[data-testid="provider-filter-select"]'
+      )!;
+      await act(async () => {
+        filter.value = "minimax";
+        filter.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+
+      const selected = document.querySelector<HTMLElement>(
+        '[data-model-group="selected"] [data-slot="command-item"]'
+      );
+      expect(selected?.textContent).toContain("MiniMax-M2.7");
+      const available = document.querySelector('[data-model-group="available"]');
+      expect(available?.textContent).toContain("MiniMax-M4");
+      expect(available?.textContent).not.toContain("MiniMax-M2.5");
+      await act(async () => selected?.click());
+      expect(onChange).toHaveBeenLastCalledWith(["other-model"]);
+
+      await act(async () =>
+        document.querySelector<HTMLElement>("[data-allowed-model-invert]")?.click()
+      );
+      expect(onChange).toHaveBeenLastCalledWith(["other-model", "MiniMax-M4"]);
+    } finally {
+      unmount();
+    }
   });
 
   test("prefers upstream models when available", async () => {

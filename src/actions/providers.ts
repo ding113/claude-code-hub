@@ -5453,7 +5453,7 @@ async function fetchOpenAIModels(
   normalizedUrl: string,
   timeoutMs: number
 ): Promise<FetchUpstreamModelsResult> {
-  const url = `${normalizedUrl}/v1/models`;
+  const url = buildProxyUrl(normalizedUrl, new URL("/v1/models", normalizedUrl));
 
   try {
     const response = await executeProxiedFetch(
