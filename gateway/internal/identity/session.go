@@ -26,6 +26,22 @@ func MessagesHash(messages jsondoc.Value) string {
 				}
 			}
 			count++
+		} else if parts := message.Get("parts"); parts.IsArray() {
+			hasText := false
+			for part := range parts.Elements() {
+				text, ok := geminiPartText(part)
+				if !ok {
+					continue
+				}
+				if !hasText {
+					if count > 0 {
+						d.write("|")
+					}
+					hasText = true
+					count++
+				}
+				d.text(text)
+			}
 		}
 		seen++
 		if seen == 3 {
@@ -36,6 +52,17 @@ func MessagesHash(messages jsondoc.Value) string {
 		return ""
 	}
 	return d.sum(8)
+}
+
+func geminiPartText(part jsondoc.Value) (jsondoc.Value, bool) {
+	if !part.IsObject() || part.Get("thought").Kind() == jsondoc.True {
+		return jsondoc.Value{}, false
+	}
+	text := part.Get("text")
+	if !text.IsString() || text.Text().IsEmpty() {
+		return jsondoc.Value{}, false
+	}
+	return text, true
 }
 
 // Array.join coerces non-string text fields in legacy clients.

@@ -40,6 +40,7 @@ vi.mock("@/lib/session-tracker", () => ({
   },
 }));
 
+import { logger } from "@/lib/logger";
 import { SessionManager } from "@/lib/session-manager";
 
 const MESSAGES = [{ role: "user", content: "identical tenant-sensitive prompt" }];
@@ -202,5 +203,135 @@ describe("SessionManager content-hash mapping tenant isolation", () => {
     });
     expect(values.has(tenantHashKey(101))).toBe(false);
     expect(redisClientRef.pipeline).not.toHaveBeenCalled();
+  });
+});
+
+describe("SessionManager.calculateMessagesHash Gemini parts support", () => {
+  it("logs only metadata for Gemini text parts", () => {
+    const text = "private Gemini message";
+    const thought = "private Gemini thought";
+    SessionManager.calculateMessagesHash([
+      { role: "model", parts: [{ thought: true, text: thought }, { text }, { text: "!" }] },
+    ]);
+
+    expect(logger.trace).toHaveBeenCalledWith("SessionManager: Message parts (array)", {
+      index: 0,
+      textLength: text.length + 1,
+      partCount: 2,
+    });
+    const traces = JSON.stringify(vi.mocked(logger.trace).mock.calls);
+    expect(traces).not.toContain(text);
+    expect(traces).not.toContain(thought);
+  });
+
+  it("extracts text from Gemini contents[].parts across the first three messages", () => {
+    const messages = [
+      {
+        role: "user",
+        parts: [
+          { text: "hel" },
+          { text: "" },
+          { inlineData: { mimeType: "image/png", data: "AA==" } },
+          { text: "lo" },
+        ],
+      },
+      {
+        role: "model",
+        parts: [{ thought: true, text: "internal" }, { text: "world" }],
+      },
+      {
+        role: "user",
+        parts: [{ text: "next" }],
+      },
+      {
+        role: "model",
+        parts: [{ text: "ignored" }],
+      },
+    ];
+
+    expect(SessionManager.calculateMessagesHash(messages)).toBe(
+      SessionManager.calculateMessagesHash([
+        { role: "user", content: "hello" },
+        { role: "assistant", content: "world" },
+        { role: "user", content: "next" },
+      ])
+    );
+  });
+
+  it("skips empty or non-text Gemini messages without shifting the 3-message window", () => {
+    const messages = [
+      { role: "user", parts: [{ inlineData: { mimeType: "image/png", data: "AA==" } }] },
+      { role: "model", parts: [{ text: "a" }] },
+      { role: "user", parts: [{ thought: true, text: "skip" }] },
+      { role: "user", parts: [{ text: "outside" }] },
+    ];
+
+    expect(SessionManager.calculateMessagesHash(messages)).toBe(
+      SessionManager.calculateMessagesHash([{ role: "user", content: "a" }])
+    );
+  });
+
+  it("returns null when Gemini parts contain no usable text", () => {
+    const messages = [
+      { role: "user", parts: [] },
+      {
+        role: "model",
+        parts: [
+          { text: "" },
+          { thought: true, text: "skip" },
+          { functionCall: { name: "f" } },
+          { text: 123 },
+          { text: null },
+          null,
+          "raw",
+          ["nested"],
+        ],
+      },
+    ];
+
+    expect(SessionManager.calculateMessagesHash(messages)).toBeNull();
+  });
+
+  it("keeps content precedence over parts and matches empty string content", () => {
+    expect(
+      SessionManager.calculateMessagesHash([
+        { role: "user", content: "a", parts: [{ text: "ignored" }] },
+        { role: "model", parts: [{ text: "b" }] },
+      ])
+    ).toBe(
+      SessionManager.calculateMessagesHash([
+        { role: "user", content: "a" },
+        { role: "assistant", content: "b" },
+      ])
+    );
+
+    expect(
+      SessionManager.calculateMessagesHash([
+        { role: "user", content: "", parts: [{ text: "ignored" }] },
+      ])
+    ).toBe(SessionManager.calculateMessagesHash([{ role: "user", content: "" }]));
+  });
+
+  it("reuses the same session across Gemini turns with identical leading messages", async () => {
+    const turn2 = [
+      { role: "user", parts: [{ text: "hello" }] },
+      { role: "model", parts: [{ thought: true, text: "plan" }, { text: "world" }] },
+      { role: "user", parts: [{ text: "next" }] },
+    ];
+    const turn3 = [
+      { role: "user", parts: [{ text: "hello" }] },
+      { role: "model", parts: [{ text: "world" }] },
+      { role: "user", parts: [{ text: "next" }] },
+      { role: "model", parts: [{ text: "reply" }] },
+      { role: "user", parts: [{ text: "more" }] },
+    ];
+    const expectedHash = SessionManager.calculateMessagesHash(turn2);
+    expect(expectedHash).toBe("54cbcb1461818ac5");
+
+    const first = await SessionManager.getOrCreateSessionId(101, turn2, null);
+    await vi.waitFor(() => expect(values.get(`hash:101:${expectedHash}:session`)).toBe(first));
+
+    const second = await SessionManager.getOrCreateSessionId(101, turn3, null);
+    expect(second).toBe(first);
   });
 });

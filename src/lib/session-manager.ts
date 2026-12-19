@@ -840,6 +840,30 @@ export class SessionManager {
             index: i,
             preview: joined.substring(0, 100),
           });
+        } else if (Array.isArray(messageObj.parts)) {
+          // 支持 Gemini contents[].parts（数组格式），跳过思考块与非文本 part
+          const textParts = messageObj.parts
+            .filter((item): item is { text: string; thought?: unknown } => {
+              if (!item || typeof item !== "object" || Array.isArray(item)) {
+                return false;
+              }
+              const partObj = item as Record<string, unknown>;
+              return partObj.thought !== true && typeof partObj.text === "string";
+            })
+            .map((item) => item.text);
+          const joined = textParts.join("");
+          if (joined) {
+            contents.push(joined);
+            logger.trace("SessionManager: Message parts (array)", {
+              index: i,
+              textLength: joined.length,
+              partCount: textParts.length,
+            });
+          } else {
+            logger.trace("SessionManager: Message parts empty or non-text (skipped)", {
+              index: i,
+            });
+          }
         } else {
           logger.trace("SessionManager: Message content type (skipped)", {
             index: i,
