@@ -8,9 +8,10 @@
  *
  * 运行时为 Node.js（route.ts: `runtime = "nodejs"`）。`node:zlib` 自 Node 22.15 起
  * 原生提供 zstd 同步解压（gzip/deflate/br 更早即有），无需第三方依赖。br 解压在鉴权前执行，
- * 因此运行时还必须包含 CVE-2026-111497（Brotli 解码越界写入）的修复。两项最低版本要求
- * 由 package.json 的 `engines` 字段声明；生产镜像（deploy/Dockerfile）固定为
- * node:26.12.1-trixie-slim，满足要求。
+ * 因此运行时还必须包含 CVE-2026-111497（Brotli 解码越界写入）的修复；同样，本文件的请求体
+ * `JSON.parse` 在鉴权前后都会解析攻击者可控输入，Node 26 运行时还必须包含 CVE-2026-143945
+ * （V8 JSON 解析器 use-after-free）的修复。最低版本要求由 package.json 的 `engines` 字段声明；
+ * 生产镜像（deploy/Dockerfile）固定为 node:26.15.1-trixie-slim，满足要求。
  *
  * 注意：解压在 `ProxySession.fromContext` 内、鉴权 guard 之前同步执行（与既有的请求体
  * `JSON.parse` 一致）。单层编码 + maxOutputBytes 输出上限将其最坏开销限定为单次有界解压。

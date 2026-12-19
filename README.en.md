@@ -115,7 +115,7 @@ Register now via <a href="https://pateway.ai/?ch=1ycdoum&aff=T8FV5H42">this link
 ### Requirements
 
 - Docker and Docker Compose (latest version recommended)
-- Optional (for local development): Node.js 22.23.4+ / 24.22.1+ / 26.12.1+ (inbound request-body decompression uses native `node:zlib`; these releases fix the Brotli decoder out-of-bounds write CVE-2026-111497), Bun ≥ 1.4.3
+- Optional (for local development): Node.js 22.23.4+ / 24.22.1+ / 26.15.1+ (inbound request-body decompression uses native `node:zlib`; these releases fix the Brotli decoder out-of-bounds write CVE-2026-111497, and the 26.x line additionally needs the JSON parser memory-corruption fix CVE-2026-143945), Bun ≥ 1.4.3
 - Optional (manual deployment with `bun run start`): Go ≥ 1.27.5 to build `cch-gateway`; without Go or on native Windows, use `bun run start:node`
 
 ### 🚀 One-Click Deployment Script (✨ Recommended - Fully Automated)
