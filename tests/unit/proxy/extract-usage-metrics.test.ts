@@ -378,6 +378,43 @@ describe("extractUsageMetrics", () => {
       expect(result.usageMetrics?.input_tokens).toBe(326);
     });
 
+    it("promptTokensDetails 与 cachedContentTokenCount 同时存在时不应重复计入缓存 tokens", () => {
+      // Gemini 的 promptTokensDetails 各 modality 之和等于 promptTokenCount（已含缓存部分）
+      const response = JSON.stringify({
+        usageMetadata: {
+          promptTokenCount: 1000,
+          candidatesTokenCount: 50,
+          cachedContentTokenCount: 800,
+          promptTokensDetails: [{ modality: "TEXT", tokenCount: 1000 }],
+        },
+      });
+
+      const result = parseUsageFromResponseText(response, "gemini");
+
+      expect(result.usageMetrics?.input_tokens).toBe(200);
+      expect(result.usageMetrics?.cache_read_input_tokens).toBe(800);
+    });
+
+    it("缓存 tokens 超出 TEXT 部分时应从 IMAGE 部分扣除剩余", () => {
+      const response = JSON.stringify({
+        usageMetadata: {
+          promptTokenCount: 900,
+          candidatesTokenCount: 50,
+          cachedContentTokenCount: 600,
+          promptTokensDetails: [
+            { modality: "TEXT", tokenCount: 100 },
+            { modality: "IMAGE", tokenCount: 800 },
+          ],
+        },
+      });
+
+      const result = parseUsageFromResponseText(response, "gemini");
+
+      expect(result.usageMetrics?.input_tokens).toBe(0);
+      expect(result.usageMetrics?.input_image_tokens).toBe(300);
+      expect(result.usageMetrics?.cache_read_input_tokens).toBe(600);
+    });
+
     it("应正确解析混合输入输出的完整 usage", () => {
       const response = JSON.stringify({
         usageMetadata: {

@@ -6003,12 +6003,22 @@ export function extractUsageMetrics(value: unknown): UsageMetrics | null {
         }
       }
     }
-    if (imageTokens > 0) {
-      result.input_image_tokens = imageTokens;
+    // promptTokensDetails 之和等于 promptTokenCount（含缓存部分），缓存 tokens 已单独计入
+    // cache_read_input_tokens；这里先从 TEXT 再从 IMAGE 扣除，避免按 input 价格重复计费
+    // 限制：未使用 cacheTokensDetails，缓存按 TEXT 优先分摊
+    let remainingCached =
+      typeof usage.cachedContentTokenCount === "number"
+        ? Math.max(usage.cachedContentTokenCount, 0)
+        : 0;
+    const cachedFromText = Math.min(remainingCached, textTokens);
+    remainingCached -= cachedFromText;
+    const cachedFromImage = Math.min(remainingCached, imageTokens);
+    if (imageTokens - cachedFromImage > 0) {
+      result.input_image_tokens = imageTokens - cachedFromImage;
       hasAny = true;
     }
     if (hasValidToken) {
-      result.input_tokens = textTokens;
+      result.input_tokens = textTokens - cachedFromText;
       hasAny = true;
     }
   }
