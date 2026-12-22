@@ -5911,9 +5911,12 @@ function sumGeminiInputTokensByModality(details: unknown): { text: number; image
   if (!Array.isArray(details)) {
     return sums;
   }
-  for (const detail of details as Array<{ modality?: string; tokenCount?: number }>) {
-    if (typeof detail.tokenCount === "number" && detail.tokenCount > 0) {
-      sums[detail.modality?.toUpperCase() === "IMAGE" ? "image" : "text"] += detail.tokenCount;
+  for (const detail of details as Array<{ modality?: unknown; tokenCount?: unknown } | null>) {
+    // 上游可能返回 null 条目或非字符串 modality；跳过/归入 text，避免整段用量解析抛错
+    if (typeof detail?.tokenCount === "number" && detail.tokenCount > 0) {
+      const isImage =
+        typeof detail.modality === "string" && detail.modality.toUpperCase() === "IMAGE";
+      sums[isImage ? "image" : "text"] += detail.tokenCount;
     }
   }
   return sums;

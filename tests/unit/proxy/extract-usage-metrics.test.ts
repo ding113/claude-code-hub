@@ -499,6 +499,31 @@ describe("extractUsageMetrics", () => {
       });
     });
 
+    it("cacheTokensDetails 含 null 条目或非字符串 modality 时不丢失整段用量", () => {
+      const response = JSON.stringify({
+        usageMetadata: {
+          promptTokenCount: 1800,
+          candidatesTokenCount: 50,
+          cachedContentTokenCount: 600,
+          promptTokensDetails: [
+            { modality: "TEXT", tokenCount: 1000 },
+            { modality: "IMAGE", tokenCount: 800 },
+          ],
+          cacheTokensDetails: [
+            null,
+            { modality: 7, tokenCount: 100 },
+            { modality: "IMAGE", tokenCount: 500 },
+          ],
+        },
+      });
+
+      const metrics = parseUsageFromResponseText(response, "gemini").usageMetrics;
+
+      expect(metrics?.input_tokens).toBe(900);
+      expect(metrics?.input_image_tokens).toBe(300);
+      expect(metrics?.cache_read_input_tokens).toBe(600);
+    });
+
     it("应正确解析混合输入输出的完整 usage", () => {
       const response = JSON.stringify({
         usageMetadata: {
