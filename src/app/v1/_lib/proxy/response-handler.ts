@@ -5905,6 +5905,20 @@ function getNestedOpenAICacheWriteTokens(usage: Record<string, unknown>): number
   );
 }
 
+// 按 IMAGE / 非 IMAGE 汇总 Gemini 输入 token 明细；AUDIO、VIDEO 等其他 modality 归入 text
+function sumGeminiInputTokensByModality(details: unknown): { text: number; image: number } {
+  const sums = { text: 0, image: 0 };
+  if (!Array.isArray(details)) {
+    return sums;
+  }
+  for (const detail of details as Array<{ modality?: string; tokenCount?: number }>) {
+    if (typeof detail.tokenCount === "number" && detail.tokenCount > 0) {
+      sums[detail.modality?.toUpperCase() === "IMAGE" ? "image" : "text"] += detail.tokenCount;
+    }
+  }
+  return sums;
+}
+
 export function extractUsageMetrics(value: unknown): UsageMetrics | null {
   if (!value || typeof value !== "object") {
     return null;
@@ -5985,42 +5999,34 @@ export function extractUsageMetrics(value: unknown): UsageMetrics | null {
   }
 
   // promptTokensDetails: 输入 token 按 modality 分类
-  const promptDetails = usage.promptTokensDetails as
-    | Array<{ modality?: string; tokenCount?: number }>
-    | undefined;
-  if (Array.isArray(promptDetails) && promptDetails.length > 0) {
-    let imageTokens = 0;
-    let textTokens = 0;
-    let hasValidToken = false;
-    for (const detail of promptDetails) {
-      if (typeof detail.tokenCount === "number" && detail.tokenCount > 0) {
-        hasValidToken = true;
-        const modalityUpper = detail.modality?.toUpperCase();
-        if (modalityUpper === "IMAGE") {
-          imageTokens += detail.tokenCount;
-        } else {
-          textTokens += detail.tokenCount;
-        }
-      }
-    }
+  const promptTokens = sumGeminiInputTokensByModality(usage.promptTokensDetails);
+  if (promptTokens.text + promptTokens.image > 0) {
     // promptTokensDetails 之和等于 promptTokenCount（含缓存部分），缓存 tokens 已单独计入
-    // cache_read_input_tokens；这里先从 TEXT 再从 IMAGE 扣除，避免按 input 价格重复计费
-    // 限制：未使用 cacheTokensDetails，缓存按 TEXT 优先分摊
+    // cache_read_input_tokens；这里从对应 modality 扣除，避免按 input 价格重复计费
+    // 优先按 cacheTokensDetails 扣除；明细缺失或不足以覆盖缓存总量时，剩余部分先从 TEXT 再从 IMAGE 扣除
+    const cacheDetails = sumGeminiInputTokensByModality(usage.cacheTokensDetails);
+    let { text: textTokens, image: imageTokens } = promptTokens;
     let remainingCached =
       typeof usage.cachedContentTokenCount === "number"
         ? Math.max(usage.cachedContentTokenCount, 0)
         : 0;
-    const cachedFromText = Math.min(remainingCached, textTokens);
-    remainingCached -= cachedFromText;
-    const cachedFromImage = Math.min(remainingCached, imageTokens);
-    if (imageTokens - cachedFromImage > 0) {
-      result.input_image_tokens = imageTokens - cachedFromImage;
-      hasAny = true;
+    const cachedText = Math.min(cacheDetails.text, textTokens, remainingCached);
+    textTokens -= cachedText;
+    remainingCached -= cachedText;
+    const cachedImage = Math.min(cacheDetails.image, imageTokens, remainingCached);
+    imageTokens -= cachedImage;
+    remainingCached -= cachedImage;
+
+    const fallbackText = Math.min(remainingCached, textTokens);
+    textTokens -= fallbackText;
+    remainingCached -= fallbackText;
+    imageTokens -= Math.min(remainingCached, imageTokens);
+
+    if (imageTokens > 0) {
+      result.input_image_tokens = imageTokens;
     }
-    if (hasValidToken) {
-      result.input_tokens = textTokens - cachedFromText;
-      hasAny = true;
-    }
+    result.input_tokens = textTokens;
+    hasAny = true;
   }
 
   if (typeof usage.output_tokens === "number") {

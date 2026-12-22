@@ -130,7 +130,11 @@ function compactUsage(value: unknown): Record<string, unknown> | null {
     if (Object.keys(cacheCreation).length > 0) compact.cache_creation = cacheCreation;
   }
 
-  for (const field of ["candidatesTokensDetails", "promptTokensDetails"] as const) {
+  for (const field of [
+    "candidatesTokensDetails",
+    "promptTokensDetails",
+    "cacheTokensDetails",
+  ] as const) {
     const details = compactTokenDetails(value[field]);
     if (details) compact[field] = details;
   }

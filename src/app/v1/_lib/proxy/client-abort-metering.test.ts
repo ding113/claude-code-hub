@@ -293,6 +293,7 @@ describe("createClientAbortMeteringObserver", () => {
               { tokenCount: 1 },
             ],
             promptTokensDetails: [{ modality: "IMAGE", tokenCount: 3 }],
+            cacheTokensDetails: [{ modality: "VIDEO", tokenCount: 1 }],
           },
           usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 3 },
           choices: [null, {}, { finish_reason: "stop" }],
@@ -321,6 +322,7 @@ describe("createClientAbortMeteringObserver", () => {
     expect(snapshot.text).toContain('"signature":"signed-model"');
     expect(snapshot.text).toContain('"cache_write_tokens":2');
     expect(snapshot.text).toContain('"modality":"IMAGE"');
+    expect(snapshot.text).toContain('"cacheTokensDetails":[{"modality":"VIDEO","tokenCount":1}]');
     expect(snapshot.text).not.toContain("not retained");
   });
 

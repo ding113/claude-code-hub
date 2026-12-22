@@ -415,6 +415,90 @@ describe("extractUsageMetrics", () => {
       expect(result.usageMetrics?.cache_read_input_tokens).toBe(600);
     });
 
+    describe("cacheTokensDetails 按 modality 扣除缓存", () => {
+      it.each([
+        {
+          name: "缓存全部为 IMAGE 时只扣除 IMAGE",
+          prompt: { TEXT: 1000, IMAGE: 800 },
+          cached: 600,
+          cacheDetails: { IMAGE: 600 },
+          expected: { text: 1000, image: 200 },
+        },
+        {
+          name: "缓存同时包含 TEXT 与 IMAGE 时分别扣除",
+          prompt: { TEXT: 1000, IMAGE: 800 },
+          cached: 700,
+          cacheDetails: { TEXT: 200, IMAGE: 500 },
+          expected: { text: 800, image: 300 },
+        },
+        {
+          name: "modality 大小写不敏感",
+          prompt: { TEXT: 1000, IMAGE: 800 },
+          cached: 600,
+          cacheDetails: { image: 600 },
+          expected: { text: 1000, image: 200 },
+        },
+        {
+          name: "非 IMAGE 的 modality 与 promptTokensDetails 一样归入 TEXT",
+          prompt: { TEXT: 100, AUDIO: 500, IMAGE: 800 },
+          cached: 700,
+          cacheDetails: { AUDIO: 400, DOCUMENT: 100, IMAGE: 200 },
+          expected: { text: 100, image: 600 },
+        },
+        {
+          name: "明细之和小于缓存总量时，剩余部分按 TEXT 优先分摊",
+          prompt: { TEXT: 1000, IMAGE: 800 },
+          cached: 600,
+          cacheDetails: { IMAGE: 400 },
+          expected: { text: 800, image: 400 },
+        },
+        {
+          name: "明细之和大于缓存总量时，扣除量不超过缓存总量",
+          prompt: { TEXT: 1000, IMAGE: 800 },
+          cached: 600,
+          cacheDetails: { TEXT: 500, IMAGE: 500 },
+          expected: { text: 500, image: 700 },
+        },
+        {
+          name: "明细超出对应 modality 的 prompt tokens 时不应为负",
+          prompt: { TEXT: 1000, IMAGE: 300 },
+          cached: 600,
+          cacheDetails: { IMAGE: 600 },
+          expected: { text: 700, image: undefined },
+        },
+        {
+          name: "明细为空数组时回退到 TEXT 优先",
+          prompt: { TEXT: 1000, IMAGE: 800 },
+          cached: 600,
+          cacheDetails: {},
+          expected: { text: 400, image: 800 },
+        },
+      ])("$name", ({ prompt, cached, cacheDetails, expected }) => {
+        const toDetails = (tokens: Record<string, number>) =>
+          Object.entries(tokens).map(([modality, tokenCount]) => ({ modality, tokenCount }));
+        const promptTokenCount = Object.values(prompt).reduce((sum, count) => sum + count, 0);
+
+        const response = JSON.stringify({
+          usageMetadata: {
+            promptTokenCount,
+            candidatesTokenCount: 50,
+            cachedContentTokenCount: cached,
+            promptTokensDetails: toDetails(prompt),
+            cacheTokensDetails: toDetails(cacheDetails),
+          },
+        });
+
+        const metrics = parseUsageFromResponseText(response, "gemini").usageMetrics;
+
+        expect(metrics?.input_tokens).toBe(expected.text);
+        expect(metrics?.input_image_tokens).toBe(expected.image);
+        expect(metrics?.cache_read_input_tokens).toBe(cached);
+        expect((metrics?.input_tokens ?? 0) + (metrics?.input_image_tokens ?? 0) + cached).toBe(
+          promptTokenCount
+        );
+      });
+    });
+
     it("应正确解析混合输入输出的完整 usage", () => {
       const response = JSON.stringify({
         usageMetadata: {
