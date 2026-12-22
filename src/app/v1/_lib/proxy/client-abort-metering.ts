@@ -92,18 +92,30 @@ function copyFiniteNumberFields(
   }
 }
 
-/** Compacts modality token details while discarding response content. */
+/**
+ * Compacts modality token details while discarding response content. Counts are summed per
+ * modality before the list is bounded, so an entry late in the list is not lost.
+ */
 function compactTokenDetails(value: unknown): unknown {
   if (!Array.isArray(value)) return undefined;
-  const details = value.slice(0, 16).flatMap((entry) => {
-    if (!isRecord(entry)) return [];
-    const compact: Record<string, unknown> = {};
-    if (typeof entry.modality === "string") compact.modality = entry.modality.slice(0, 32);
-    if (typeof entry.tokenCount === "number" && Number.isFinite(entry.tokenCount)) {
-      compact.tokenCount = entry.tokenCount;
+  const merged = new Map<string, { modality?: string; tokenCount: number }>();
+  for (const entry of value) {
+    if (!isRecord(entry)) continue;
+    const { tokenCount } = entry;
+    if (typeof tokenCount !== "number" || !Number.isFinite(tokenCount) || tokenCount <= 0) continue;
+    const modality =
+      typeof entry.modality === "string" ? entry.modality.slice(0, 32).toUpperCase() : undefined;
+    const current = merged.get(modality ?? "");
+    if (current) {
+      current.tokenCount += tokenCount;
+    } else {
+      merged.set(
+        modality ?? "",
+        modality === undefined ? { tokenCount } : { modality, tokenCount }
+      );
     }
-    return Object.keys(compact).length > 0 ? [compact] : [];
-  });
+  }
+  const details = [...merged.values()].slice(0, 16);
   return details.length > 0 ? details : undefined;
 }
 

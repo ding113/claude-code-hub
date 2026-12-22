@@ -326,6 +326,34 @@ describe("createClientAbortMeteringObserver", () => {
     expect(snapshot.text).not.toContain("not retained");
   });
 
+  it("sums token details per modality before bounding the list", () => {
+    const observer = createClientAbortMeteringObserver("gemini");
+    observer.observe(
+      encoder.encode(
+        `data: ${JSON.stringify({
+          usageMetadata: {
+            promptTokenCount: 1000,
+            candidatesTokenCount: 5,
+            cachedContentTokenCount: 420,
+            promptTokensDetails: [
+              { modality: "TEXT", tokenCount: 600 },
+              { modality: "IMAGE", tokenCount: 400 },
+            ],
+            cacheTokensDetails: [
+              ...Array.from({ length: 20 }, () => ({ modality: "TEXT", tokenCount: 1 })),
+              { modality: "image", tokenCount: 150 },
+              { modality: "IMAGE", tokenCount: 250 },
+            ],
+          },
+        })}\n\n`
+      )
+    );
+
+    expect(observer.finish().text).toContain(
+      '"cacheTokensDetails":[{"modality":"TEXT","tokenCount":20},{"modality":"IMAGE","tokenCount":400}]'
+    );
+  });
+
   it("handles comments, multi-line data, bare JSON tails, and malformed frames", () => {
     const observer = createClientAbortMeteringObserver("gemini-cli");
     observer.observe(new Uint8Array());
