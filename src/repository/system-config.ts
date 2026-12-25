@@ -676,10 +676,11 @@ async function systemSettingsColumnExists(
   }
   const result = await executor.execute(sql`
     SELECT 1
-    FROM information_schema.columns
-    WHERE table_schema = current_schema()
-      AND table_name = 'system_settings'
-      AND column_name = ${columnName}
+    FROM pg_catalog.pg_attribute
+    WHERE attrelid = to_regclass('system_settings')
+      AND attname = ${columnName}
+      AND attnum > 0
+      AND NOT attisdropped
     LIMIT 1
   `);
   if (Array.isArray(result)) {
@@ -1074,6 +1075,18 @@ export async function updateSystemSettings(
 
         if (updated) {
           continue;
+        }
+
+        // 如果降级将剥离显式关闭的 DeepSeek Responses 整流器开关，
+        // 必须在执行任何降级 UPDATE 之前立即拒绝，避免先提交其他字段再报错。
+        if (
+          payload.enableDeepSeekResponsesReasoningRectifier === false &&
+          !(
+            "enableDeepSeekResponsesReasoningRectifier" in prunedUpdates &&
+            "enableDeepSeekResponsesReasoningRectifier" in prunedReturning
+          )
+        ) {
+          throw new DeepSeekResponsesReasoningRectifierMigrationRequiredError();
         }
 
         try {

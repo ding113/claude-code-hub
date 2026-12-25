@@ -784,4 +784,149 @@ describe("SystemSettings：数据库缺列时的保存兜底", () => {
 
     vi.useRealTimers();
   });
+
+  test("systemSettingsColumnExists 应按 search_path 解析的表关系查询 pg_attribute", async () => {
+    vi.resetModules();
+
+    const now = new Date("2026-01-04T00:00:00.000Z");
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+
+    const selectMock = vi.fn(() =>
+      createThenableQuery([
+        {
+          id: 1,
+          siteTitle: "CC Hub",
+          allowGlobalUsageView: false,
+          currencyDisplay: "USD",
+          billingModelSource: "original",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ])
+    );
+
+    const executedSql: string[] = [];
+    const executeMock = vi.fn(async (statement: unknown) => {
+      const chunks = (statement as { queryChunks?: unknown[] })?.queryChunks ?? [];
+      executedSql.push(
+        chunks
+          .map((chunk) => {
+            const value = (chunk as { value?: unknown })?.value;
+            return Array.isArray(value) ? value.join("") : String(chunk);
+          })
+          .join("")
+      );
+      return [];
+    });
+
+    vi.doMock("@/drizzle/db", () => ({
+      db: {
+        select: selectMock,
+        update: vi.fn(),
+        insert: vi.fn(() => createThenableQuery([])),
+        execute: executeMock,
+      },
+    }));
+
+    const { updateSystemSettings } = await import("@/repository/system-config");
+
+    await expect(
+      updateSystemSettings({ enableDeepSeekResponsesReasoningRectifier: false })
+    ).rejects.toMatchObject({
+      errorCode: "DEEPSEEK_RESPONSES_REASONING_RECTIFIER_MIGRATION_REQUIRED",
+    });
+
+    expect(executeMock).toHaveBeenCalledTimes(1);
+    expect(executedSql[0]).toContain("pg_catalog.pg_attribute");
+    expect(executedSql[0]).toContain("to_regclass('system_settings')");
+    expect(executedSql[0]).not.toContain("current_schema()");
+
+    vi.useRealTimers();
+  });
+
+  test("缺早列触发降级时，显式关闭 rectifier 应在执行降级 UPDATE 前拒绝且不提交部分字段", async () => {
+    vi.resetModules();
+
+    const now = new Date("2026-01-04T00:00:00.000Z");
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+
+    const selectMock = vi.fn(() =>
+      createThenableQuery([
+        {
+          id: 1,
+          siteTitle: "CC Hub",
+          allowGlobalUsageView: false,
+          currencyDisplay: "USD",
+          billingModelSource: "original",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ])
+    );
+
+    const executeMock = vi.fn(async (statement: unknown) => {
+      const chunks = (statement as { queryChunks?: unknown[] })?.queryChunks ?? [];
+      const text = chunks
+        .map((chunk) => {
+          const value = (chunk as { value?: unknown })?.value;
+          return Array.isArray(value) ? value.join("") : String(chunk);
+        })
+        .join("");
+      if (text.includes("pg_catalog.pg_attribute")) {
+        // 模拟 rectifier 列存在，但同批另一个较早的新列缺失导致完整 UPDATE 报 42703
+        return [{ "?column?": 1 }];
+      }
+      return [];
+    });
+
+    const rejectedUpdateQuery = createThenableQuery([] as unknown[]);
+    rejectedUpdateQuery.returning = vi.fn(() => Promise.reject({ code: "42703" }));
+    const degradedUpdateQuery = createThenableQuery([
+      {
+        id: 1,
+        siteTitle: "Partial Title",
+        allowGlobalUsageView: false,
+        currencyDisplay: "USD",
+        billingModelSource: "original",
+        createdAt: now,
+        updatedAt: now,
+      },
+    ]);
+    const updateMock = vi
+      .fn()
+      .mockReturnValueOnce(rejectedUpdateQuery)
+      .mockReturnValueOnce(degradedUpdateQuery);
+
+    const transactionMock = vi.fn();
+
+    vi.doMock("@/drizzle/db", () => ({
+      db: {
+        select: selectMock,
+        update: updateMock,
+        insert: vi.fn(() => createThenableQuery([])),
+        execute: executeMock,
+        transaction: transactionMock,
+      },
+    }));
+
+    const { updateSystemSettings } = await import("@/repository/system-config");
+
+    await expect(
+      updateSystemSettings({
+        siteTitle: "Partial Title",
+        enableDeepSeekResponsesReasoningRectifier: false,
+      })
+    ).rejects.toMatchObject({
+      errorCode: "DEEPSEEK_RESPONSES_REASONING_RECTIFIER_MIGRATION_REQUIRED",
+    });
+
+    // 仅尝试过一次完整 UPDATE（42703 未落库），在降级剥离 rectifier 列之前即拒绝，
+    // 既未提交部分字段，也未在默认路径开启可能与单连接池死锁的外层事务。
+    expect(updateMock).toHaveBeenCalledTimes(1);
+    expect(transactionMock).not.toHaveBeenCalled();
+
+    vi.useRealTimers();
+  });
 });
