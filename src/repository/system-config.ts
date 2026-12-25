@@ -171,6 +171,7 @@ function createFallbackSettings(): SystemSettings {
     enableGeminiFunctionIdRectifier: true,
     enableBillingHeaderRectifier: true,
     enableResponseInputRectifier: true,
+    enableDeepSeekResponsesReasoningRectifier: true,
     allowNonConversationEndpointProviderFallback: true,
     fakeStreamingWhitelist: DEFAULT_FAKE_STREAMING_WHITELIST.map((entry) => ({
       model: entry.model,
@@ -287,6 +288,13 @@ const RECENT_COLUMN_LADDER: ReadonlyArray<{
   // 本层更新失败（仍有列缺失）时记录的告警
   updateWarn: string;
 }> = [
+  {
+    key: "enableDeepSeekResponsesReasoningRectifier",
+    column: systemSettings.enableDeepSeekResponsesReasoningRectifier,
+    selectWarn:
+      "system_settings 缺少 enableDeepSeekResponsesReasoningRectifier，回退到上一代字段集。",
+    updateWarn: "system_settings 缺少 enableDeepSeekResponsesReasoningRectifier，继续降级更新。",
+  },
   {
     key: "enableMemoryAdmission",
     column: systemSettings.enableMemoryAdmission,
@@ -849,6 +857,12 @@ export async function updateSystemSettings(
     // Response API input 整流器开关（如果提供）
     if (payload.enableResponseInputRectifier !== undefined) {
       updates.enableResponseInputRectifier = payload.enableResponseInputRectifier;
+    }
+
+    // DeepSeek Responses reasoning 整流器开关（如果提供）
+    if (payload.enableDeepSeekResponsesReasoningRectifier !== undefined) {
+      updates.enableDeepSeekResponsesReasoningRectifier =
+        payload.enableDeepSeekResponsesReasoningRectifier;
     }
 
     // 非对话端点跨供应商 fallback 开关（如果提供）

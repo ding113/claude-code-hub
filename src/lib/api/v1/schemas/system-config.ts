@@ -191,6 +191,9 @@ export const SystemSettingsSchema = z
     enableResponseInputRectifier: z
       .boolean()
       .describe("Whether Responses API input rectifier is enabled."),
+    enableDeepSeekResponsesReasoningRectifier: z
+      .boolean()
+      .describe("Whether the official DeepSeek Responses reasoning_text rectifier is enabled."),
     allowNonConversationEndpointProviderFallback: z
       .boolean()
       .describe("Whether non-conversation endpoints may fall back across providers."),

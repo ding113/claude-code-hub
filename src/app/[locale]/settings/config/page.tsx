@@ -79,6 +79,8 @@ async function SettingsConfigContent({ locale }: { locale: string }) {
             enableGeminiFunctionIdRectifier: settings.enableGeminiFunctionIdRectifier,
             enableBillingHeaderRectifier: settings.enableBillingHeaderRectifier,
             enableResponseInputRectifier: settings.enableResponseInputRectifier,
+            enableDeepSeekResponsesReasoningRectifier:
+              settings.enableDeepSeekResponsesReasoningRectifier,
             allowNonConversationEndpointProviderFallback:
               settings.allowNonConversationEndpointProviderFallback,
             fakeStreamingWhitelist: settings.fakeStreamingWhitelist,

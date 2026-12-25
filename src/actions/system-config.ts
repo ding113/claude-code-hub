@@ -110,6 +110,7 @@ export async function saveSystemSettings(formData: {
   enableGeminiFunctionIdRectifier?: boolean;
   enableBillingHeaderRectifier?: boolean;
   enableResponseInputRectifier?: boolean;
+  enableDeepSeekResponsesReasoningRectifier?: boolean;
   allowNonConversationEndpointProviderFallback?: boolean;
   fakeStreamingWhitelist?: FakeStreamingWhitelistEntry[];
   streamGateMode?: StreamGateSettingMode;
@@ -202,6 +203,8 @@ export async function saveSystemSettings(formData: {
       enableGeminiFunctionIdRectifier: validated.enableGeminiFunctionIdRectifier,
       enableBillingHeaderRectifier: validated.enableBillingHeaderRectifier,
       enableResponseInputRectifier: validated.enableResponseInputRectifier,
+      enableDeepSeekResponsesReasoningRectifier:
+        validated.enableDeepSeekResponsesReasoningRectifier,
       allowNonConversationEndpointProviderFallback:
         validated.allowNonConversationEndpointProviderFallback,
       fakeStreamingWhitelist: validated.fakeStreamingWhitelist,

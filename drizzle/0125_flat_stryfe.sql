@@ -1,0 +1,1 @@
+ALTER TABLE "system_settings" ADD COLUMN "enable_deepseek_responses_reasoning_rectifier" boolean DEFAULT true NOT NULL;

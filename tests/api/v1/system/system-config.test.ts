@@ -59,6 +59,7 @@ const settings: SystemSettings = {
   enableThinkingBudgetRectifier: true,
   enableBillingHeaderRectifier: true,
   enableResponseInputRectifier: true,
+  enableDeepSeekResponsesReasoningRectifier: true,
   allowNonConversationEndpointProviderFallback: true,
   fakeStreamingWhitelist: [{ model: "gpt-image-2", groupTags: [] }],
   enableCodexSessionIdCompletion: true,

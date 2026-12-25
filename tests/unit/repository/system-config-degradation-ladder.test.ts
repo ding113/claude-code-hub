@@ -7,6 +7,7 @@ import type { UpdateSystemSettingsInput } from "@/types/system-config";
 
 // 近代新增列（最新在前），降级链按引入顺序逐层累计剥离。
 const RECENT_COLUMNS = [
+  "enableDeepSeekResponsesReasoningRectifier",
   "enableMemoryAdmission",
   "legacyHedgeMaxInFlight",
   "replayCacheTtlMinutes",
@@ -32,6 +33,7 @@ const RECENT_COLUMNS = [
 
 // 全量字段集.
 const FULL_COLUMNS = [
+  "enableDeepSeekResponsesReasoningRectifier",
   "enableMemoryAdmission",
   "replayCacheTtlMinutes",
   "cacheEffectivenessEnabled",
@@ -391,7 +393,7 @@ describe("SystemSettings：列降级阶梯的尝试序列锁定", () => {
     let updateCallIndex = 0;
     const updateMock = vi.fn(() => {
       updateCallIndex += 1;
-      const shouldResolve = updateCallIndex === 12;
+      const shouldResolve = updateCallIndex === 13;
       const query: Record<string, unknown> = {};
       query.set = vi.fn(() => query);
       query.where = vi.fn(() => query);
@@ -430,7 +432,7 @@ describe("SystemSettings：列降级阶梯的尝试序列锁定", () => {
       codexPriorityBillingSource: "actual",
     });
 
-    expect(updateMock).toHaveBeenCalledTimes(12);
+    expect(updateMock).toHaveBeenCalledTimes(13);
     expect(result.siteTitle).toBe("Tail Success");
     expect(result.codexPriorityBillingSource).toBe("actual");
   });

@@ -76,6 +76,8 @@
     "enableBillingHeaderRectifierDesc": "主動移除 Claude Code 客戶端注入到 system 提示中的 x-anthropic-billing-header 文字區塊，防止 Amazon Bedrock 等非原生 Anthropic 上游回傳 400 錯誤（預設開啟）。",
     "enableResponseInputRectifier": "啟用 Response Input 整流器",
     "enableResponseInputRectifierDesc": "自動將 /v1/responses 請求中的非陣列 input（字串簡寫或帶 role/type 的單訊息物件）規範化為標準陣列格式後再處理（預設開啟）。",
+    "enableDeepSeekResponsesReasoningRectifier": "啟用 DeepSeek Responses reasoning 整流器",
+    "enableDeepSeekResponsesReasoningRectifierDesc": "當官方 DeepSeek /responses 在 thinking 模式下因工具呼叫歷史缺少非空明文 reasoning_text 回傳 400 時，自動補齊或前移工具呼叫步驟的 reasoning_text 後再轉發（預設開啟）。",
     "allowNonConversationEndpointProviderFallback": "允許非對話端點跨供應商 fallback",
     "allowNonConversationEndpointProviderFallbackDesc": "控制 /v1/messages/count_tokens 與 /v1/responses/compact 在目前供應商失敗時，是否沿用既有決策鏈切換到相容供應商重試。預設開啟，並持續保持 raw passthrough 與非計費語義。",
     "fakeStreaming": {

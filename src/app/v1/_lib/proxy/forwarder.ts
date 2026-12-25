@@ -97,6 +97,10 @@ import {
 } from "./client-abort-metering";
 import { deriveClientSafeUpstreamErrorMessage } from "./client-error-message";
 import { combineAbortSignals } from "./combine-abort-signals";
+import {
+  rectifyDeepSeekResponsesReasoning,
+  shouldRectifyDeepSeekResponsesReasoning,
+} from "./deepseek-responses-reasoning-rectifier";
 import { acquireDetachedStreamLease } from "./detached-stream-budget";
 import { type DiscoveryAction, DiscoveryCoordinator } from "./discovery-coordinator";
 import { startDiscoveryLeaseHeartbeat } from "./discovery-lease-heartbeat";
@@ -3461,11 +3465,22 @@ export class ProxyForwarder {
       provider.providerType === "claude" || provider.providerType === "claude-auth";
     if (session.request.coreBody) {
       const { requestFilterEngine } = await import("@/lib/request-filter-engine");
+      const deepSeekResponsesReplayCandidate = shouldRectifyDeepSeekResponsesReasoning({
+        providerType: provider.providerType,
+        pathname: session.requestUrl.pathname,
+        baseUrl: baseUrl || provider.url,
+        message: session.request.message as Record<string, unknown>,
+        reasoningEffortPreference: provider.codexReasoningEffortPreference,
+      });
+      const deepSeekResponsesReplayEnabled =
+        deepSeekResponsesReplayCandidate &&
+        ((await getCachedSystemSettings()).enableDeepSeekResponsesReasoningRectifier ?? true);
       if (
         provider.proxyUrl?.trim() ||
         (isAnthropicProvider && resolvedCacheTtl) ||
         (provider.codexImageGenerationPreference &&
           provider.codexImageGenerationPreference !== "inherit") ||
+        deepSeekResponsesReplayEnabled ||
         (!session.getEndpointPolicy().bypassRequestFilters &&
           (await requestFilterEngine.needsFullBody(session.request)))
       ) {
@@ -3944,6 +3959,41 @@ export class ProxyForwarder {
           if (!ProxyForwarder.getEndpointPolicy(session).bypassRequestFilters) {
             const { requestFilterEngine } = await import("@/lib/request-filter-engine");
             await requestFilterEngine.applyFinal(session, messageToSend, processedHeaders);
+          }
+
+          // DeepSeek official /responses rejects thinking-mode tool history without
+          // non-empty reasoning_text. Rectify only the final outgoing copy so retries
+          // start from the client request again.
+          if (
+            shouldRectifyDeepSeekResponsesReasoning({
+              providerType: provider.providerType,
+              pathname: requestPath,
+              baseUrl: effectiveBaseUrl,
+              message: messageToSend,
+            }) &&
+            ((await getCachedSystemSettings()).enableDeepSeekResponsesReasoningRectifier ?? true)
+          ) {
+            const deepSeekReasoningRectified = rectifyDeepSeekResponsesReasoning(messageToSend);
+            if (deepSeekReasoningRectified.applied) {
+              session.addSpecialSetting({
+                type: "deepseek_responses_reasoning_rectifier",
+                scope: "request",
+                hit: true,
+                providerId: provider.id,
+                providerName: provider.name,
+                insertedReasoningItems: deepSeekReasoningRectified.insertedReasoningItems,
+                movedReasoningItems: deepSeekReasoningRectified.movedReasoningItems,
+                paddedReasoningItems: deepSeekReasoningRectified.paddedReasoningItems,
+              });
+              await persistSpecialSettings(session);
+              logger.info("ProxyForwarder: DeepSeek Responses reasoning rectifier applied", {
+                providerId: provider.id,
+                providerName: provider.name,
+                insertedReasoningItems: deepSeekReasoningRectified.insertedReasoningItems,
+                movedReasoningItems: deepSeekReasoningRectified.movedReasoningItems,
+                paddedReasoningItems: deepSeekReasoningRectified.paddedReasoningItems,
+              });
+            }
           }
 
           if (requestPath === "/v1/images/generations") {

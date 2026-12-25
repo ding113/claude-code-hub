@@ -100,6 +100,7 @@ interface SystemSettingsFormProps {
     | "enableThinkingSignatureRectifier"
     | "enableBillingHeaderRectifier"
     | "enableResponseInputRectifier"
+    | "enableDeepSeekResponsesReasoningRectifier"
     | "enableThinkingBudgetRectifier"
     | "enableThinkingEffortConflictRectifier"
     | "enableGeminiFunctionIdRectifier"
@@ -215,6 +216,8 @@ export function SystemSettingsForm({
   const [enableResponseInputRectifier, setEnableResponseInputRectifier] = useState(
     initialSettings.enableResponseInputRectifier
   );
+  const [enableDeepSeekResponsesReasoningRectifier, setEnableDeepSeekResponsesReasoningRectifier] =
+    useState(initialSettings.enableDeepSeekResponsesReasoningRectifier);
   const [
     allowNonConversationEndpointProviderFallback,
     setAllowNonConversationEndpointProviderFallback,
@@ -435,6 +438,7 @@ export function SystemSettingsForm({
         enableThinkingSignatureRectifier,
         enableBillingHeaderRectifier,
         enableResponseInputRectifier,
+        enableDeepSeekResponsesReasoningRectifier,
         allowNonConversationEndpointProviderFallback,
         fakeStreamingWhitelist: sanitizedFakeStreamingWhitelist,
         streamGateMode,
@@ -499,6 +503,9 @@ export function SystemSettingsForm({
         setEnableThinkingSignatureRectifier(result.data.enableThinkingSignatureRectifier);
         setEnableBillingHeaderRectifier(result.data.enableBillingHeaderRectifier);
         setEnableResponseInputRectifier(result.data.enableResponseInputRectifier);
+        setEnableDeepSeekResponsesReasoningRectifier(
+          result.data.enableDeepSeekResponsesReasoningRectifier
+        );
         setAllowNonConversationEndpointProviderFallback(
           result.data.allowNonConversationEndpointProviderFallback
         );
@@ -1199,6 +1206,30 @@ export function SystemSettingsForm({
             id="enable-response-input-rectifier"
             checked={enableResponseInputRectifier}
             onCheckedChange={(checked) => setEnableResponseInputRectifier(checked)}
+            disabled={isPending}
+          />
+        </div>
+
+        {/* Enable DeepSeek Responses Reasoning Rectifier */}
+        <div className="p-4 rounded-xl bg-white/[0.02] border border-white/5 flex items-center justify-between hover:bg-white/[0.04] transition-colors">
+          <div className="flex items-start gap-3">
+            <div className="w-8 h-8 flex items-center justify-center rounded-lg bg-cyan-500/10 text-cyan-400 shrink-0">
+              <Wrench className="h-4 w-4" />
+            </div>
+            <div>
+              <p className="text-sm font-medium text-foreground">
+                {t("enableDeepSeekResponsesReasoningRectifier")}
+              </p>
+              <p className="text-xs text-muted-foreground mt-0.5">
+                {t("enableDeepSeekResponsesReasoningRectifierDesc")}
+              </p>
+            </div>
+          </div>
+          <Switch
+            id="enable-deepseek-responses-reasoning-rectifier"
+            aria-label={t("enableDeepSeekResponsesReasoningRectifier")}
+            checked={enableDeepSeekResponsesReasoningRectifier}
+            onCheckedChange={(checked) => setEnableDeepSeekResponsesReasoningRectifier(checked)}
             disabled={isPending}
           />
         </div>

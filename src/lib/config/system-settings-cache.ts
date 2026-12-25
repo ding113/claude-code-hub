@@ -110,6 +110,7 @@ export const DEFAULT_SETTINGS: Pick<
   | "enableGeminiFunctionIdRectifier"
   | "enableBillingHeaderRectifier"
   | "enableResponseInputRectifier"
+  | "enableDeepSeekResponsesReasoningRectifier"
   | "allowNonConversationEndpointProviderFallback"
   | "fakeStreamingWhitelist"
   | "enableCodexSessionIdCompletion"
@@ -143,6 +144,7 @@ export const DEFAULT_SETTINGS: Pick<
   enableGeminiFunctionIdRectifier: true,
   enableBillingHeaderRectifier: true,
   enableResponseInputRectifier: true,
+  enableDeepSeekResponsesReasoningRectifier: true,
   // 安全敏感开关：冷缓存 / DB 读取失败时 fail-closed，避免意外重新开启跨供应商 raw fallback。
   allowNonConversationEndpointProviderFallback: false,
   // Fake streaming 在 DB 完全不可达时 fail-closed（空白名单 → 走原有直传路径），
@@ -265,6 +267,8 @@ async function refreshSystemSettings(now: number): Promise<SystemSettings> {
       enableGeminiFunctionIdRectifier: DEFAULT_SETTINGS.enableGeminiFunctionIdRectifier,
       enableBillingHeaderRectifier: DEFAULT_SETTINGS.enableBillingHeaderRectifier,
       enableResponseInputRectifier: DEFAULT_SETTINGS.enableResponseInputRectifier,
+      enableDeepSeekResponsesReasoningRectifier:
+        DEFAULT_SETTINGS.enableDeepSeekResponsesReasoningRectifier,
       allowNonConversationEndpointProviderFallback:
         DEFAULT_SETTINGS.allowNonConversationEndpointProviderFallback,
       fakeStreamingWhitelist: DEFAULT_SETTINGS.fakeStreamingWhitelist,
