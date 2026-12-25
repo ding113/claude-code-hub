@@ -1118,6 +1118,8 @@ export const UpdateSystemSettingsSchema = z
     enableBillingHeaderRectifier: z.boolean().optional(),
     // Response API input 整流器（可选）
     enableResponseInputRectifier: z.boolean().optional(),
+    // DeepSeek Responses reasoning 整流器（可选）
+    enableDeepSeekResponsesReasoningRectifier: z.boolean().optional(),
     // 非对话端点跨供应商 fallback（可选）
     allowNonConversationEndpointProviderFallback: z.boolean().optional(),
     // Fake 流式输出白名单（可选）。空数组表示显式禁用；缺省 → 使用默认四个图像生成模型。

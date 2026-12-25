@@ -12696,6 +12696,8 @@ export interface operations {
                         enableBillingHeaderRectifier: boolean;
                         /** @description Whether Responses API input rectifier is enabled. */
                         enableResponseInputRectifier: boolean;
+                        /** @description Whether the official DeepSeek Responses reasoning_text rectifier is enabled. */
+                        enableDeepSeekResponsesReasoningRectifier: boolean;
                         /** @description Whether non-conversation endpoints may fall back across providers. */
                         allowNonConversationEndpointProviderFallback: boolean;
                         /** @description Fake streaming model whitelist. */
@@ -12989,6 +12991,8 @@ export interface operations {
                     enableBillingHeaderRectifier?: boolean;
                     /** @description Whether Responses API input rectifier is enabled. */
                     enableResponseInputRectifier?: boolean;
+                    /** @description Whether the official DeepSeek Responses reasoning_text rectifier is enabled. */
+                    enableDeepSeekResponsesReasoningRectifier?: boolean;
                     /** @description Whether non-conversation endpoints may fall back across providers. */
                     allowNonConversationEndpointProviderFallback?: boolean;
                     /** @description Fake streaming model whitelist. */
@@ -13155,6 +13159,8 @@ export interface operations {
                         enableBillingHeaderRectifier: boolean;
                         /** @description Whether Responses API input rectifier is enabled. */
                         enableResponseInputRectifier: boolean;
+                        /** @description Whether the official DeepSeek Responses reasoning_text rectifier is enabled. */
+                        enableDeepSeekResponsesReasoningRectifier: boolean;
                         /** @description Whether non-conversation endpoints may fall back across providers. */
                         allowNonConversationEndpointProviderFallback: boolean;
                         /** @description Fake streaming model whitelist. */

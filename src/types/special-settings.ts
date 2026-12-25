@@ -26,6 +26,7 @@ export type SpecialSetting =
   | PricingResolutionSpecialSetting
   | CodexServiceTierResultSpecialSetting
   | ResponseInputRectifierSpecialSetting
+  | DeepSeekResponsesReasoningRectifierSpecialSetting
   | ThinkingSignatureModelDetectionSpecialSetting;
 
 export type SpecialSettingChangeValue = string | number | boolean | null;
@@ -348,6 +349,23 @@ export type ResponseInputRectifierSpecialSetting = {
   hit: boolean;
   action: "string_to_array" | "object_to_array" | "empty_string_to_empty_array" | "passthrough";
   originalType: "string" | "object" | "array" | "other";
+};
+
+/**
+ * DeepSeek Responses reasoning 整流器审计
+ *
+ * 记录官方 DeepSeek /responses 在 thinking 模式下，为工具调用步骤补齐或
+ * 前移非空 reasoning_text 的最小整流行为。
+ */
+export type DeepSeekResponsesReasoningRectifierSpecialSetting = {
+  type: "deepseek_responses_reasoning_rectifier";
+  scope: "request";
+  hit: boolean;
+  providerId: number | null;
+  providerName: string | null;
+  insertedReasoningItems: number;
+  movedReasoningItems: number;
+  paddedReasoningItems: number;
 };
 
 /**

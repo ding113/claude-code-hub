@@ -53,6 +53,7 @@ const baseSettings = {
   enableThinkingSignatureRectifier: true,
   enableBillingHeaderRectifier: true,
   enableResponseInputRectifier: true,
+  enableDeepSeekResponsesReasoningRectifier: true,
   enableThinkingBudgetRectifier: true,
   enableCodexSessionIdCompletion: true,
   enableClaudeMetadataUserIdInjection: true,
@@ -87,6 +88,7 @@ const baseSettings = {
   | "enableThinkingSignatureRectifier"
   | "enableBillingHeaderRectifier"
   | "enableResponseInputRectifier"
+  | "enableDeepSeekResponsesReasoningRectifier"
   | "enableThinkingBudgetRectifier"
   | "enableCodexSessionIdCompletion"
   | "enableClaudeMetadataUserIdInjection"

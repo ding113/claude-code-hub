@@ -8,6 +8,7 @@ import {
 import { parseHonoJsonBody } from "@/lib/api/v1/_shared/request-body";
 import { jsonResponse } from "@/lib/api/v1/_shared/response-helpers";
 import { SystemSettingsUpdateSchema } from "@/lib/api/v1/schemas/system-config";
+import { DEEPSEEK_RESPONSES_REASONING_RECTIFIER_MIGRATION_REQUIRED_ERROR_CODE } from "@/lib/validation/deepseek-responses-reasoning-settings";
 import { getDiscoveryValidationErrorCode } from "@/lib/validation/discovery-settings";
 import { getReplayCacheTtlValidationErrorCode } from "@/lib/validation/replay-settings";
 import { getLegacyHedgeMaxInFlightValidationErrorCode } from "@/lib/validation/schemas";
@@ -63,6 +64,9 @@ function actionError(c: Context, result: Extract<ActionResult<unknown>, { ok: fa
     instance: new URL(c.req.url).pathname,
     errorCode: result.errorCode ?? "system.action_failed",
     errorParams: result.errorParams,
-    detail: publicActionErrorDetail(status),
+    detail:
+      result.errorCode === DEEPSEEK_RESPONSES_REASONING_RECTIFIER_MIGRATION_REQUIRED_ERROR_CODE
+        ? "The DeepSeek Responses reasoning rectifier setting requires a database migration before it can be changed."
+        : publicActionErrorDetail(status),
   });
 }

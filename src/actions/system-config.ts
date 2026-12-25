@@ -16,6 +16,7 @@ import {
   invalidateAllStatisticsCaches,
 } from "@/lib/redis";
 import { resolveSystemTimezone } from "@/lib/utils/timezone";
+import { getDeepSeekResponsesReasoningRectifierMigrationErrorCode } from "@/lib/validation/deepseek-responses-reasoning-settings";
 import {
   DISCOVERY_WINDOW_INVALID_ERROR_CODE,
   getDiscoveryValidationErrorCode,
@@ -110,6 +111,7 @@ export async function saveSystemSettings(formData: {
   enableGeminiFunctionIdRectifier?: boolean;
   enableBillingHeaderRectifier?: boolean;
   enableResponseInputRectifier?: boolean;
+  enableDeepSeekResponsesReasoningRectifier?: boolean;
   allowNonConversationEndpointProviderFallback?: boolean;
   fakeStreamingWhitelist?: FakeStreamingWhitelistEntry[];
   streamGateMode?: StreamGateSettingMode;
@@ -202,6 +204,8 @@ export async function saveSystemSettings(formData: {
       enableGeminiFunctionIdRectifier: validated.enableGeminiFunctionIdRectifier,
       enableBillingHeaderRectifier: validated.enableBillingHeaderRectifier,
       enableResponseInputRectifier: validated.enableResponseInputRectifier,
+      enableDeepSeekResponsesReasoningRectifier:
+        validated.enableDeepSeekResponsesReasoningRectifier,
       allowNonConversationEndpointProviderFallback:
         validated.allowNonConversationEndpointProviderFallback,
       fakeStreamingWhitelist: validated.fakeStreamingWhitelist,
@@ -308,13 +312,17 @@ export async function saveSystemSettings(formData: {
   } catch (error) {
     logger.error("更新系统设置失败:", error);
     const validationErrorCode = systemSettingsValidationErrorCode(error);
-    const message = validationErrorCode
-      ? validationErrorCode === REPLAY_CACHE_TTL_INVALID_ERROR_CODE
-        ? "Replay cache TTL validation failed."
-        : "Discovery settings validation failed."
-      : error instanceof Error
-        ? error.message
-        : "更新系统设置失败";
+    const migrationErrorCode = getDeepSeekResponsesReasoningRectifierMigrationErrorCode(error);
+    const errorCode = migrationErrorCode ?? validationErrorCode;
+    const message = migrationErrorCode
+      ? "DeepSeek Responses reasoning rectifier requires a database migration."
+      : validationErrorCode
+        ? validationErrorCode === REPLAY_CACHE_TTL_INVALID_ERROR_CODE
+          ? "Replay cache TTL validation failed."
+          : "Discovery settings validation failed."
+        : error instanceof Error
+          ? error.message
+          : "更新系统设置失败";
     emitActionAudit({
       category: "system_settings",
       action: "system_settings.update",
@@ -327,7 +335,7 @@ export async function saveSystemSettings(formData: {
     return {
       ok: false,
       error: message,
-      ...(validationErrorCode ? { errorCode: validationErrorCode } : {}),
+      ...(errorCode ? { errorCode } : {}),
     };
   }
 }

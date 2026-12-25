@@ -41,6 +41,7 @@ const baseSettings = {
   enableThinkingBudgetRectifier: true,
   enableBillingHeaderRectifier: true,
   enableResponseInputRectifier: true,
+  enableDeepSeekResponsesReasoningRectifier: true,
   enableCodexSessionIdCompletion: true,
   enableClaudeMetadataUserIdInjection: true,
   enableResponseFixer: true,
@@ -75,6 +76,7 @@ const baseSettings = {
   | "enableThinkingBudgetRectifier"
   | "enableBillingHeaderRectifier"
   | "enableResponseInputRectifier"
+  | "enableDeepSeekResponsesReasoningRectifier"
   | "enableCodexSessionIdCompletion"
   | "enableClaudeMetadataUserIdInjection"
   | "enableResponseFixer"

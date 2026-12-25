@@ -299,9 +299,11 @@ describe("SystemSettings：数据库缺列时的保存兜底", () => {
     vi.setSystemTime(now);
 
     // 第一次 select(fullSelection) 因新列缺失而抛 42703；
-    // The memory admission and legacy hedge columns are the newest rungs, so they are stripped before replay columns.
+    // The DeepSeek rectifier, memory admission and legacy hedge columns are the newest rungs,
+    // so they are stripped before replay columns.
     const selectMock = vi
       .fn()
+      .mockReturnValueOnce(createRejectedThenableQuery({ code: "42703" }))
       .mockReturnValueOnce(createRejectedThenableQuery({ code: "42703" }))
       .mockReturnValueOnce(createRejectedThenableQuery({ code: "42703" }))
       .mockReturnValueOnce(createRejectedThenableQuery({ code: "42703" }))
@@ -338,14 +340,16 @@ describe("SystemSettings：数据库缺列时的保存兜底", () => {
     const result = await getSystemSettings();
 
     // 降级读取成功（未抛错），缺失列由 transformer 落默认值。
-    expect(selectMock).toHaveBeenCalledTimes(5);
+    expect(selectMock).toHaveBeenCalledTimes(6);
     expect(result.siteTitle).toBe("CC Hub");
     expect(result.enableHttp2).toBe(true);
     expect(result.affinityIgnoreClientSessionId).toBe(true);
     expect(result.streamGateMode).toBe("enforce");
     expect(result.enableMemoryAdmission).toBe(false);
+    expect(result.enableDeepSeekResponsesReasoningRectifier).toBe(true);
 
-    const successfulSelection = selectMock.mock.calls[4]?.[0] as Record<string, unknown>;
+    const successfulSelection = selectMock.mock.calls[5]?.[0] as Record<string, unknown>;
+    expect(successfulSelection).not.toHaveProperty("enableDeepSeekResponsesReasoningRectifier");
     expect(successfulSelection).not.toHaveProperty("enableMemoryAdmission");
     expect(successfulSelection).not.toHaveProperty("legacyHedgeMaxInFlight");
     expect(successfulSelection).not.toHaveProperty("replayCacheTtlMinutes");
@@ -508,6 +512,7 @@ describe("SystemSettings：数据库缺列时的保存兜底", () => {
     const result = await updateSystemSettings({
       siteTitle: "Updated Title",
       codexPriorityBillingSource: "actual",
+      enableDeepSeekResponsesReasoningRectifier: true,
     });
 
     expect(result.siteTitle).toBe("Updated Title");
@@ -658,6 +663,269 @@ describe("SystemSettings：数据库缺列时的保存兜底", () => {
     expect(result.codexPriorityBillingSource).toBe("actual");
     expect(result.enableHighConcurrencyMode).toBe(false);
     expect(updateMock).toHaveBeenCalledTimes(2);
+
+    vi.useRealTimers();
+  });
+
+  test("getSystemSettings 在仅缺 rectifier 与 passThrough 列时走 passThrough 世代并保留已有设置", async () => {
+    vi.resetModules();
+
+    const now = new Date("2026-01-04T00:00:00.000Z");
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+
+    const selections: string[][] = [];
+    const selectMock = vi.fn((selection: Record<string, unknown>) => {
+      selections.push(Object.keys(selection));
+      if (
+        "enableDeepSeekResponsesReasoningRectifier" in selection ||
+        "passThroughUpstreamErrorMessage" in selection
+      ) {
+        return createRejectedThenableQuery({ code: "42703" });
+      }
+      return createThenableQuery([
+        {
+          id: 1,
+          siteTitle: "Era Hub",
+          allowGlobalUsageView: false,
+          currencyDisplay: "USD",
+          billingModelSource: "original",
+          enableHighConcurrencyMode: true,
+          ipGeoLookupEnabled: false,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ]);
+    });
+
+    vi.doMock("@/drizzle/db", () => ({
+      db: {
+        select: selectMock,
+        update: vi.fn(() => createThenableQuery([])),
+        insert: vi.fn(() => createThenableQuery([])),
+        execute: vi.fn(async () => ({ count: 0 })),
+      },
+    }));
+
+    const { getSystemSettings } = await import("@/repository/system-config");
+
+    const result = await getSystemSettings();
+
+    const successfulSelection = selections[selections.length - 1] ?? [];
+    expect(successfulSelection).not.toContain("enableDeepSeekResponsesReasoningRectifier");
+    expect(successfulSelection).not.toContain("passThroughUpstreamErrorMessage");
+    expect(result.siteTitle).toBe("Era Hub");
+    expect(result.enableHighConcurrencyMode).toBe(true);
+    expect(result.enableDeepSeekResponsesReasoningRectifier).toBe(true);
+
+    vi.useRealTimers();
+  });
+
+  test("updateSystemSettings 缺少 rectifier 列且显式关闭开关时应返回迁移错误并避免写入其他字段", async () => {
+    vi.resetModules();
+
+    const now = new Date("2026-01-04T00:00:00.000Z");
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+
+    const selectMock = vi.fn(() =>
+      createThenableQuery([
+        {
+          id: 1,
+          siteTitle: "CC Hub",
+          allowGlobalUsageView: false,
+          currencyDisplay: "USD",
+          billingModelSource: "original",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ])
+    );
+
+    const rejectedUpdateQuery = createThenableQuery([] as unknown[]);
+    rejectedUpdateQuery.returning = vi.fn(() => Promise.reject({ code: "42703" }));
+    const downgradedUpdateQuery = createThenableQuery([
+      {
+        id: 1,
+        siteTitle: "Updated Title",
+        allowGlobalUsageView: false,
+        currencyDisplay: "USD",
+        billingModelSource: "original",
+        createdAt: now,
+        updatedAt: now,
+      },
+    ]);
+    const updateMock = vi
+      .fn()
+      .mockReturnValueOnce(rejectedUpdateQuery)
+      .mockReturnValueOnce(downgradedUpdateQuery);
+
+    vi.doMock("@/drizzle/db", () => ({
+      db: {
+        select: selectMock,
+        update: updateMock,
+        insert: vi.fn(() => createThenableQuery([])),
+        execute: vi.fn(async () => []),
+      },
+    }));
+
+    const { updateSystemSettings } = await import("@/repository/system-config");
+
+    await expect(
+      updateSystemSettings({
+        siteTitle: "Updated Title",
+        enableDeepSeekResponsesReasoningRectifier: false,
+      })
+    ).rejects.toMatchObject({
+      errorCode: "DEEPSEEK_RESPONSES_REASONING_RECTIFIER_MIGRATION_REQUIRED",
+    });
+
+    expect(updateMock).not.toHaveBeenCalled();
+
+    vi.useRealTimers();
+  });
+
+  test("systemSettingsColumnExists 应按 search_path 解析的表关系查询 pg_attribute", async () => {
+    vi.resetModules();
+
+    const now = new Date("2026-01-04T00:00:00.000Z");
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+
+    const selectMock = vi.fn(() =>
+      createThenableQuery([
+        {
+          id: 1,
+          siteTitle: "CC Hub",
+          allowGlobalUsageView: false,
+          currencyDisplay: "USD",
+          billingModelSource: "original",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ])
+    );
+
+    const executedSql: string[] = [];
+    const executeMock = vi.fn(async (statement: unknown) => {
+      const chunks = (statement as { queryChunks?: unknown[] })?.queryChunks ?? [];
+      executedSql.push(
+        chunks
+          .map((chunk) => {
+            const value = (chunk as { value?: unknown })?.value;
+            return Array.isArray(value) ? value.join("") : String(chunk);
+          })
+          .join("")
+      );
+      return [];
+    });
+
+    vi.doMock("@/drizzle/db", () => ({
+      db: {
+        select: selectMock,
+        update: vi.fn(),
+        insert: vi.fn(() => createThenableQuery([])),
+        execute: executeMock,
+      },
+    }));
+
+    const { updateSystemSettings } = await import("@/repository/system-config");
+
+    await expect(
+      updateSystemSettings({ enableDeepSeekResponsesReasoningRectifier: false })
+    ).rejects.toMatchObject({
+      errorCode: "DEEPSEEK_RESPONSES_REASONING_RECTIFIER_MIGRATION_REQUIRED",
+    });
+
+    expect(executeMock).toHaveBeenCalledTimes(1);
+    expect(executedSql[0]).toContain("pg_catalog.pg_attribute");
+    expect(executedSql[0]).toContain("to_regclass('system_settings')");
+    expect(executedSql[0]).not.toContain("current_schema()");
+
+    vi.useRealTimers();
+  });
+
+  test("缺早列触发降级时，显式关闭 rectifier 应在执行降级 UPDATE 前拒绝且不提交部分字段", async () => {
+    vi.resetModules();
+
+    const now = new Date("2026-01-04T00:00:00.000Z");
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+
+    const selectMock = vi.fn(() =>
+      createThenableQuery([
+        {
+          id: 1,
+          siteTitle: "CC Hub",
+          allowGlobalUsageView: false,
+          currencyDisplay: "USD",
+          billingModelSource: "original",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ])
+    );
+
+    const executeMock = vi.fn(async (statement: unknown) => {
+      const chunks = (statement as { queryChunks?: unknown[] })?.queryChunks ?? [];
+      const text = chunks
+        .map((chunk) => {
+          const value = (chunk as { value?: unknown })?.value;
+          return Array.isArray(value) ? value.join("") : String(chunk);
+        })
+        .join("");
+      if (text.includes("pg_catalog.pg_attribute")) {
+        // 模拟 rectifier 列存在，但同批另一个较早的新列缺失导致完整 UPDATE 报 42703
+        return [{ "?column?": 1 }];
+      }
+      return [];
+    });
+
+    const rejectedUpdateQuery = createThenableQuery([] as unknown[]);
+    rejectedUpdateQuery.returning = vi.fn(() => Promise.reject({ code: "42703" }));
+    const degradedUpdateQuery = createThenableQuery([
+      {
+        id: 1,
+        siteTitle: "Partial Title",
+        allowGlobalUsageView: false,
+        currencyDisplay: "USD",
+        billingModelSource: "original",
+        createdAt: now,
+        updatedAt: now,
+      },
+    ]);
+    const updateMock = vi
+      .fn()
+      .mockReturnValueOnce(rejectedUpdateQuery)
+      .mockReturnValueOnce(degradedUpdateQuery);
+
+    const transactionMock = vi.fn();
+
+    vi.doMock("@/drizzle/db", () => ({
+      db: {
+        select: selectMock,
+        update: updateMock,
+        insert: vi.fn(() => createThenableQuery([])),
+        execute: executeMock,
+        transaction: transactionMock,
+      },
+    }));
+
+    const { updateSystemSettings } = await import("@/repository/system-config");
+
+    await expect(
+      updateSystemSettings({
+        siteTitle: "Partial Title",
+        enableDeepSeekResponsesReasoningRectifier: false,
+      })
+    ).rejects.toMatchObject({
+      errorCode: "DEEPSEEK_RESPONSES_REASONING_RECTIFIER_MIGRATION_REQUIRED",
+    });
+
+    // 仅尝试过一次完整 UPDATE（42703 未落库），在降级剥离 rectifier 列之前即拒绝，
+    // 既未提交部分字段，也未在默认路径开启可能与单连接池死锁的外层事务。
+    expect(updateMock).toHaveBeenCalledTimes(1);
+    expect(transactionMock).not.toHaveBeenCalled();
 
     vi.useRealTimers();
   });

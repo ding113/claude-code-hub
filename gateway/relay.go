@@ -178,6 +178,7 @@ func (rs *relays) attach(resp *http.Response) error {
 	resp.Body = reader
 	resp.ContentLength = -1
 	resp.Header.Del("Content-Length")
+	resp.Header.Del("Content-Encoding")
 	return nil
 }
 

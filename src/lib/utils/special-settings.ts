@@ -165,6 +165,15 @@ function buildSettingKey(setting: SpecialSetting): string {
       ]);
     case "response_input_rectifier":
       return JSON.stringify([setting.type, setting.hit, setting.action, setting.originalType]);
+    case "deepseek_responses_reasoning_rectifier":
+      return JSON.stringify([
+        setting.type,
+        setting.hit,
+        setting.providerId ?? null,
+        setting.insertedReasoningItems,
+        setting.movedReasoningItems,
+        setting.paddedReasoningItems,
+      ]);
     case "thinking_signature_model_detection":
       return JSON.stringify([
         setting.type,

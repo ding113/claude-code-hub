@@ -76,6 +76,9 @@
     "enableBillingHeaderRectifierDesc": "Проактивно удаляет текстовые блоки x-anthropic-billing-header, добавленные клиентом Claude Code в системный промпт, предотвращая ошибки 400 от Amazon Bedrock и других не-Anthropic провайдеров (включено по умолчанию).",
     "enableResponseInputRectifier": "Включить исправление Response Input",
     "enableResponseInputRectifierDesc": "Автоматически нормализует не-массивные input (строковые сокращения или одиночные объекты сообщений с role/type) в запросах /v1/responses в стандартный формат массива перед обработкой (включено по умолчанию).",
+    "enableDeepSeekResponsesReasoningRectifier": "Включить исправление reasoning для DeepSeek Responses",
+    "enableDeepSeekResponsesReasoningRectifierDesc": "Для официальных запросов DeepSeek /responses в режиме thinking автоматически добавляет или переносит непустой текстовый reasoning_text к шагам вызова инструментов, если история воспроизведения его не содержит, предотвращая ошибки 400 (включено по умолчанию).",
+    "deepSeekResponsesReasoningRectifierMigrationRequired": "Чтобы изменить этот параметр, необходимо сначала выполнить миграцию базы данных. Выполните миграцию и повторите попытку.",
     "allowNonConversationEndpointProviderFallback": "Разрешить cross-provider fallback для не-диалоговых endpoint",
     "allowNonConversationEndpointProviderFallbackDesc": "Управляет тем, могут ли /v1/messages/count_tokens и /v1/responses/compact при ошибке текущего провайдера использовать существующую decision chain для переключения на совместимый провайдер. По умолчанию включено и сохраняет raw passthrough и non-billing семантику.",
     "fakeStreaming": {

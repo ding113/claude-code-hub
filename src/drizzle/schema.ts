@@ -1010,6 +1010,14 @@ export const systemSettings = pgTable('system_settings', {
     .notNull()
     .default(true),
 
+  // DeepSeek Responses reasoning 整流器（默认开启）
+  // 开启后：针对官方 DeepSeek /responses 的 thinking 请求，为工具调用步骤补齐或前移非空 reasoning_text
+  enableDeepSeekResponsesReasoningRectifier: boolean(
+    'enable_deepseek_responses_reasoning_rectifier'
+  )
+    .notNull()
+    .default(true),
+
   // 非对话端点跨供应商 fallback（默认开启）
   // 当前仅允许 /v1/messages/count_tokens 与 /v1/responses/compact 复用决策链跨供应商切换
   allowNonConversationEndpointProviderFallback: boolean(

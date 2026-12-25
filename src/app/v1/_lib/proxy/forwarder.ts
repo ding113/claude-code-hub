@@ -97,6 +97,15 @@ import {
 } from "./client-abort-metering";
 import { deriveClientSafeUpstreamErrorMessage } from "./client-error-message";
 import { combineAbortSignals } from "./combine-abort-signals";
+import {
+  type DeepSeekResponsesReasoningRectifierResult,
+  type DeepSeekResponsesReasoningRectifierTrigger,
+  detectDeepSeekResponsesReasoningRectifierTrigger,
+  isOfficialDeepSeekResponsesBaseUrl,
+  rectifyDeepSeekResponsesReasoning,
+  rectifyDeepSeekResponsesReasoningBody,
+  shouldRectifyDeepSeekResponsesReasoning,
+} from "./deepseek-responses-reasoning-rectifier";
 import { acquireDetachedStreamLease } from "./detached-stream-budget";
 import { type DiscoveryAction, DiscoveryCoordinator } from "./discovery-coordinator";
 import { startDiscoveryLeaseHeartbeat } from "./discovery-lease-heartbeat";
@@ -701,13 +710,15 @@ type ReactiveRectifierRetryState = {
   thinkingBudgetRetried: boolean;
   thinkingEffortConflictRetried: boolean;
   geminiFunctionIdRetried: boolean;
+  deepSeekResponsesReasoningRetried: boolean;
 };
 
 type ReactiveRectifierType =
   | "thinking_signature_rectifier"
   | "thinking_budget_rectifier"
   | "thinking_effort_conflict_rectifier"
-  | "gemini_function_id_rectifier";
+  | "gemini_function_id_rectifier"
+  | "deepseek_responses_reasoning_rectifier";
 
 type ReactiveRectifierResult =
   | { expansionError: Error; aborted: boolean }
@@ -1442,6 +1453,32 @@ const geminiFunctionIdRectifierDescriptor: ReactiveRectifierDescriptor<
   }),
 };
 
+const deepSeekResponsesReasoningRectifierDescriptor: ReactiveRectifierDescriptor<
+  DeepSeekResponsesReasoningRectifierTrigger,
+  DeepSeekResponsesReasoningRectifierResult
+> = {
+  type: "deepseek_responses_reasoning_rectifier",
+  displayName: "DeepSeek Responses reasoning rectifier",
+  detect: detectDeepSeekResponsesReasoningRectifierTrigger,
+  isEnabled: (settings) => settings.enableDeepSeekResponsesReasoningRectifier ?? true,
+  hasRetried: (state) => state.deepSeekResponsesReasoningRetried,
+  markRetried: (state) => {
+    state.deepSeekResponsesReasoningRetried = true;
+  },
+  // The upstream trigger confirms thinking mode even if a final filter changed the effort.
+  rectify: rectifyDeepSeekResponsesReasoningBody,
+  buildAuditSetting: (rectified, context) => ({
+    type: "deepseek_responses_reasoning_rectifier",
+    scope: "request",
+    hit: rectified.applied,
+    providerId: context.provider.id,
+    providerName: context.provider.name,
+    insertedReasoningItems: rectified.insertedReasoningItems,
+    movedReasoningItems: rectified.movedReasoningItems,
+    paddedReasoningItems: rectified.paddedReasoningItems,
+  }),
+};
+
 // 注册表顺序即检测优先级：effort 冲突的错误文案更具体（reasoning_effort/output_config），
 // 必须先于签名整流器检测，避免被签名整流器的通用 invalid request 兜底吞掉。
 const REACTIVE_ANTHROPIC_RECTIFIERS: readonly ReactiveRectifierDescriptor[] = [
@@ -1454,8 +1491,16 @@ const REACTIVE_GEMINI_RECTIFIERS: readonly ReactiveRectifierDescriptor[] = [
   geminiFunctionIdRectifierDescriptor,
 ];
 
+const REACTIVE_DEEPSEEK_RESPONSES_RECTIFIERS: readonly ReactiveRectifierDescriptor[] = [
+  deepSeekResponsesReasoningRectifierDescriptor,
+];
+
 function getReactiveRectifierDisplayName(rectifierType: ReactiveRectifierType): string {
-  for (const descriptor of [...REACTIVE_ANTHROPIC_RECTIFIERS, ...REACTIVE_GEMINI_RECTIFIERS]) {
+  for (const descriptor of [
+    ...REACTIVE_ANTHROPIC_RECTIFIERS,
+    ...REACTIVE_GEMINI_RECTIFIERS,
+    ...REACTIVE_DEEPSEEK_RESPONSES_RECTIFIERS,
+  ]) {
     if (descriptor.type === rectifierType) {
       return descriptor.displayName;
     }
@@ -1463,9 +1508,22 @@ function getReactiveRectifierDisplayName(rectifierType: ReactiveRectifierType): 
   return rectifierType;
 }
 
+function isRealUpstreamHttp400(error: Error): boolean {
+  return (
+    error instanceof ProxyError &&
+    error.statusCode === 400 &&
+    error.upstreamError?.statusCodeInferred !== true &&
+    error.upstreamError?.isSyntheticFake200 !== true
+  );
+}
+
 async function tryApplyReactiveRectifier(params: {
   error: Error;
   provider: Provider;
+  /** 本次尝试实际使用的上游 base URL（endpoint 覆写时与 provider.url 不同） */
+  baseUrl?: string;
+  /** hedge/discovery attempt 的取消信号，用于可取消的 body 展开 */
+  attemptAbortSignal?: AbortSignal;
   requestSession: ProxySession;
   persistSession: ProxySession;
   errorMessage: string;
@@ -1494,11 +1552,19 @@ async function tryApplyReactiveRectifier(params: {
   const isGeminiProvider =
     provider.providerType === "gemini" || provider.providerType === "gemini-cli";
 
+  const isOfficialDeepSeekCodexResponsesRequest =
+    provider.providerType === "codex" &&
+    normalizeEndpointPath(requestSession.requestUrl.pathname) === V1_ENDPOINT_PATHS.RESPONSES &&
+    isOfficialDeepSeekResponsesBaseUrl(params.baseUrl ?? provider.url) &&
+    isRealUpstreamHttp400(params.error);
+
   const registry = isAnthropicProvider
     ? REACTIVE_ANTHROPIC_RECTIFIERS
     : isGeminiProvider
       ? REACTIVE_GEMINI_RECTIFIERS
-      : null;
+      : isOfficialDeepSeekCodexResponsesRequest
+        ? REACTIVE_DEEPSEEK_RESPONSES_RECTIFIERS
+        : null;
 
   if (!registry) {
     return { matched: false };
@@ -1527,11 +1593,17 @@ async function tryApplyReactiveRectifier(params: {
     }
 
     if (requestSession.request.coreBody) {
+      const expansionSignals = [requestSession.clientAbortSignal, params.attemptAbortSignal].filter(
+        (signal): signal is AbortSignal => Boolean(signal)
+      );
+      const combinedSignal =
+        expansionSignals.length > 1 ? combineAbortSignals(expansionSignals) : null;
       try {
-        await expandBody(requestSession.request, requestSession.clientAbortSignal);
+        await expandBody(requestSession.request, combinedSignal?.signal ?? expansionSignals[0]);
       } catch (cause) {
         const aborted =
           requestSession.clientAbortSignal?.aborted === true ||
+          params.attemptAbortSignal?.aborted === true ||
           (cause instanceof Error && isClientAbortError(cause));
         return {
           aborted,
@@ -1541,6 +1613,8 @@ async function tryApplyReactiveRectifier(params: {
               ? cause
               : new Error("Request body expansion failed", { cause }),
         };
+      } finally {
+        combinedSignal?.cleanup();
       }
     }
     const requestDetailsBeforeRectify = buildRequestDetails(requestSession);
@@ -1877,6 +1951,7 @@ export class ProxyForwarder {
         thinkingBudgetRetried: false,
         thinkingEffortConflictRetried: false,
         geminiFunctionIdRetried: false,
+        deepSeekResponsesReasoningRetried: false,
       };
 
       const requestPath = session.requestUrl.pathname;
@@ -2791,6 +2866,7 @@ export class ProxyForwarder {
           const reactiveRectifierResult = await tryApplyReactiveRectifier({
             error: lastError,
             provider: currentProvider,
+            baseUrl: activeEndpoint.baseUrl,
             requestSession: session,
             persistSession: session,
             errorMessage,
@@ -3435,7 +3511,8 @@ export class ProxyForwarder {
     externalAbortSignal?: AbortSignal,
     onUpstreamDispatch?: () => void,
     _onLocalAdmissionWait?: (waiting: boolean) => void,
-    onRequestPrepared?: (isStreaming: boolean) => Promise<void>
+    onRequestPrepared?: (isStreaming: boolean) => Promise<void>,
+    auditSession?: ProxySession
   ): Promise<Response> {
     if (!provider) {
       throw new Error("Provider is required");
@@ -3944,6 +4021,43 @@ export class ProxyForwarder {
           if (!ProxyForwarder.getEndpointPolicy(session).bypassRequestFilters) {
             const { requestFilterEngine } = await import("@/lib/request-filter-engine");
             await requestFilterEngine.applyFinal(session, messageToSend, processedHeaders);
+          }
+
+          // Large projected bodies are left in place for reactive retry after the
+          // upstream reasoning_text 400, avoiding a local memory-admission wait before
+          // dispatch. Materialized requests are repaired proactively on the final copy.
+          if (
+            !session.request.coreBody &&
+            shouldRectifyDeepSeekResponsesReasoning({
+              providerType: provider.providerType,
+              pathname: requestPath,
+              baseUrl: effectiveBaseUrl,
+              message: messageToSend,
+            }) &&
+            ((await getCachedSystemSettings()).enableDeepSeekResponsesReasoningRectifier ?? true)
+          ) {
+            const deepSeekReasoningRectified = rectifyDeepSeekResponsesReasoning(messageToSend);
+            if (deepSeekReasoningRectified.applied) {
+              const auditTarget = auditSession ?? session;
+              addSpecialSettingForPersistence(session, auditTarget, {
+                type: "deepseek_responses_reasoning_rectifier",
+                scope: "request",
+                hit: true,
+                providerId: provider.id,
+                providerName: provider.name,
+                insertedReasoningItems: deepSeekReasoningRectified.insertedReasoningItems,
+                movedReasoningItems: deepSeekReasoningRectified.movedReasoningItems,
+                paddedReasoningItems: deepSeekReasoningRectified.paddedReasoningItems,
+              });
+              await persistSpecialSettings(auditTarget);
+              logger.info("ProxyForwarder: DeepSeek Responses reasoning rectifier applied", {
+                providerId: provider.id,
+                providerName: provider.name,
+                insertedReasoningItems: deepSeekReasoningRectified.insertedReasoningItems,
+                movedReasoningItems: deepSeekReasoningRectified.movedReasoningItems,
+                paddedReasoningItems: deepSeekReasoningRectified.paddedReasoningItems,
+              });
+            }
           }
 
           if (requestPath === "/v1/images/generations") {
@@ -5601,7 +5715,9 @@ export class ProxyForwarder {
             admissionWaiters.delete(attempt);
             resumeAttemptThreshold(attempt);
           }
-        }
+        },
+        undefined,
+        session
       )
         .then(async (response) => {
           if (settled || winnerCommitted || attempt.settled) {
@@ -5921,6 +6037,8 @@ export class ProxyForwarder {
       const reactiveRectifierResult = await tryApplyReactiveRectifier({
         error,
         provider: attempt.provider,
+        baseUrl: attempt.baseUrl,
+        attemptAbortSignal: admissionControllers.get(attempt)?.signal,
         requestSession: attempt.session,
         persistSession: session,
         errorMessage,
@@ -5937,6 +6055,7 @@ export class ProxyForwarder {
         return;
       }
       if (reactiveRectifierResult.matched) {
+        if (settled || winnerCommitted || attempt.settled) return;
         if (!reactiveRectifierResult.applied) {
           if (reactiveRectifierResult.reason === "not_applicable") {
             logger.info(
@@ -6395,6 +6514,7 @@ export class ProxyForwarder {
           thinkingBudgetRetried: false,
           thinkingEffortConflictRetried: false,
           geminiFunctionIdRetried: false,
+          deepSeekResponsesReasoningRetried: false,
         },
         settled: false,
         thresholdTriggered: false,
@@ -7642,6 +7762,7 @@ export class ProxyForwarder {
           thinkingBudgetRetried: false,
           thinkingEffortConflictRetried: false,
           geminiFunctionIdRetried: false,
+          deepSeekResponsesReasoningRetried: false,
         },
         settled: false,
         thresholdTriggered: false,
@@ -7747,7 +7868,9 @@ export class ProxyForwarder {
           attempt.dispatched = true;
           session.lastDispatchedCodexAudit = attempt.session.codexAttempt?.audit;
         },
-        onLocalAdmissionWait
+        onLocalAdmissionWait,
+        undefined,
+        session
       )
         .then(async (response) => {
           const runtime = attempt.session as ProxySessionWithAttemptRuntime;
@@ -7893,23 +8016,26 @@ export class ProxyForwarder {
           if (stickyWaveForFallback) stickyWaveForFallback.slots = concurrency;
           if (attempt.dispatched)
             session.lastFailedCodexAudit = attempt.session.codexAttempt?.audit ?? null;
-          lastError = error instanceof Error ? error : new Error(String(error));
-          lastErrorCategory = await categorizeErrorAsync(lastError);
-          const errorMessage =
-            lastError instanceof ProxyError
-              ? lastError.getDetailedErrorMessage()
-              : lastError.message;
+          const attemptError = error instanceof Error ? error : new Error(String(error));
+          const attemptErrorMessage =
+            attemptError instanceof ProxyError
+              ? attemptError.getDetailedErrorMessage()
+              : attemptError.message;
+          let attemptErrorCategory = await categorizeErrorAsync(attemptError);
+          lastError = attemptError;
+          lastErrorCategory = attemptErrorCategory;
 
           if (attempt.endpointAudit.endpointId != null) {
-            const isTimeoutError = lastError instanceof ProxyError && lastError.statusCode === 524;
-            if (isTimeoutError || lastErrorCategory === ErrorCategory.SYSTEM_ERROR) {
-              await recordEndpointFailure(attempt.endpointAudit.endpointId, lastError).catch(
+            const isTimeoutError =
+              attemptError instanceof ProxyError && attemptError.statusCode === 524;
+            if (isTimeoutError || attemptErrorCategory === ErrorCategory.SYSTEM_ERROR) {
+              await recordEndpointFailure(attempt.endpointAudit.endpointId, attemptError).catch(
                 () => undefined
               );
             }
           }
 
-          if (lastErrorCategory === ErrorCategory.CLIENT_ABORT) {
+          if (attemptErrorCategory === ErrorCategory.CLIENT_ABORT) {
             attempt.pending = false;
             coordinator.cancelRequest();
             session.addProviderToChain(provider, {
@@ -7922,21 +8048,21 @@ export class ProxyForwarder {
             });
             cleanupAttempt(attempt, "client_abort");
             await settleFailure(
-              lastError instanceof ProxyError
-                ? lastError
+              attemptError instanceof ProxyError
+                ? attemptError
                 : new ProxyError("Request aborted by client", 499, undefined, true),
               { preserveBinding: true, cancellationKind: "client_abort" }
             );
             return;
           }
 
-          if (lastErrorCategory === ErrorCategory.LOCAL_OVERLOAD) {
-            if (isLocalCapacityError(lastError)) {
+          if (attemptErrorCategory === ErrorCategory.LOCAL_OVERLOAD) {
+            if (isLocalCapacityError(attemptError)) {
               cleanupAttempt(attempt, null, { statusCode: 429, reason: "local_overload" });
-              await settleFailure(lastError, { preserveBinding: true });
+              await settleFailure(attemptError, { preserveBinding: true });
               return;
             }
-            const admission = findDbPoolAdmissionError(lastError);
+            const admission = findDbPoolAdmissionError(attemptError);
             const safeAdmissionMessage = admission?.message ?? "Database pool admission exceeded";
             session.addProviderToChain(provider, {
               ...attempt.endpointAudit,
@@ -7956,10 +8082,10 @@ export class ProxyForwarder {
               },
             });
             cleanupAttempt(attempt, null, {
-              statusCode: lastError instanceof ProxyError ? lastError.statusCode : 503,
+              statusCode: attemptError instanceof ProxyError ? attemptError.statusCode : 503,
               reason: "local_overload",
             });
-            await settleFailure(lastError, { preserveBinding: true });
+            await settleFailure(attemptError, { preserveBinding: true });
             return;
           }
           // A failure can race the async selection/endpoint setup of the wave
@@ -7974,11 +8100,15 @@ export class ProxyForwarder {
           // request session, so retry the same attempt session rather than
           // creating a fresh unrectified shadow from the parent session.
           const rectifier = await tryApplyReactiveRectifier({
-            error: lastError,
+            // Keep this attempt's captured error for HTTP-status/detection guards;
+            // shared lastError may be overwritten by another attempt while waiting.
+            error: attemptError,
             provider,
+            baseUrl: attempt.baseUrl,
+            attemptAbortSignal: attempt.controller.signal,
             requestSession: attempt.session,
             persistSession: session,
-            errorMessage,
+            errorMessage: attemptErrorMessage,
             attemptNumber: attempt.requestAttemptCount,
             retryAttemptNumber: attempt.requestAttemptCount + 1,
             retryState: attempt.reactiveRectifierRetryState,
@@ -8003,7 +8133,31 @@ export class ProxyForwarder {
             }
             return;
           }
-          if (rectifier.matched && rectifier.applied) {
+          if (rectifier.matched && !rectifier.applied) {
+            if (rectifier.reason === "not_applicable") {
+              logger.info(
+                `ProxyForwarder: ${getReactiveRectifierDisplayName(
+                  rectifier.rectifierType
+                )} not applicable in discovery, skipping retry`,
+                {
+                  providerId: provider.id,
+                  providerName: provider.name,
+                  trigger: rectifier.trigger,
+                  attemptNumber: attempt.requestAttemptCount,
+                }
+              );
+            }
+            const isRealUpstreamHttp5xx =
+              attemptError instanceof ProxyError &&
+              attemptError.statusCode >= 500 &&
+              attemptError.upstreamError?.statusCodeInferred !== true &&
+              attemptError.upstreamError?.isSyntheticFake200 !== true;
+            if (!isRealUpstreamHttp5xx) {
+              attemptErrorCategory = ErrorCategory.NON_RETRYABLE_CLIENT_ERROR;
+              lastError = attemptError;
+              lastErrorCategory = attemptErrorCategory;
+            }
+          } else if (rectifier.matched && rectifier.applied) {
             const reservationEpoch = coordinator.epochs;
             const retrySetupReservation: DiscoveryRetrySetupReservation = {
               purpose: "rectifier_retry",
@@ -8028,7 +8182,7 @@ export class ProxyForwarder {
             }
             attempt.pending = false;
             cleanupAttempt(attempt, null, {
-              statusCode: lastError instanceof ProxyError ? lastError.statusCode : undefined,
+              statusCode: attemptError instanceof ProxyError ? attemptError.statusCode : undefined,
               reason: "rectifier_retry",
             });
             session.addProviderToChain(provider, {
@@ -8036,8 +8190,8 @@ export class ProxyForwarder {
                 provider,
                 attempt.endpointAudit,
                 attempt.sequence,
-                lastError,
-                errorMessage,
+                attemptError,
+                attemptErrorMessage,
                 rectifier.requestDetailsBeforeRectify,
                 rawCrossProviderFallbackEnabled
               ),
@@ -8126,6 +8280,12 @@ export class ProxyForwarder {
             return;
           }
 
+          const matchedRuleDetails =
+            attemptErrorCategory === ErrorCategory.NON_RETRYABLE_CLIENT_ERROR
+              ? buildMatchedRuleDetails(await getErrorDetectionResultAsync(attemptError))
+              : undefined;
+          if (committed || settled || !attempt.pending) return;
+
           const failedStickyProbe =
             stickyProbeActive && attempt.kind === "normal" && provider.id === initialProvider.id;
           const failedReservedStickyFallback =
@@ -8137,34 +8297,34 @@ export class ProxyForwarder {
               : coordinator.markFailed(id);
           if (failedStickyProbe || failedReservedStickyFallback) coordinator.removeAttempt(id);
           const failedChainEntry =
-            lastErrorCategory === ErrorCategory.NON_RETRYABLE_CLIENT_ERROR
+            attemptErrorCategory === ErrorCategory.NON_RETRYABLE_CLIENT_ERROR
               ? buildClientErrorChainEntry(
                   provider,
                   attempt.endpointAudit,
                   attempt.sequence,
-                  lastError,
-                  errorMessage,
+                  attemptError,
+                  attemptErrorMessage,
                   buildRequestDetails(session),
-                  buildMatchedRuleDetails(await getErrorDetectionResultAsync(lastError)),
+                  matchedRuleDetails,
                   rawCrossProviderFallbackEnabled
                 )
               : buildRetryFailedChainEntry(
                   provider,
                   attempt.endpointAudit,
                   attempt.sequence,
-                  lastError,
-                  errorMessage,
+                  attemptError,
+                  attemptErrorMessage,
                   buildRequestDetails(session),
                   rawCrossProviderFallbackEnabled
                 );
           session.addProviderToChain(provider, {
             ...failedChainEntry,
             reason:
-              lastErrorCategory === ErrorCategory.NON_RETRYABLE_CLIENT_ERROR
+              attemptErrorCategory === ErrorCategory.NON_RETRYABLE_CLIENT_ERROR
                 ? "client_error_non_retryable"
-                : lastErrorCategory === ErrorCategory.RESOURCE_NOT_FOUND
+                : attemptErrorCategory === ErrorCategory.RESOURCE_NOT_FOUND
                   ? "resource_not_found"
-                  : lastErrorCategory === ErrorCategory.SYSTEM_ERROR
+                  : attemptErrorCategory === ErrorCategory.SYSTEM_ERROR
                     ? "system_error"
                     : "retry_failed",
             routingAttemptId: attempt.id,
@@ -8175,25 +8335,25 @@ export class ProxyForwarder {
           // DiscoveryValidityParser，见 6644 附近抛的通用 ProxyError），所以这里没有
           // isRequestScopedGateFailure 判定 —— 同类的空流误记账需要单独修 discovery 侧。
           if (
-            !(lastError instanceof DiscoveryValidityLimitError) &&
-            lastErrorCategory === ErrorCategory.PROVIDER_ERROR &&
-            !(lastError instanceof ProxyError && lastError.statusCode === 404)
+            !(attemptError instanceof DiscoveryValidityLimitError) &&
+            attemptErrorCategory === ErrorCategory.PROVIDER_ERROR &&
+            !(attemptError instanceof ProxyError && attemptError.statusCode === 404)
           ) {
-            await recordFailure(provider.id, lastError).catch(() => undefined);
+            await recordFailure(provider.id, attemptError).catch(() => undefined);
           }
           cleanupAttempt(attempt, null, {
-            statusCode: lastError instanceof ProxyError ? lastError.statusCode : undefined,
+            statusCode: attemptError instanceof ProxyError ? attemptError.statusCode : undefined,
             reason:
-              lastErrorCategory == null
+              attemptErrorCategory == null
                 ? "unknown_error"
-                : ErrorCategory[lastErrorCategory].toLowerCase(),
+                : ErrorCategory[attemptErrorCategory].toLowerCase(),
           });
-          if (lastErrorCategory === ErrorCategory.NON_RETRYABLE_CLIENT_ERROR) {
+          if (attemptErrorCategory === ErrorCategory.NON_RETRYABLE_CLIENT_ERROR) {
             // Client/input errors are independent of the selected provider.
             // Stop Discovery immediately so the same invalid request is not
             // fanned out or masked by a later generic fallback error.
             await settleFailure(
-              ProxyForwarder.resolveHedgeTerminalError(lastError, lastErrorCategory),
+              ProxyForwarder.resolveHedgeTerminalError(attemptError, attemptErrorCategory),
               { preserveBinding: true }
             );
             return;

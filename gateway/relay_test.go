@@ -243,6 +243,7 @@ func TestStreamHandoff(t *testing.T) {
 				h := http.Header{}
 				h.Set(streamHeader, id)
 				h.Set("Content-Length", "1")
+				h.Set("Content-Encoding", "gzip")
 				return &http.Response{Request: control, Header: h, ContentLength: 1, Body: io.NopCloser(strings.NewReader("1"))}
 			}
 			if g.attach(response("wrong")) == nil {
@@ -269,7 +270,7 @@ func TestStreamHandoff(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer res.Body.Close()
-			if g.attach(response(entry.id)) == nil || res.Header.Get(streamHeader) != "" || res.Header.Get("Content-Length") != "" || res.ContentLength != -1 || g.bodies.acquire(entry.id) != nil {
+			if g.attach(response(entry.id)) == nil || res.Header.Get(streamHeader) != "" || res.Header.Get("Content-Length") != "" || res.Header.Get("Content-Encoding") != "" || res.ContentLength != -1 || g.bodies.acquire(entry.id) != nil {
 				t.Fatal("handoff did not consume references")
 			}
 			read(404)
@@ -342,4 +343,83 @@ func TestStreamHandoff(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStreamAttachContentEncoding(t *testing.T) {
+	t.Run("preserves Content-Encoding on non-handoff responses", func(t *testing.T) {
+		var streams relays
+		req := httptest.NewRequest("POST", "/", nil)
+		req.Header.Set(bodyHeader, "owner")
+		h := http.Header{}
+		h.Set("Content-Encoding", "gzip")
+		h.Set("Content-Length", "42")
+		resp := &http.Response{
+			Request:       req,
+			Header:        h,
+			ContentLength: 42,
+			Body:          io.NopCloser(strings.NewReader("compressed-payload")),
+		}
+		if err := streams.attach(resp); err != nil {
+			t.Fatalf("attach returned unexpected error: %v", err)
+		}
+		if got := resp.Header.Get("Content-Encoding"); got != "gzip" {
+			t.Fatalf("Content-Encoding = %q, want gzip", got)
+		}
+		if got := resp.Header.Get("Content-Length"); got != "42" {
+			t.Fatalf("Content-Length = %q, want 42", got)
+		}
+	})
+
+	t.Run("strips Content-Encoding when swapping in uncompressed handoff stream", func(t *testing.T) {
+		var streams relays
+		owner := &streamOwner{}
+		streams.owners.Store("owner", owner)
+		relay := &streamRelay{
+			owner:   "owner",
+			control: owner,
+			ready:   make(chan *io.PipeWriter, 1),
+			done:    make(chan struct{}),
+		}
+		streams.pending.Store("stream-id", relay)
+
+		req := httptest.NewRequest("POST", "/", nil)
+		req.Header.Set(bodyHeader, "owner")
+		h := http.Header{}
+		h.Set(streamHeader, "stream-id")
+		h.Set("Content-Encoding", "gzip")
+		h.Set("Content-Length", "21")
+		resp := &http.Response{
+			Request:       req,
+			Header:        h,
+			ContentLength: 21,
+			Body:          io.NopCloser(strings.NewReader("gzip-marker-bytes")),
+		}
+		if err := streams.attach(resp); err != nil {
+			t.Fatalf("attach returned unexpected error: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if got := resp.Header.Get("Content-Encoding"); got != "" {
+			t.Fatalf("Content-Encoding = %q, want empty after stream handoff", got)
+		}
+		if got := resp.Header.Get("Content-Length"); got != "" {
+			t.Fatalf("Content-Length = %q, want empty after stream handoff", got)
+		}
+		if resp.ContentLength != -1 {
+			t.Fatalf("ContentLength = %d, want -1", resp.ContentLength)
+		}
+
+		writer := <-relay.ready
+		go func() {
+			_, _ = io.WriteString(writer, "data: plain-sse\n\n")
+			_ = writer.Close()
+		}()
+		gotBody, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read handed-off body: %v", err)
+		}
+		if string(gotBody) != "data: plain-sse\n\n" {
+			t.Fatalf("body = %q, want plain SSE", gotBody)
+		}
+	})
 }

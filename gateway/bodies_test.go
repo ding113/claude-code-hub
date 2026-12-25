@@ -52,7 +52,9 @@ func TestConversationProjection(t *testing.T) {
 		{"responses", "response", `"input":[{"role":"user","content":"text"},{"type":"compaction_trigger"}]`, func(i inspection) bool {
 			return i.Compaction && i.CodexHash != "" && string(i.Message["input"]) == "[]"
 		}},
-		{"gemini", "gemini", `"contents":[{"role":"user","parts":[{"text":"hello"}]}]`, func(i inspection) bool { return string(i.Message["contents"]) == "[]" && i.MessagesLength == 1 }},
+		{"gemini", "gemini", `"contents":[{"role":"user","parts":[{"text":"hello"}]}]`, func(i inspection) bool {
+			return string(i.Message["contents"]) == "[]" && i.MessagesLength == 1 && i.MessagesHash == "2cf24dba5fb0a30e"
+		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			g := &gateway{}

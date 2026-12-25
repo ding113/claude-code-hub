@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, get } from "node:http";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -314,6 +315,81 @@ describe("routing control socket", () => {
     expect(isCoreStream(response)).toBe(false);
     await expect(handoffStream(response, vi.fn(), audit)).rejects.toThrow("not owned");
   });
+  it("keeps Next from compressing the handoff marker", async () => {
+    const compression = createRequire(import.meta.url)("next/dist/compiled/compression");
+    const raw = await callRoutingCore("/stream", { id: "live" });
+    const response = gateResponse(raw, { status: 200 });
+    if (!response) throw new Error("not parked");
+    const marker = await handoffStream(
+      response,
+      async (source) =>
+        new Response(Readable.toWeb(source) as ReadableStream<Uint8Array>, {
+          headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
+        }),
+      vi.fn()
+    );
+    const body = Buffer.from(await marker.arrayBuffer());
+    const compress = compression();
+    const web = createServer((req, res) =>
+      compress(req, res, () => {
+        res.writeHead(marker.status, Object.fromEntries(marker.headers));
+        res.write(body);
+        res.end();
+      })
+    );
+    await new Promise<void>((resolve) => web.listen(0, "127.0.0.1", resolve));
+    const { port } = web.address() as import("node:net").AddressInfo;
+    const headers = await new Promise<import("node:http").IncomingHttpHeaders>(
+      (resolve, reject) => {
+        get({ port, host: "127.0.0.1", headers: { "accept-encoding": "gzip" } }, (res) => {
+          res.resume();
+          res.on("end", () => resolve(res.headers));
+        }).on("error", reject);
+      }
+    );
+    await new Promise((resolve) => web.close(resolve));
+    expect(headers["content-encoding"]).toBeUndefined();
+    expect(headers["cache-control"]).toBe("no-cache, no-transform");
+  });
+  it("does not duplicate no-transform when upstream cache-control already includes it", async () => {
+    const raw = await callRoutingCore("/stream", { id: "dedup" });
+    const response = gateResponse(raw, { status: 200 });
+    if (!response) throw new Error("not parked");
+    const marker = await handoffStream(
+      response,
+      async (source) =>
+        new Response(Readable.toWeb(source) as ReadableStream<Uint8Array>, {
+          headers: {
+            "content-type": "text/event-stream",
+            "cache-control": "no-cache, no-transform",
+          },
+        }),
+      vi.fn()
+    );
+    expect(marker.headers.get("cache-control")).toBe("no-cache, no-transform");
+    await marker.arrayBuffer();
+  });
+  it.each(["no-cache, x-no-transform", 'no-cache, ext="no-transform"'])(
+    "still appends no-transform when cache-control only contains %s",
+    async (cacheControl) => {
+      const raw = await callRoutingCore("/stream", { id: "ext-directive" });
+      const response = gateResponse(raw, { status: 200 });
+      if (!response) throw new Error("not parked");
+      const marker = await handoffStream(
+        response,
+        async (source) =>
+          new Response(Readable.toWeb(source) as ReadableStream<Uint8Array>, {
+            headers: {
+              "content-type": "text/event-stream",
+              "cache-control": cacheControl,
+            },
+          }),
+        vi.fn()
+      );
+      expect(marker.headers.get("cache-control")).toBe(`${cacheControl}, no-transform`);
+      await marker.arrayBuffer();
+    }
+  );
   it.each(["no-space", "upstream"])("distinguishes gate failures from %s", async (id) => {
     const source = await callRoutingCore("/park", { id });
     const response = gateResponse(source, {});
