@@ -8017,8 +8017,8 @@ export class ProxyForwarder {
           if (attempt.dispatched)
             session.lastFailedCodexAudit = attempt.session.codexAttempt?.audit ?? null;
           const attemptError = error instanceof Error ? error : new Error(String(error));
-          const attemptErrorCategory = await categorizeErrorAsync(attemptError);
           lastError = attemptError;
+          const attemptErrorCategory = await categorizeErrorAsync(attemptError);
           lastErrorCategory = attemptErrorCategory;
           const errorMessage =
             attemptError instanceof ProxyError
@@ -8376,8 +8376,11 @@ export class ProxyForwarder {
             await refillCurrentRoundSlots(1);
           }
           if (coordinator.activeAttempts.length === 0 && noMoreCandidates) {
+            // Terminal settlement should describe the latest published attempt error,
+            // not necessarily this handler's captured attempt (another attempt may
+            // have published a more specific non-retryable error while we waited).
             await settleFailure(
-              ProxyForwarder.resolveHedgeTerminalError(attemptError, attemptErrorCategory)
+              ProxyForwarder.resolveHedgeTerminalError(lastError, lastErrorCategory)
             );
           }
         })
