@@ -293,6 +293,7 @@ describe("createClientAbortMeteringObserver", () => {
               { tokenCount: 1 },
             ],
             promptTokensDetails: [{ modality: "IMAGE", tokenCount: 3 }],
+            cacheTokensDetails: [{ modality: "VIDEO", tokenCount: 1 }],
           },
           usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 3 },
           choices: [null, {}, { finish_reason: "stop" }],
@@ -321,7 +322,36 @@ describe("createClientAbortMeteringObserver", () => {
     expect(snapshot.text).toContain('"signature":"signed-model"');
     expect(snapshot.text).toContain('"cache_write_tokens":2');
     expect(snapshot.text).toContain('"modality":"IMAGE"');
+    expect(snapshot.text).toContain('"cacheTokensDetails":[{"modality":"VIDEO","tokenCount":1}]');
     expect(snapshot.text).not.toContain("not retained");
+  });
+
+  it("sums token details per modality before bounding the list", () => {
+    const observer = createClientAbortMeteringObserver("gemini");
+    observer.observe(
+      encoder.encode(
+        `data: ${JSON.stringify({
+          usageMetadata: {
+            promptTokenCount: 1000,
+            candidatesTokenCount: 5,
+            cachedContentTokenCount: 420,
+            promptTokensDetails: [
+              { modality: "TEXT", tokenCount: 600 },
+              { modality: "IMAGE", tokenCount: 400 },
+            ],
+            cacheTokensDetails: [
+              ...Array.from({ length: 20 }, () => ({ modality: "TEXT", tokenCount: 1 })),
+              { modality: "image", tokenCount: 150 },
+              { modality: "IMAGE", tokenCount: 250 },
+            ],
+          },
+        })}\n\n`
+      )
+    );
+
+    expect(observer.finish().text).toContain(
+      '"cacheTokensDetails":[{"modality":"TEXT","tokenCount":20},{"modality":"IMAGE","tokenCount":400}]'
+    );
   });
 
   it("handles comments, multi-line data, bare JSON tails, and malformed frames", () => {
