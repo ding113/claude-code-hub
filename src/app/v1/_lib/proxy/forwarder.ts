@@ -6758,6 +6758,9 @@ export class ProxyForwarder {
     let noMoreCandidates = false;
     let lastError: Error | null = null;
     let lastErrorCategory: ErrorCategory | null = null;
+    // Finalized non-retryable error (after reactive repair had its chance), used by
+    // coordinator terminal actions that can race while chain details are loaded.
+    let terminalClientError: Error | null = null;
     let stopLeaseHeartbeat = () => {};
     let roundTimer: (() => void) | null = null;
     let stickyTimer: (() => void) | null = null;
@@ -8266,17 +8269,26 @@ export class ProxyForwarder {
                 await refillCurrentRoundSlots(concurrency);
               }
               if (coordinator.activeAttempts.length === 0 && noMoreCandidates) {
-                await settleFailure(
-                  ProxyForwarder.resolveHedgeTerminalError(lastError, lastErrorCategory),
-                  lastErrorCategory === ErrorCategory.NON_RETRYABLE_CLIENT_ERROR
-                    ? { preserveBinding: true }
-                    : undefined
-                );
+                if (terminalClientError && terminalClientError === lastError) {
+                  await settleFailure(terminalClientError, { preserveBinding: true });
+                } else if (lastErrorCategory === ErrorCategory.CLIENT_ABORT) {
+                  await settleFailure(
+                    ProxyForwarder.resolveHedgeTerminalError(lastError, lastErrorCategory)
+                  );
+                } else {
+                  await settleFailure(ProxyForwarder.buildAllProvidersUnavailableError(lastError));
+                }
               }
             }
             return;
           }
 
+          if (
+            attemptErrorCategory === ErrorCategory.NON_RETRYABLE_CLIENT_ERROR &&
+            lastError === attemptError
+          ) {
+            terminalClientError = attemptError;
+          }
           const failedStickyProbe =
             stickyProbeActive && attempt.kind === "normal" && provider.id === initialProvider.id;
           const failedReservedStickyFallback =
@@ -8397,15 +8409,18 @@ export class ProxyForwarder {
             await refillCurrentRoundSlots(1);
           }
           if (coordinator.activeAttempts.length === 0 && noMoreCandidates) {
-            // Terminal settlement should describe the latest published attempt error,
+            // Terminal settlement should describe the latest finalized attempt error,
             // not necessarily this handler's captured attempt (another attempt may
-            // have published a more specific non-retryable error while we waited).
-            await settleFailure(
-              ProxyForwarder.resolveHedgeTerminalError(lastError, lastErrorCategory),
-              lastErrorCategory === ErrorCategory.NON_RETRYABLE_CLIENT_ERROR
-                ? { preserveBinding: true }
-                : undefined
-            );
+            // have finalized a non-retryable error while we waited).
+            if (terminalClientError && terminalClientError === lastError) {
+              await settleFailure(terminalClientError, { preserveBinding: true });
+            } else if (lastErrorCategory === ErrorCategory.CLIENT_ABORT) {
+              await settleFailure(
+                ProxyForwarder.resolveHedgeTerminalError(lastError, lastErrorCategory)
+              );
+            } else {
+              await settleFailure(ProxyForwarder.buildAllProvidersUnavailableError(lastError));
+            }
           }
         })
         .catch((error) => {
@@ -8886,8 +8901,8 @@ export class ProxyForwarder {
       if (action.type === "terminal_failure") {
         // Another attempt may have published a non-retryable client error while
         // this handler was awaiting. Preserve it instead of masking it as 503.
-        if (lastError && lastErrorCategory === ErrorCategory.NON_RETRYABLE_CLIENT_ERROR) {
-          await settleFailure(lastError, {
+        if (terminalClientError && terminalClientError === lastError) {
+          await settleFailure(terminalClientError, {
             preserveBinding: true,
             cancellationKind: terminalCancellationKind,
           });
