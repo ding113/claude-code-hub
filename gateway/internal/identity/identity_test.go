@@ -44,6 +44,14 @@ func TestUpgradeIdentities(t *testing.T) {
 	if err := json.Unmarshal(raw, &cases); err != nil {
 		t.Fatal(err)
 	}
+
+	// #1528 intentionally adds session hashes for Gemini text parts. Key the
+	// new expectations by request stable hash to preserve the v0.9.8 fixture.
+	geminiPartsHashes := map[string]string{
+		"5e6079eddd6925cce46923c0fbe56110f214ca0a3210fa326c89742328e4e15e": "2cf24dba5fb0a30e", // Gemini "hello"
+		"f6040bfdbb1126276e39dead8aed391cafceaeb80b47b6fb0119399b596e781f": "8f434346648f6b96", // Gemini CLI wrapped "hi"
+		"fda886bac80168170bf078d150f91b26d3c5ef46259ec3cf46f1e5b96f2f067b": "8f434346648f6b96", // Gemini CLI "hi"
+	}
 	for i, tc := range cases {
 		t.Run(fmt.Sprintf("%s-%d", tc.Format, i), func(t *testing.T) {
 			root := parse(t, string(tc.Body))
@@ -60,8 +68,15 @@ func TestUpgradeIdentities(t *testing.T) {
 			if got := Fingerprint(root, tc.Format, tc.Window); !reflect.DeepEqual(got, tc.Chain) {
 				t.Errorf("prefixes = %+v, want %+v", got, tc.Chain)
 			}
-			if got := MessagesHash(messages); got != tc.MessagesHash {
-				t.Errorf("session hash = %q, want %q", got, tc.MessagesHash)
+			wantMessagesHash := tc.MessagesHash
+			if current, ok := geminiPartsHashes[tc.StableHash]; ok {
+				if tc.MessagesHash != "" {
+					t.Errorf("v0.9.8 Gemini session hash = %q, want empty", tc.MessagesHash)
+				}
+				wantMessagesHash = current
+			}
+			if got := MessagesHash(messages); got != wantMessagesHash {
+				t.Errorf("session hash = %q, want %q", got, wantMessagesHash)
 			}
 			if got := CodexHash(root.Get("input")); got != tc.CodexHash {
 				t.Errorf("Codex hash = %q, want %q", got, tc.CodexHash)
@@ -192,6 +207,50 @@ func TestEscapedChunks(t *testing.T) {
 	wire := `{"content":"\n` + s + `\u002f` + strings.Repeat(`\u0008`, 10<<10) + `"}`
 	canonical := `{"content":"\n` + s + "/" + strings.Repeat(`\b`, 10<<10) + `"}`
 	checkHash(t, parse(t, wire), nil, canonical)
+}
+
+func TestMessagesHashGeminiParts(t *testing.T) {
+	shortHash := func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		return hex.EncodeToString(sum[:8])
+	}
+	for _, tc := range []struct {
+		name string
+		wire string
+		want string
+	}{
+		{
+			name: "multi-part and multi-turn uses first three positions",
+			wire: `[{"role":"user","parts":[{"text":"hel"},{"text":""},{"inlineData":{"mimeType":"image/png","data":"AA=="}},{"text":"lo"}]},{"role":"model","parts":[{"thought":true,"text":"internal"},{"text":"world"}]},{"role":"user","parts":[{"text":"next"}]},{"role":"model","parts":[{"text":"ignored"}]}]`,
+			want: shortHash("hello|world|next"),
+		},
+		{
+			name: "skips empty and non-text messages without shifting window",
+			wire: `[{"role":"user","parts":[{"inlineData":{"mimeType":"image/png","data":"AA=="}}]},{"role":"model","parts":[{"text":"a"}]},{"role":"user","parts":[{"thought":true,"text":"skip"}]},{"role":"user","parts":[{"text":"outside"}]}]`,
+			want: shortHash("a"),
+		},
+		{
+			name: "returns empty when no usable text exists",
+			wire: `[{"role":"user","parts":[]},{"role":"model","parts":[{"text":""},{"thought":true,"text":"skip"},{"functionCall":{"name":"f"}},{"text":123},{"text":null},null,"raw",["nested"]]}]`,
+			want: "",
+		},
+		{
+			name: "keeps content precedence over parts",
+			wire: `[{"role":"user","content":"a","parts":[{"text":"ignored"}]},{"role":"model","parts":[{"text":"b"}]}]`,
+			want: shortHash("a|b"),
+		},
+		{
+			name: "does not collide empty string content precedence with parts",
+			wire: `[{"role":"user","content":"","parts":[{"text":"ignored"}]}]`,
+			want: shortHash(""),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := MessagesHash(parse(t, tc.wire)); got != tc.want {
+				t.Errorf("MessagesHash = %q, want %q", got, tc.want)
+			}
+		})
+	}
 }
 
 func BenchmarkLargeRequest(b *testing.B) {
