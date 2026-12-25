@@ -10,7 +10,6 @@ jobs:
     if: |
       (github.event.pull_request.author_association == 'OWNER' ||
        github.event.pull_request.author_association == 'MEMBER' ||
-       github.event.pull_request.author_association == 'CONTRIBUTOR' ||
        github.event.pull_request.author_association == 'COLLABORATOR') &&
       github.event.pull_request.draft == false &&
       !endsWith(github.actor, '[bot]')
@@ -20,29 +19,29 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
-      pull-requests: write
     outputs:
       review_result: ${{ steps.run_codex.outputs.final-message }}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: refs/pull/${{ github.event.pull_request.number }}/merge
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Pre-fetch base and head refs
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           git fetch --no-tags origin \
-            ${{ github.event.pull_request.base.ref }} \
-            +refs/pull/${{ github.event.pull_request.number }}/head
+            "$BASE_REF" \
+            "+refs/pull/$PR_NUMBER/head"
 
       - name: Run Codex for Comprehensive PR Review
         id: run_codex
-        uses: openai/codex-action@v1
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_TOKEN: ${{ github.token }}
+        uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11 # v1
         with:
           openai-api-key: ${{ secrets.OPENAI_API_KEY }}
           responses-api-endpoint: ${{ secrets.OPENAI_BASE_URL }}
@@ -60,7 +59,7 @@ jobs:
       pull-requests: write
     steps:
       - name: Post Review Comment
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
           REVIEW_RESULT: ${{ needs.pr-review.outputs.review_result }}
         with:
