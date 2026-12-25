@@ -8180,10 +8180,13 @@ export class ProxyForwarder {
               routingRound: attempt.traceRound,
               modelRedirect: getAttemptModelRedirect(attempt),
             });
-            // The repaired retry is no longer the previous client error; clear the
-            // shared terminal state so a deadline during the retry is not masked by it.
-            lastError = null;
-            lastErrorCategory = null;
+            // The repaired retry is no longer the previous client error. Clear the
+            // shared terminal state only if it still belongs to this attempt; another
+            // attempt may have published a newer failure while rectification awaited.
+            if (lastError === attemptError) {
+              lastError = null;
+              lastErrorCategory = null;
+            }
             try {
               await launch(provider, attempt.kind, {
                 attemptSession: attempt.session,
