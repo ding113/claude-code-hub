@@ -8018,8 +8018,13 @@ export class ProxyForwarder {
             session.lastFailedCodexAudit = attempt.session.codexAttempt?.audit ?? null;
           const attemptError = error instanceof Error ? error : new Error(String(error));
           lastError = attemptError;
+          // The shared category must always belong to the shared error; reset it while
+          // this attempt is classified and only publish if no newer error won the race.
+          lastErrorCategory = null;
           const attemptErrorCategory = await categorizeErrorAsync(attemptError);
-          lastErrorCategory = attemptErrorCategory;
+          if (lastError === attemptError) {
+            lastErrorCategory = attemptErrorCategory;
+          }
           const errorMessage =
             attemptError instanceof ProxyError
               ? attemptError.getDetailedErrorMessage()
@@ -8380,7 +8385,10 @@ export class ProxyForwarder {
             // not necessarily this handler's captured attempt (another attempt may
             // have published a more specific non-retryable error while we waited).
             await settleFailure(
-              ProxyForwarder.resolveHedgeTerminalError(lastError, lastErrorCategory)
+              ProxyForwarder.resolveHedgeTerminalError(lastError, lastErrorCategory),
+              lastErrorCategory === ErrorCategory.NON_RETRYABLE_CLIENT_ERROR
+                ? { preserveBinding: true }
+                : undefined
             );
           }
         })
