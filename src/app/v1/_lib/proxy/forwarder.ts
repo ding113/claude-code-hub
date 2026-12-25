@@ -8016,12 +8016,13 @@ export class ProxyForwarder {
           if (stickyWaveForFallback) stickyWaveForFallback.slots = concurrency;
           if (attempt.dispatched)
             session.lastFailedCodexAudit = attempt.session.codexAttempt?.audit ?? null;
-          lastError = error instanceof Error ? error : new Error(String(error));
-          lastErrorCategory = await categorizeErrorAsync(lastError);
+          const attemptError = error instanceof Error ? error : new Error(String(error));
+          lastError = attemptError;
+          lastErrorCategory = await categorizeErrorAsync(attemptError);
           const errorMessage =
-            lastError instanceof ProxyError
-              ? lastError.getDetailedErrorMessage()
-              : lastError.message;
+            attemptError instanceof ProxyError
+              ? attemptError.getDetailedErrorMessage()
+              : attemptError.message;
 
           if (attempt.endpointAudit.endpointId != null) {
             const isTimeoutError = lastError instanceof ProxyError && lastError.statusCode === 524;
@@ -8097,7 +8098,9 @@ export class ProxyForwarder {
           // request session, so retry the same attempt session rather than
           // creating a fresh unrectified shadow from the parent session.
           const rectifier = await tryApplyReactiveRectifier({
-            error: lastError,
+            // Keep this attempt's captured error: lastError is shared and another
+            // attempt may overwrite it while waitForRoundLaunchHandoff() yields.
+            error: attemptError,
             provider,
             baseUrl: attempt.baseUrl,
             attemptAbortSignal: attempt.controller.signal,
@@ -8153,7 +8156,7 @@ export class ProxyForwarder {
             }
             attempt.pending = false;
             cleanupAttempt(attempt, null, {
-              statusCode: lastError instanceof ProxyError ? lastError.statusCode : undefined,
+              statusCode: attemptError instanceof ProxyError ? attemptError.statusCode : undefined,
               reason: "rectifier_retry",
             });
             session.addProviderToChain(provider, {
@@ -8161,7 +8164,7 @@ export class ProxyForwarder {
                 provider,
                 attempt.endpointAudit,
                 attempt.sequence,
-                lastError,
+                attemptError,
                 errorMessage,
                 rectifier.requestDetailsBeforeRectify,
                 rawCrossProviderFallbackEnabled
