@@ -252,4 +252,63 @@ describe("ProxyForwarder - DeepSeek Responses reasoning rectifier", () => {
         ?.some((setting) => setting.type === "deepseek_responses_reasoning_rectifier") ?? false
     ).toBe(false);
   });
+
+  it("records proactive rectification audit on the parent session for shadow attempts", async () => {
+    const shadow = createSession([
+      { type: "message", role: "user", content: "check" },
+      { type: "function_call", call_id: "c1", name: "probe", arguments: "{}" },
+      { type: "function_call_output", call_id: "c1", output: "7" },
+    ]);
+    const parent = createSession([{ type: "message", role: "user", content: "check" }]);
+    const provider = createProvider();
+
+    vi.spyOn(ProxyForwarder as never, "fetchWithoutAutoDecode").mockImplementationOnce(async () =>
+      okResponse()
+    );
+
+    const { doForwardPrepared } = ProxyForwarder as unknown as {
+      doForwardPrepared: (
+        session: ProxySession,
+        provider: Provider,
+        baseUrl: string,
+        endpointAudit?: undefined,
+        attemptNumber?: number,
+        deferDetailSnapshotPersistence?: boolean,
+        externalAbortSignal?: undefined,
+        onUpstreamDispatch?: undefined,
+        onLocalAdmissionWait?: undefined,
+        onRequestPrepared?: undefined,
+        auditSession?: ProxySession
+      ) => Promise<Response>;
+    };
+    const response = await doForwardPrepared(
+      shadow,
+      provider,
+      provider.url,
+      undefined,
+      1,
+      false,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      parent
+    );
+
+    expect(response.status).toBe(200);
+    expect(parent.getSpecialSettings()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: "deepseek_responses_reasoning_rectifier",
+          hit: true,
+          insertedReasoningItems: 1,
+        }),
+      ])
+    );
+    expect(shadow.getSpecialSettings()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: "deepseek_responses_reasoning_rectifier", hit: true }),
+      ])
+    );
+  });
 });

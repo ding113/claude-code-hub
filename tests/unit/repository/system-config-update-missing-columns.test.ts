@@ -665,4 +665,120 @@ describe("SystemSettings：数据库缺列时的保存兜底", () => {
 
     vi.useRealTimers();
   });
+
+  test("getSystemSettings 在仅缺 rectifier 与 passThrough 列时走 passThrough 世代并保留已有设置", async () => {
+    vi.resetModules();
+
+    const now = new Date("2026-01-04T00:00:00.000Z");
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+
+    const selections: string[][] = [];
+    const selectMock = vi.fn((selection: Record<string, unknown>) => {
+      selections.push(Object.keys(selection));
+      if (
+        "enableDeepSeekResponsesReasoningRectifier" in selection ||
+        "passThroughUpstreamErrorMessage" in selection
+      ) {
+        return createRejectedThenableQuery({ code: "42703" });
+      }
+      return createThenableQuery([
+        {
+          id: 1,
+          siteTitle: "Era Hub",
+          allowGlobalUsageView: false,
+          currencyDisplay: "USD",
+          billingModelSource: "original",
+          enableHighConcurrencyMode: true,
+          ipGeoLookupEnabled: false,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ]);
+    });
+
+    vi.doMock("@/drizzle/db", () => ({
+      db: {
+        select: selectMock,
+        update: vi.fn(() => createThenableQuery([])),
+        insert: vi.fn(() => createThenableQuery([])),
+        execute: vi.fn(async () => ({ count: 0 })),
+      },
+    }));
+
+    const { getSystemSettings } = await import("@/repository/system-config");
+
+    const result = await getSystemSettings();
+
+    const successfulSelection = selections[selections.length - 1] ?? [];
+    expect(successfulSelection).not.toContain("enableDeepSeekResponsesReasoningRectifier");
+    expect(successfulSelection).not.toContain("passThroughUpstreamErrorMessage");
+    expect(result.siteTitle).toBe("Era Hub");
+    expect(result.enableHighConcurrencyMode).toBe(true);
+    expect(result.enableDeepSeekResponsesReasoningRectifier).toBe(true);
+
+    vi.useRealTimers();
+  });
+
+  test("updateSystemSettings 缺少 rectifier 列且显式关闭开关时应返回迁移错误", async () => {
+    vi.resetModules();
+
+    const now = new Date("2026-01-04T00:00:00.000Z");
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+
+    const selectMock = vi.fn(() =>
+      createThenableQuery([
+        {
+          id: 1,
+          siteTitle: "CC Hub",
+          allowGlobalUsageView: false,
+          currencyDisplay: "USD",
+          billingModelSource: "original",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ])
+    );
+
+    const rejectedUpdateQuery = createThenableQuery([] as unknown[]);
+    rejectedUpdateQuery.returning = vi.fn(() => Promise.reject({ code: "42703" }));
+    const downgradedUpdateQuery = createThenableQuery([
+      {
+        id: 1,
+        siteTitle: "Updated Title",
+        allowGlobalUsageView: false,
+        currencyDisplay: "USD",
+        billingModelSource: "original",
+        createdAt: now,
+        updatedAt: now,
+      },
+    ]);
+    const updateMock = vi
+      .fn()
+      .mockReturnValueOnce(rejectedUpdateQuery)
+      .mockReturnValueOnce(downgradedUpdateQuery);
+
+    vi.doMock("@/drizzle/db", () => ({
+      db: {
+        select: selectMock,
+        update: updateMock,
+        insert: vi.fn(() => createThenableQuery([])),
+        execute: vi.fn(async () => ({ count: 0 })),
+      },
+    }));
+
+    const { updateSystemSettings } = await import("@/repository/system-config");
+
+    await expect(
+      updateSystemSettings({
+        siteTitle: "Updated Title",
+        enableDeepSeekResponsesReasoningRectifier: false,
+      })
+    ).rejects.toThrow("enable_deepseek_responses_reasoning_rectifier");
+
+    expect(updateMock).toHaveBeenCalledTimes(2);
+
+    vi.useRealTimers();
+  });
 });

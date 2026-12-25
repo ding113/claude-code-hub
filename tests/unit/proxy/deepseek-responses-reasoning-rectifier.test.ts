@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  detectDeepSeekResponsesReasoningRectifierTrigger,
   isDeepSeekResponsesThinkingEnabled,
   isOfficialDeepSeekResponsesBaseUrl,
   normalizeDeepSeekResponsesReasoningInput,
@@ -411,5 +412,42 @@ describe("DeepSeek Responses eligibility", () => {
         message: { reasoning: { effort: "high" }, input: "hello" },
       })
     ).toBe(false);
+  });
+});
+
+describe("DeepSeek Responses reactive trigger detection", () => {
+  it("detects the official reasoning_text replay validation error", () => {
+    expect(
+      detectDeepSeekResponsesReasoningRectifierTrigger(
+        "The reasoning_text in the thinking mode must be passed back to the API."
+      )
+    ).toBe("reasoning_text_required");
+    expect(
+      detectDeepSeekResponsesReasoningRectifierTrigger(
+        'Upstream: {"error":{"message":"reasoning_text is required in thinking mode"}}'
+      )
+    ).toBe("reasoning_text_required");
+  });
+
+  it("ignores unrelated errors and rectifier messages", () => {
+    expect(detectDeepSeekResponsesReasoningRectifierTrigger("context length exceeded")).toBeNull();
+    expect(
+      detectDeepSeekResponsesReasoningRectifierTrigger("reasoning_text received but invalid JSON")
+    ).toBeNull();
+    expect(
+      detectDeepSeekResponsesReasoningRectifierTrigger("Invalid API key in thinking mode")
+    ).toBeNull();
+  });
+
+  it("honors the provider reasoning effort override during rectification", () => {
+    const input = [
+      user(),
+      call("c1"),
+      { type: "function_call_output", call_id: "c1", output: "7" },
+    ];
+    expect(rectifyDeepSeekResponsesReasoning({ input }, "none").applied).toBe(false);
+    expect(
+      rectifyDeepSeekResponsesReasoning({ reasoning: { effort: "none" }, input }, "high").applied
+    ).toBe(true);
   });
 });

@@ -98,6 +98,10 @@ import {
 import { deriveClientSafeUpstreamErrorMessage } from "./client-error-message";
 import { combineAbortSignals } from "./combine-abort-signals";
 import {
+  type DeepSeekResponsesReasoningRectifierResult,
+  type DeepSeekResponsesReasoningRectifierTrigger,
+  detectDeepSeekResponsesReasoningRectifierTrigger,
+  isOfficialDeepSeekResponsesBaseUrl,
   rectifyDeepSeekResponsesReasoning,
   shouldRectifyDeepSeekResponsesReasoning,
 } from "./deepseek-responses-reasoning-rectifier";
@@ -705,13 +709,15 @@ type ReactiveRectifierRetryState = {
   thinkingBudgetRetried: boolean;
   thinkingEffortConflictRetried: boolean;
   geminiFunctionIdRetried: boolean;
+  deepSeekResponsesReasoningRetried: boolean;
 };
 
 type ReactiveRectifierType =
   | "thinking_signature_rectifier"
   | "thinking_budget_rectifier"
   | "thinking_effort_conflict_rectifier"
-  | "gemini_function_id_rectifier";
+  | "gemini_function_id_rectifier"
+  | "deepseek_responses_reasoning_rectifier";
 
 type ReactiveRectifierResult =
   | { expansionError: Error; aborted: boolean }
@@ -1326,8 +1332,8 @@ type ReactiveRectifierDescriptor<
   /** “同供应商仅重试一次”状态读写 */
   hasRetried(state: ReactiveRectifierRetryState): boolean;
   markRetried(state: ReactiveRectifierRetryState): void;
-  /** 原地整流请求体 */
-  rectify(message: Record<string, unknown>): TRectified;
+  /** 原地整流请求体（可读取 provider 级覆盖偏好） */
+  rectify(message: Record<string, unknown>, context: { provider: Provider }): TRectified;
   /** 构造 special-setting 审计对象（payload 形状必须与历史实现保持一致） */
   buildAuditSetting(
     rectified: TRectified,
@@ -1446,6 +1452,32 @@ const geminiFunctionIdRectifierDescriptor: ReactiveRectifierDescriptor<
   }),
 };
 
+const deepSeekResponsesReasoningRectifierDescriptor: ReactiveRectifierDescriptor<
+  DeepSeekResponsesReasoningRectifierTrigger,
+  DeepSeekResponsesReasoningRectifierResult
+> = {
+  type: "deepseek_responses_reasoning_rectifier",
+  displayName: "DeepSeek Responses reasoning rectifier",
+  detect: detectDeepSeekResponsesReasoningRectifierTrigger,
+  isEnabled: (settings) => settings.enableDeepSeekResponsesReasoningRectifier ?? true,
+  hasRetried: (state) => state.deepSeekResponsesReasoningRetried,
+  markRetried: (state) => {
+    state.deepSeekResponsesReasoningRetried = true;
+  },
+  rectify: (message, context) =>
+    rectifyDeepSeekResponsesReasoning(message, context.provider.codexReasoningEffortPreference),
+  buildAuditSetting: (rectified, context) => ({
+    type: "deepseek_responses_reasoning_rectifier",
+    scope: "request",
+    hit: rectified.applied,
+    providerId: context.provider.id,
+    providerName: context.provider.name,
+    insertedReasoningItems: rectified.insertedReasoningItems,
+    movedReasoningItems: rectified.movedReasoningItems,
+    paddedReasoningItems: rectified.paddedReasoningItems,
+  }),
+};
+
 // 注册表顺序即检测优先级：effort 冲突的错误文案更具体（reasoning_effort/output_config），
 // 必须先于签名整流器检测，避免被签名整流器的通用 invalid request 兜底吞掉。
 const REACTIVE_ANTHROPIC_RECTIFIERS: readonly ReactiveRectifierDescriptor[] = [
@@ -1458,8 +1490,16 @@ const REACTIVE_GEMINI_RECTIFIERS: readonly ReactiveRectifierDescriptor[] = [
   geminiFunctionIdRectifierDescriptor,
 ];
 
+const REACTIVE_DEEPSEEK_RESPONSES_RECTIFIERS: readonly ReactiveRectifierDescriptor[] = [
+  deepSeekResponsesReasoningRectifierDescriptor,
+];
+
 function getReactiveRectifierDisplayName(rectifierType: ReactiveRectifierType): string {
-  for (const descriptor of [...REACTIVE_ANTHROPIC_RECTIFIERS, ...REACTIVE_GEMINI_RECTIFIERS]) {
+  for (const descriptor of [
+    ...REACTIVE_ANTHROPIC_RECTIFIERS,
+    ...REACTIVE_GEMINI_RECTIFIERS,
+    ...REACTIVE_DEEPSEEK_RESPONSES_RECTIFIERS,
+  ]) {
     if (descriptor.type === rectifierType) {
       return descriptor.displayName;
     }
@@ -1470,6 +1510,8 @@ function getReactiveRectifierDisplayName(rectifierType: ReactiveRectifierType): 
 async function tryApplyReactiveRectifier(params: {
   error: Error;
   provider: Provider;
+  /** 本次尝试实际使用的上游 base URL（endpoint 覆写时与 provider.url 不同） */
+  baseUrl?: string;
   requestSession: ProxySession;
   persistSession: ProxySession;
   errorMessage: string;
@@ -1498,11 +1540,18 @@ async function tryApplyReactiveRectifier(params: {
   const isGeminiProvider =
     provider.providerType === "gemini" || provider.providerType === "gemini-cli";
 
+  const isOfficialDeepSeekCodexResponsesRequest =
+    provider.providerType === "codex" &&
+    normalizeEndpointPath(requestSession.requestUrl.pathname) === V1_ENDPOINT_PATHS.RESPONSES &&
+    isOfficialDeepSeekResponsesBaseUrl(params.baseUrl ?? provider.url);
+
   const registry = isAnthropicProvider
     ? REACTIVE_ANTHROPIC_RECTIFIERS
     : isGeminiProvider
       ? REACTIVE_GEMINI_RECTIFIERS
-      : null;
+      : isOfficialDeepSeekCodexResponsesRequest
+        ? REACTIVE_DEEPSEEK_RESPONSES_RECTIFIERS
+        : null;
 
   if (!registry) {
     return { matched: false };
@@ -1552,7 +1601,7 @@ async function tryApplyReactiveRectifier(params: {
       requestSession.request.message as Record<string, unknown>
     );
     requestSession.request.message = mutableMessage;
-    const rectified = descriptor.rectify(mutableMessage);
+    const rectified = descriptor.rectify(mutableMessage, { provider });
 
     addSpecialSettingForPersistence(
       requestSession,
@@ -1881,6 +1930,7 @@ export class ProxyForwarder {
         thinkingBudgetRetried: false,
         thinkingEffortConflictRetried: false,
         geminiFunctionIdRetried: false,
+        deepSeekResponsesReasoningRetried: false,
       };
 
       const requestPath = session.requestUrl.pathname;
@@ -2795,6 +2845,7 @@ export class ProxyForwarder {
           const reactiveRectifierResult = await tryApplyReactiveRectifier({
             error: lastError,
             provider: currentProvider,
+            baseUrl: activeEndpoint.baseUrl,
             requestSession: session,
             persistSession: session,
             errorMessage,
@@ -3439,7 +3490,8 @@ export class ProxyForwarder {
     externalAbortSignal?: AbortSignal,
     onUpstreamDispatch?: () => void,
     _onLocalAdmissionWait?: (waiting: boolean) => void,
-    onRequestPrepared?: (isStreaming: boolean) => Promise<void>
+    onRequestPrepared?: (isStreaming: boolean) => Promise<void>,
+    auditSession?: ProxySession
   ): Promise<Response> {
     if (!provider) {
       throw new Error("Provider is required");
@@ -3465,22 +3517,11 @@ export class ProxyForwarder {
       provider.providerType === "claude" || provider.providerType === "claude-auth";
     if (session.request.coreBody) {
       const { requestFilterEngine } = await import("@/lib/request-filter-engine");
-      const deepSeekResponsesReplayCandidate = shouldRectifyDeepSeekResponsesReasoning({
-        providerType: provider.providerType,
-        pathname: session.requestUrl.pathname,
-        baseUrl: baseUrl || provider.url,
-        message: session.request.message as Record<string, unknown>,
-        reasoningEffortPreference: provider.codexReasoningEffortPreference,
-      });
-      const deepSeekResponsesReplayEnabled =
-        deepSeekResponsesReplayCandidate &&
-        ((await getCachedSystemSettings()).enableDeepSeekResponsesReasoningRectifier ?? true);
       if (
         provider.proxyUrl?.trim() ||
         (isAnthropicProvider && resolvedCacheTtl) ||
         (provider.codexImageGenerationPreference &&
           provider.codexImageGenerationPreference !== "inherit") ||
-        deepSeekResponsesReplayEnabled ||
         (!session.getEndpointPolicy().bypassRequestFilters &&
           (await requestFilterEngine.needsFullBody(session.request)))
       ) {
@@ -3961,21 +4002,27 @@ export class ProxyForwarder {
             await requestFilterEngine.applyFinal(session, messageToSend, processedHeaders);
           }
 
-          // DeepSeek official /responses rejects thinking-mode tool history without
-          // non-empty reasoning_text. Rectify only the final outgoing copy so retries
-          // start from the client request again.
+          // Large projected bodies are left in place for reactive retry after the
+          // upstream reasoning_text 400, avoiding a local memory-admission wait before
+          // dispatch. Materialized requests are repaired proactively on the final copy.
           if (
+            !session.request.coreBody &&
             shouldRectifyDeepSeekResponsesReasoning({
               providerType: provider.providerType,
               pathname: requestPath,
               baseUrl: effectiveBaseUrl,
               message: messageToSend,
+              reasoningEffortPreference: provider.codexReasoningEffortPreference,
             }) &&
             ((await getCachedSystemSettings()).enableDeepSeekResponsesReasoningRectifier ?? true)
           ) {
-            const deepSeekReasoningRectified = rectifyDeepSeekResponsesReasoning(messageToSend);
+            const deepSeekReasoningRectified = rectifyDeepSeekResponsesReasoning(
+              messageToSend,
+              provider.codexReasoningEffortPreference
+            );
             if (deepSeekReasoningRectified.applied) {
-              session.addSpecialSetting({
+              const auditTarget = auditSession ?? session;
+              addSpecialSettingForPersistence(session, auditTarget, {
                 type: "deepseek_responses_reasoning_rectifier",
                 scope: "request",
                 hit: true,
@@ -3985,7 +4032,7 @@ export class ProxyForwarder {
                 movedReasoningItems: deepSeekReasoningRectified.movedReasoningItems,
                 paddedReasoningItems: deepSeekReasoningRectified.paddedReasoningItems,
               });
-              await persistSpecialSettings(session);
+              await persistSpecialSettings(auditTarget);
               logger.info("ProxyForwarder: DeepSeek Responses reasoning rectifier applied", {
                 providerId: provider.id,
                 providerName: provider.name,
@@ -5651,7 +5698,9 @@ export class ProxyForwarder {
             admissionWaiters.delete(attempt);
             resumeAttemptThreshold(attempt);
           }
-        }
+        },
+        undefined,
+        session
       )
         .then(async (response) => {
           if (settled || winnerCommitted || attempt.settled) {
@@ -5971,6 +6020,7 @@ export class ProxyForwarder {
       const reactiveRectifierResult = await tryApplyReactiveRectifier({
         error,
         provider: attempt.provider,
+        baseUrl: attempt.baseUrl,
         requestSession: attempt.session,
         persistSession: session,
         errorMessage,
@@ -6445,6 +6495,7 @@ export class ProxyForwarder {
           thinkingBudgetRetried: false,
           thinkingEffortConflictRetried: false,
           geminiFunctionIdRetried: false,
+          deepSeekResponsesReasoningRetried: false,
         },
         settled: false,
         thresholdTriggered: false,
@@ -7692,6 +7743,7 @@ export class ProxyForwarder {
           thinkingBudgetRetried: false,
           thinkingEffortConflictRetried: false,
           geminiFunctionIdRetried: false,
+          deepSeekResponsesReasoningRetried: false,
         },
         settled: false,
         thresholdTriggered: false,
@@ -7797,7 +7849,9 @@ export class ProxyForwarder {
           attempt.dispatched = true;
           session.lastDispatchedCodexAudit = attempt.session.codexAttempt?.audit;
         },
-        onLocalAdmissionWait
+        onLocalAdmissionWait,
+        undefined,
+        session
       )
         .then(async (response) => {
           const runtime = attempt.session as ProxySessionWithAttemptRuntime;
@@ -8026,6 +8080,7 @@ export class ProxyForwarder {
           const rectifier = await tryApplyReactiveRectifier({
             error: lastError,
             provider,
+            baseUrl: attempt.baseUrl,
             requestSession: attempt.session,
             persistSession: session,
             errorMessage,

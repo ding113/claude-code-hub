@@ -140,6 +140,20 @@ export function isDeepSeekResponsesThinkingEnabled(
   return !(typeof effort === "string" && effort.toLowerCase() === "none");
 }
 
+export type DeepSeekResponsesReasoningRectifierTrigger = "reasoning_text_required";
+
+/**
+ * Detect the official DeepSeek replay-validation error that can be repaired by
+ * adding/moving the protocol-required plaintext reasoning_text placeholder.
+ */
+export function detectDeepSeekResponsesReasoningRectifierTrigger(
+  errorMessage: string
+): DeepSeekResponsesReasoningRectifierTrigger | null {
+  if (!/reasoning_text/i.test(errorMessage)) return null;
+  if (!/(thinking\s+mode|passed\s+back\s+to\s+the\s+api)/i.test(errorMessage)) return null;
+  return "reasoning_text_required";
+}
+
 export function shouldRectifyDeepSeekResponsesReasoning(
   context: DeepSeekResponsesReasoningRectifierContext
 ): boolean {

@@ -97,6 +97,7 @@ const FULL_COLUMNS = [
 // 历史世代字段集（冻结）：passThrough 世代之前的 schema 没有以下五列，
 // 但仍包含 enableThinkingEffortConflictRectifier / allowNonConversationEndpointProviderFallback。
 const PASS_THROUGH_ERA_OMIT = [
+  "enableDeepSeekResponsesReasoningRectifier",
   "legacyHedgeMaxInFlight",
   "billHedgeLosers",
   "billNonSuccessfulRequests",
@@ -242,6 +243,7 @@ describe("SystemSettings：列降级阶梯的尝试序列锁定", () => {
     expect(selections[passThroughIndex]).toContain("enableThinkingEffortConflictRectifier");
     expect(selections[passThroughIndex]).toContain("allowNonConversationEndpointProviderFallback");
     expect(selections[passThroughIndex]).not.toContain("passThroughUpstreamErrorMessage");
+    expect(selections[passThroughIndex]).not.toContain("enableDeepSeekResponsesReasoningRectifier");
 
     // 世代字段集选出的真实值要透传，缺失列由 transformer 落默认值。
     expect(result.siteTitle).toBe("Era Row");
