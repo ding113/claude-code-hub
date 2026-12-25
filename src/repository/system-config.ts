@@ -786,10 +786,6 @@ export async function updateSystemSettings(
   payload: UpdateSystemSettingsInput,
   executor: SystemSettingsMutationExecutor = db
 ): Promise<SystemSettings> {
-  if (executor === db && typeof (db as { transaction?: unknown }).transaction === "function") {
-    return db.transaction((tx) => updateSystemSettings(payload, tx));
-  }
-
   try {
     const current = await getSystemSettings();
 
@@ -1079,6 +1075,18 @@ export async function updateSystemSettings(
 
         if (updated) {
           continue;
+        }
+
+        // 如果降级将剥离显式关闭的 DeepSeek Responses 整流器开关，
+        // 必须在执行任何降级 UPDATE 之前立即拒绝，避免先提交其他字段再报错。
+        if (
+          payload.enableDeepSeekResponsesReasoningRectifier === false &&
+          !(
+            "enableDeepSeekResponsesReasoningRectifier" in prunedUpdates &&
+            "enableDeepSeekResponsesReasoningRectifier" in prunedReturning
+          )
+        ) {
+          throw new DeepSeekResponsesReasoningRectifierMigrationRequiredError();
         }
 
         try {

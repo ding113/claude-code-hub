@@ -369,6 +369,27 @@ describe("routing control socket", () => {
     expect(marker.headers.get("cache-control")).toBe("no-cache, no-transform");
     await marker.arrayBuffer();
   });
+  it.each(["no-cache, x-no-transform", 'no-cache, ext="no-transform"'])(
+    "still appends no-transform when cache-control only contains %s",
+    async (cacheControl) => {
+      const raw = await callRoutingCore("/stream", { id: "ext-directive" });
+      const response = gateResponse(raw, { status: 200 });
+      if (!response) throw new Error("not parked");
+      const marker = await handoffStream(
+        response,
+        async (source) =>
+          new Response(Readable.toWeb(source) as ReadableStream<Uint8Array>, {
+            headers: {
+              "content-type": "text/event-stream",
+              "cache-control": cacheControl,
+            },
+          }),
+        vi.fn()
+      );
+      expect(marker.headers.get("cache-control")).toBe(`${cacheControl}, no-transform`);
+      await marker.arrayBuffer();
+    }
+  );
   it.each(["no-space", "upstream"])("distinguishes gate failures from %s", async (id) => {
     const source = await callRoutingCore("/park", { id });
     const response = gateResponse(source, {});

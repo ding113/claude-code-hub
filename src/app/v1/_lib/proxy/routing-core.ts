@@ -313,7 +313,11 @@ export async function handoffStream(
     headers.delete("content-length");
     // Go swaps in the plain upstream bytes, so Next must not encode the marker.
     const cacheControl = headers.get("cache-control");
-    if (!cacheControl || !/\bno-transform\b/i.test(cacheControl)) {
+    const hasNoTransform =
+      cacheControl
+        ?.split(",")
+        .some((directive) => directive.trim().toLowerCase() === "no-transform") ?? false;
+    if (!hasNoTransform) {
       headers.append("cache-control", "no-transform");
     }
     headers.set(STREAM_HEADER, id);
