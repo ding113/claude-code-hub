@@ -8877,6 +8877,12 @@ export class ProxyForwarder {
         return;
       }
       if (action.type === "terminal_failure") {
+        // Another attempt may have published a non-retryable client error while
+        // this handler was awaiting. Preserve it instead of masking it as 503.
+        if (lastError && lastErrorCategory === ErrorCategory.NON_RETRYABLE_CLIENT_ERROR) {
+          await settleFailure(lastError, { preserveBinding: true });
+          return;
+        }
         await settleFailure(ProxyForwarder.buildAllProvidersUnavailableError(lastError), {
           cancellationKind: terminalCancellationKind,
         });
