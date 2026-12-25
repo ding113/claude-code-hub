@@ -8180,6 +8180,10 @@ export class ProxyForwarder {
               routingRound: attempt.traceRound,
               modelRedirect: getAttemptModelRedirect(attempt),
             });
+            // The repaired retry is no longer the previous client error; clear the
+            // shared terminal state so a deadline during the retry is not masked by it.
+            lastError = null;
+            lastErrorCategory = null;
             try {
               await launch(provider, attempt.kind, {
                 attemptSession: attempt.session,
@@ -8880,7 +8884,10 @@ export class ProxyForwarder {
         // Another attempt may have published a non-retryable client error while
         // this handler was awaiting. Preserve it instead of masking it as 503.
         if (lastError && lastErrorCategory === ErrorCategory.NON_RETRYABLE_CLIENT_ERROR) {
-          await settleFailure(lastError, { preserveBinding: true });
+          await settleFailure(lastError, {
+            preserveBinding: true,
+            cancellationKind: terminalCancellationKind,
+          });
           return;
         }
         await settleFailure(ProxyForwarder.buildAllProvidersUnavailableError(lastError), {
