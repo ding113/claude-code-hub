@@ -676,10 +676,11 @@ async function systemSettingsColumnExists(
   }
   const result = await executor.execute(sql`
     SELECT 1
-    FROM information_schema.columns
-    WHERE table_schema = current_schema()
-      AND table_name = 'system_settings'
-      AND column_name = ${columnName}
+    FROM pg_catalog.pg_attribute
+    WHERE attrelid = to_regclass('system_settings')
+      AND attname = ${columnName}
+      AND attnum > 0
+      AND NOT attisdropped
     LIMIT 1
   `);
   if (Array.isArray(result)) {
@@ -785,6 +786,10 @@ export async function updateSystemSettings(
   payload: UpdateSystemSettingsInput,
   executor: SystemSettingsMutationExecutor = db
 ): Promise<SystemSettings> {
+  if (executor === db && typeof (db as { transaction?: unknown }).transaction === "function") {
+    return db.transaction((tx) => updateSystemSettings(payload, tx));
+  }
+
   try {
     const current = await getSystemSettings();
 

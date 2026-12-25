@@ -6972,4 +6972,186 @@ describe("ProxyForwarder - first-byte hedge scheduling", () => {
       vi.useRealTimers();
     }
   });
+
+  test("Discovery treats an exhausted DeepSeek reasoning rectifier match as non-retryable 400 without circuit failure", async () => {
+    const deepseek = createProvider({
+      id: 86,
+      name: "deepseek",
+      url: "https://api.deepseek.com",
+      providerType: "codex",
+      codexReasoningEffortPreference: "medium",
+    });
+    const session = createSession();
+    session.requestUrl = new URL("https://example.com/v1/responses");
+    session.originalFormat = "response";
+    session.request = {
+      model: "deepseek-reasoner",
+      message: {
+        model: "deepseek-reasoner",
+        stream: true,
+        input: [
+          { type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] },
+          {
+            type: "reasoning",
+            summary: [],
+            content: [{ type: "reasoning_text", text: "already" }],
+          },
+          { type: "function_call", call_id: "c1", name: "t", arguments: "{}" },
+          { type: "function_call_output", call_id: "c1", output: "ok" },
+        ],
+      },
+      log: "(test)",
+    };
+    session.authState = {
+      success: true,
+      user: null,
+      key: { id: 22 },
+      apiKey: null,
+    } as typeof session.authState;
+    setProviderWithSessionRef(session, deepseek);
+    mocks.getCachedSystemSettings.mockResolvedValue({
+      discoveryEnabled: true,
+      discoveryConcurrency: 2,
+      maxDiscoveryRounds: 1,
+      discoverySlaMs: 100,
+      stickySlaMs: 100,
+      racingTotalTimeoutMs: 500,
+      stickyTimeoutCooldownMs: 300_000,
+      enableDeepSeekResponsesReasoningRectifier: true,
+    });
+    mocks.pickDiscoveryProviders.mockResolvedValueOnce([]);
+    mocks.categorizeErrorAsync.mockResolvedValueOnce(ProxyErrorCategory.PROVIDER_ERROR);
+
+    const reasoningError = new UpstreamProxyError(
+      'Provider returned 400: Bad Request | Upstream: {"error":{"message":"The reasoning_text in the thinking mode must be passed back to the API.","type":"invalid_request_error","param":null,"code":"invalid_request_error"}}',
+      400,
+      {
+        body: "",
+        providerId: deepseek.id,
+        providerName: deepseek.name,
+      }
+    );
+
+    const doForward = vi.spyOn(
+      ProxyForwarder as unknown as {
+        doForward: (...args: unknown[]) => Promise<Response>;
+      },
+      "doForward"
+    );
+    doForward.mockRejectedValueOnce(reasoningError);
+
+    const thrown = await ProxyForwarder.send(session).catch((err) => err);
+    expect(thrown).toBe(reasoningError);
+    expect(thrown.statusCode).toBe(400);
+    expect(doForward).toHaveBeenCalledTimes(1);
+    expect(mocks.recordFailure).not.toHaveBeenCalled();
+    expect(session.getProviderChain()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: deepseek.id,
+          reason: "client_error_non_retryable",
+          statusCode: 400,
+        }),
+      ])
+    );
+  });
+
+  test("Discovery records the attempt-local error in rectifier retry audit when a peer fails concurrently", async () => {
+    const initial = createProvider({
+      id: 1,
+      name: "initial",
+      limitConcurrentSessions: 1,
+    });
+    const peer = createProvider({
+      id: 2,
+      name: "peer",
+      limitConcurrentSessions: 1,
+    });
+    const session = createSession();
+    session.authState = {
+      success: true,
+      user: null,
+      key: { id: 22 },
+      apiKey: null,
+    } as typeof session.authState;
+    setProviderWithSessionRef(session, initial);
+    withThinkingBlocks(session);
+    mocks.getCachedSystemSettings.mockResolvedValue({
+      discoveryEnabled: true,
+      discoveryConcurrency: 2,
+      maxDiscoveryRounds: 1,
+      discoverySlaMs: 500,
+      stickySlaMs: 500,
+      racingTotalTimeoutMs: 1_000,
+      stickyTimeoutCooldownMs: 300_000,
+      enableThinkingSignatureRectifier: true,
+    });
+    mocks.pickDiscoveryProviders.mockResolvedValueOnce([peer]);
+
+    const signatureError = new UpstreamProxyError("Invalid `signature` in `thinking` block", 400, {
+      body: '{"error":"invalid_signature"}',
+      providerId: initial.id,
+      providerName: initial.name,
+    });
+    const peerError = new UpstreamProxyError("Peer gateway exploded", 502, {
+      body: '{"error":"peer_502"}',
+      providerId: peer.id,
+      providerName: peer.name,
+    });
+
+    let releaseInitialCategorize: (() => void) | null = null;
+    const initialCategorizePending = new Promise<void>((resolve) => {
+      releaseInitialCategorize = resolve;
+    });
+    let initialCategorizeStarted: (() => void) | null = null;
+    const waitInitialCategorizeStarted = new Promise<void>((resolve) => {
+      initialCategorizeStarted = resolve;
+    });
+
+    mocks.categorizeErrorAsync.mockImplementation(async (err: unknown) => {
+      if (err === signatureError) {
+        initialCategorizeStarted?.();
+        await initialCategorizePending;
+        return ProxyErrorCategory.NON_RETRYABLE_CLIENT_ERROR;
+      }
+      return ProxyErrorCategory.PROVIDER_ERROR;
+    });
+
+    let initialAttempts = 0;
+    const doForward = vi.spyOn(
+      ProxyForwarder as unknown as {
+        doForward: (...args: unknown[]) => Promise<Response>;
+      },
+      "doForward"
+    );
+    doForward.mockImplementation(async (attemptSession) => {
+      const runtime = attemptSession as ProxySession & AttemptRuntime;
+      if (runtime.provider?.id === initial.id) {
+        initialAttempts += 1;
+        if (initialAttempts === 1) throw signatureError;
+        return new Response(
+          'data: {"type":"content_block_delta","delta":{"text":"rectified-ok"}}\n\n',
+          { headers: { "content-type": "text/event-stream" } }
+        );
+      }
+
+      await waitInitialCategorizeStarted;
+      // Fail peer so peer overwrites shared lastError before initial resumes into tryApplyReactiveRectifier
+      queueMicrotask(() => {
+        setTimeout(() => releaseInitialCategorize?.(), 10);
+      });
+      throw peerError;
+    });
+
+    const response = await ProxyForwarder.send(session);
+    expect(await response.text()).toContain('"rectified-ok"');
+
+    const retryEntry = session
+      .getProviderChain()
+      .find((item) => item.id === initial.id && item.reason === "retry_failed");
+    expect(retryEntry).toBeDefined();
+    expect(retryEntry?.statusCode).toBe(400);
+    expect(retryEntry?.errorMessage).toContain("Invalid `signature` in `thinking` block");
+    expect(retryEntry?.errorMessage).not.toContain("Peer gateway exploded");
+  });
 });

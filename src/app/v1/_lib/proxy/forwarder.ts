@@ -8135,7 +8135,23 @@ export class ProxyForwarder {
             }
             return;
           }
-          if (rectifier.matched && rectifier.applied) {
+          if (rectifier.matched && !rectifier.applied) {
+            if (rectifier.reason === "not_applicable") {
+              logger.info(
+                `ProxyForwarder: ${getReactiveRectifierDisplayName(
+                  rectifier.rectifierType
+                )} not applicable in discovery, skipping retry`,
+                {
+                  providerId: provider.id,
+                  providerName: provider.name,
+                  trigger: rectifier.trigger,
+                  attemptNumber: attempt.requestAttemptCount,
+                }
+              );
+            }
+            lastError = attemptError;
+            lastErrorCategory = ErrorCategory.NON_RETRYABLE_CLIENT_ERROR;
+          } else if (rectifier.matched && rectifier.applied) {
             const reservationEpoch = coordinator.epochs;
             const retrySetupReservation: DiscoveryRetrySetupReservation = {
               purpose: "rectifier_retry",
@@ -8160,7 +8176,7 @@ export class ProxyForwarder {
             }
             attempt.pending = false;
             cleanupAttempt(attempt, null, {
-              statusCode: lastError instanceof ProxyError ? lastError.statusCode : undefined,
+              statusCode: attemptError instanceof ProxyError ? attemptError.statusCode : undefined,
               reason: "rectifier_retry",
             });
             session.addProviderToChain(provider, {
@@ -8168,8 +8184,8 @@ export class ProxyForwarder {
                 provider,
                 attempt.endpointAudit,
                 attempt.sequence,
-                lastError,
-                errorMessage,
+                attemptError,
+                attemptErrorMessage,
                 rectifier.requestDetailsBeforeRectify,
                 rawCrossProviderFallbackEnabled
               ),
@@ -8275,7 +8291,7 @@ export class ProxyForwarder {
                   attempt.endpointAudit,
                   attempt.sequence,
                   lastError,
-                  errorMessage,
+                  rectifier.matched ? attemptErrorMessage : errorMessage,
                   buildRequestDetails(session),
                   buildMatchedRuleDetails(await getErrorDetectionResultAsync(lastError)),
                   rawCrossProviderFallbackEnabled

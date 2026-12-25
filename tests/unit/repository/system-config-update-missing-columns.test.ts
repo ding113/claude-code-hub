@@ -784,4 +784,159 @@ describe("SystemSettings：数据库缺列时的保存兜底", () => {
 
     vi.useRealTimers();
   });
+
+  test("systemSettingsColumnExists 应按 search_path 解析的表关系查询 pg_attribute", async () => {
+    vi.resetModules();
+
+    const now = new Date("2026-01-04T00:00:00.000Z");
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+
+    const selectMock = vi.fn(() =>
+      createThenableQuery([
+        {
+          id: 1,
+          siteTitle: "CC Hub",
+          allowGlobalUsageView: false,
+          currencyDisplay: "USD",
+          billingModelSource: "original",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ])
+    );
+
+    const executedSql: string[] = [];
+    const executeMock = vi.fn(async (statement: unknown) => {
+      const chunks = (statement as { queryChunks?: unknown[] })?.queryChunks ?? [];
+      executedSql.push(
+        chunks
+          .map((chunk) => {
+            const value = (chunk as { value?: unknown })?.value;
+            return Array.isArray(value) ? value.join("") : String(chunk);
+          })
+          .join("")
+      );
+      return [];
+    });
+
+    vi.doMock("@/drizzle/db", () => ({
+      db: {
+        select: selectMock,
+        update: vi.fn(),
+        insert: vi.fn(() => createThenableQuery([])),
+        execute: executeMock,
+      },
+    }));
+
+    const { updateSystemSettings } = await import("@/repository/system-config");
+
+    await expect(
+      updateSystemSettings({ enableDeepSeekResponsesReasoningRectifier: false })
+    ).rejects.toMatchObject({
+      errorCode: "DEEPSEEK_RESPONSES_REASONING_RECTIFIER_MIGRATION_REQUIRED",
+    });
+
+    expect(executeMock).toHaveBeenCalledTimes(1);
+    expect(executedSql[0]).toContain("pg_catalog.pg_attribute");
+    expect(executedSql[0]).toContain("to_regclass('system_settings')");
+    expect(executedSql[0]).not.toContain("current_schema()");
+
+    vi.useRealTimers();
+  });
+
+  test("默认 db 路径在降级更新后触发 rectifier 迁移错误时应通过事务回滚其他字段", async () => {
+    vi.resetModules();
+
+    const now = new Date("2026-01-04T00:00:00.000Z");
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+
+    const selectMock = vi.fn(() =>
+      createThenableQuery([
+        {
+          id: 1,
+          siteTitle: "CC Hub",
+          allowGlobalUsageView: false,
+          currencyDisplay: "USD",
+          billingModelSource: "original",
+          createdAt: now,
+          updatedAt: now,
+        },
+      ])
+    );
+
+    let rolledBack = false;
+    let committed = false;
+    const txExecuteMock = vi.fn(async (statement: unknown) => {
+      const chunks = (statement as { queryChunks?: unknown[] })?.queryChunks ?? [];
+      const text = chunks
+        .map((chunk) => {
+          const value = (chunk as { value?: unknown })?.value;
+          return Array.isArray(value) ? value.join("") : String(chunk);
+        })
+        .join("");
+      if (text.includes("pg_catalog.pg_attribute")) {
+        // 模拟 rectifier 列存在，但同批另一个较早的新列缺失导致降级重试剥离了 rectifier 列
+        return [{ "?column?": 1 }];
+      }
+      return [];
+    });
+
+    const rejectedUpdateQuery = createThenableQuery([] as unknown[]);
+    rejectedUpdateQuery.returning = vi.fn(() => Promise.reject({ code: "42703" }));
+    const downgradedUpdateQuery = createThenableQuery([
+      {
+        id: 1,
+        siteTitle: "Partial Title",
+        allowGlobalUsageView: false,
+        currencyDisplay: "USD",
+        billingModelSource: "original",
+        createdAt: now,
+        updatedAt: now,
+      },
+    ]);
+    const txUpdateMock = vi
+      .fn()
+      .mockReturnValueOnce(rejectedUpdateQuery)
+      .mockReturnValueOnce(downgradedUpdateQuery);
+
+    const transactionMock = vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => {
+      try {
+        const result = await fn({ update: txUpdateMock, execute: txExecuteMock });
+        committed = true;
+        return result;
+      } catch (error) {
+        rolledBack = true;
+        throw error;
+      }
+    });
+
+    vi.doMock("@/drizzle/db", () => ({
+      db: {
+        select: selectMock,
+        update: vi.fn(),
+        insert: vi.fn(() => createThenableQuery([])),
+        execute: vi.fn(async () => []),
+        transaction: transactionMock,
+      },
+    }));
+
+    const { updateSystemSettings } = await import("@/repository/system-config");
+
+    await expect(
+      updateSystemSettings({
+        siteTitle: "Partial Title",
+        enableDeepSeekResponsesReasoningRectifier: false,
+      })
+    ).rejects.toMatchObject({
+      errorCode: "DEEPSEEK_RESPONSES_REASONING_RECTIFIER_MIGRATION_REQUIRED",
+    });
+
+    expect(transactionMock).toHaveBeenCalledTimes(1);
+    expect(rolledBack).toBe(true);
+    expect(committed).toBe(false);
+
+    vi.useRealTimers();
+  });
 });
