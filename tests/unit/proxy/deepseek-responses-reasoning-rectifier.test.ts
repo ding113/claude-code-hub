@@ -5,6 +5,7 @@ import {
   isOfficialDeepSeekResponsesBaseUrl,
   normalizeDeepSeekResponsesReasoningInput,
   rectifyDeepSeekResponsesReasoning,
+  rectifyDeepSeekResponsesReasoningBody,
   shouldRectifyDeepSeekResponsesReasoning,
 } from "@/app/v1/_lib/proxy/deepseek-responses-reasoning-rectifier";
 
@@ -448,6 +449,9 @@ describe("DeepSeek Responses reactive trigger detection", () => {
     expect(rectifyDeepSeekResponsesReasoning({ input }, "none").applied).toBe(false);
     expect(
       rectifyDeepSeekResponsesReasoning({ reasoning: { effort: "none" }, input }, "high").applied
+    ).toBe(true);
+    expect(
+      rectifyDeepSeekResponsesReasoningBody({ reasoning: { effort: "none" }, input }).applied
     ).toBe(true);
   });
 });

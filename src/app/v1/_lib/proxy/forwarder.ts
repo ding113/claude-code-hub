@@ -103,6 +103,7 @@ import {
   detectDeepSeekResponsesReasoningRectifierTrigger,
   isOfficialDeepSeekResponsesBaseUrl,
   rectifyDeepSeekResponsesReasoning,
+  rectifyDeepSeekResponsesReasoningBody,
   shouldRectifyDeepSeekResponsesReasoning,
 } from "./deepseek-responses-reasoning-rectifier";
 import { acquireDetachedStreamLease } from "./detached-stream-budget";
@@ -1332,8 +1333,8 @@ type ReactiveRectifierDescriptor<
   /** “同供应商仅重试一次”状态读写 */
   hasRetried(state: ReactiveRectifierRetryState): boolean;
   markRetried(state: ReactiveRectifierRetryState): void;
-  /** 原地整流请求体（可读取 provider 级覆盖偏好） */
-  rectify(message: Record<string, unknown>, context: { provider: Provider }): TRectified;
+  /** 原地整流请求体 */
+  rectify(message: Record<string, unknown>): TRectified;
   /** 构造 special-setting 审计对象（payload 形状必须与历史实现保持一致） */
   buildAuditSetting(
     rectified: TRectified,
@@ -1464,8 +1465,8 @@ const deepSeekResponsesReasoningRectifierDescriptor: ReactiveRectifierDescriptor
   markRetried: (state) => {
     state.deepSeekResponsesReasoningRetried = true;
   },
-  rectify: (message, context) =>
-    rectifyDeepSeekResponsesReasoning(message, context.provider.codexReasoningEffortPreference),
+  // The upstream trigger confirms thinking mode even if a final filter changed the effort.
+  rectify: rectifyDeepSeekResponsesReasoningBody,
   buildAuditSetting: (rectified, context) => ({
     type: "deepseek_responses_reasoning_rectifier",
     scope: "request",
@@ -1601,7 +1602,7 @@ async function tryApplyReactiveRectifier(params: {
       requestSession.request.message as Record<string, unknown>
     );
     requestSession.request.message = mutableMessage;
-    const rectified = descriptor.rectify(mutableMessage, { provider });
+    const rectified = descriptor.rectify(mutableMessage);
 
     addSpecialSettingForPersistence(
       requestSession,
@@ -4012,14 +4013,10 @@ export class ProxyForwarder {
               pathname: requestPath,
               baseUrl: effectiveBaseUrl,
               message: messageToSend,
-              reasoningEffortPreference: provider.codexReasoningEffortPreference,
             }) &&
             ((await getCachedSystemSettings()).enableDeepSeekResponsesReasoningRectifier ?? true)
           ) {
-            const deepSeekReasoningRectified = rectifyDeepSeekResponsesReasoning(
-              messageToSend,
-              provider.codexReasoningEffortPreference
-            );
+            const deepSeekReasoningRectified = rectifyDeepSeekResponsesReasoning(messageToSend);
             if (deepSeekReasoningRectified.applied) {
               const auditTarget = auditSession ?? session;
               addSpecialSettingForPersistence(session, auditTarget, {

@@ -7,6 +7,7 @@ import { NextIntlClientProvider } from "next-intl";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { SystemSettingsForm } from "@/app/[locale]/settings/config/_components/system-settings-form";
 import type { SystemSettings } from "@/types/system-config";
+import { DEEPSEEK_RESPONSES_REASONING_RECTIFIER_MIGRATION_REQUIRED_ERROR_CODE } from "@/lib/validation/deepseek-responses-reasoning-settings";
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ refresh: vi.fn() }),
@@ -21,9 +22,10 @@ vi.mock("@/actions/request-filters", () => ({
   getDistinctProviderGroupsAction: vi.fn(async () => ({ ok: true, data: [] })),
 }));
 
-vi.mock("sonner", () => ({
+const sonnerMocks = vi.hoisted(() => ({
   toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() },
 }));
+vi.mock("sonner", () => sonnerMocks);
 
 const baseSettings = {
   siteTitle: "CC Hub",
@@ -144,12 +146,31 @@ describe("SystemSettingsForm DeepSeek Responses reasoning rectifier toggle", () 
     unmount();
   });
 
+  test("shows the localized migration message when saving returns the migration error code", async () => {
+    systemConfigActionMocks.saveSystemSettings.mockResolvedValueOnce({
+      ok: false,
+      error: "migration required",
+      errorCode: DEEPSEEK_RESPONSES_REASONING_RECTIFIER_MIGRATION_REQUIRED_ERROR_CODE,
+    });
+    const { unmount } = render(
+      <SystemSettingsForm initialSettings={baseSettings} replayDefaultEnabled={true} />
+    );
+
+    await submitForm();
+
+    expect(sonnerMocks.toast.error).toHaveBeenCalledWith(
+      loadMessages("en").settings.config.form.deepSeekResponsesReasoningRectifierMigrationRequired
+    );
+    unmount();
+  });
+
   test("all locales define DeepSeek Responses reasoning rectifier labels", () => {
     const locales = ["zh-CN", "zh-TW", "en", "ja", "ru"] as const;
     for (const locale of locales) {
       const config = loadMessages(locale).settings.config;
       expect(config.form.enableDeepSeekResponsesReasoningRectifier).toBeTruthy();
       expect(config.form.enableDeepSeekResponsesReasoningRectifierDesc).toBeTruthy();
+      expect(config.form.deepSeekResponsesReasoningRectifierMigrationRequired).toBeTruthy();
     }
   });
 });

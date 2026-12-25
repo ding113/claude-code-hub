@@ -242,23 +242,32 @@ describe("ProxyForwarder - DeepSeek Responses reactive rectifier", () => {
     );
   });
 
-  test("does not retry when the provider explicitly disables reasoning effort", async () => {
+  test("repairs the history when the official reasoning_text error proves thinking mode was active", async () => {
     const session = createSession();
     session.setProvider(createDeepSeekProvider("https://api.deepseek.com", "none"));
     const doForward = vi.spyOn(ProxyForwarder as any, "doForward");
-    doForward.mockImplementation(async () => {
+    doForward.mockImplementationOnce(async () => {
       throw new ProxyError(DEEPSEEK_REASONING_ERROR, 400, {
         body: "",
         providerId: 86,
         providerName: "deepseek",
       });
     });
+    doForward.mockImplementationOnce(async (s: ProxySession) => {
+      const input = (s.request.message as Record<string, unknown>).input as Array<{
+        type?: string;
+      }>;
+      expect(input[1]?.type).toBe("reasoning");
+      expect(input[2]?.type).toBe("function_call");
+      return okResponse();
+    });
 
-    await expect(ProxyForwarder.send(session)).rejects.toThrow();
+    const response = await ProxyForwarder.send(session);
 
-    expect(doForward).toHaveBeenCalledTimes(1);
+    expect(response.status).toBe(200);
+    expect(doForward).toHaveBeenCalledTimes(2);
     const special = JSON.stringify(session.getSpecialSettings() ?? []);
     expect(special).toContain("deepseek_responses_reasoning_rectifier");
-    expect(special).toContain('"hit":false');
+    expect(special).toContain('"insertedReasoningItems":1');
   });
 });

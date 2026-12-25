@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveEndpointPolicy } from "@/app/v1/_lib/proxy/endpoint-policy";
 import { ProxyForwarder } from "@/app/v1/_lib/proxy/forwarder";
 import { ProxySession } from "@/app/v1/_lib/proxy/session";
+import { requestFilterEngine } from "@/lib/request-filter-engine";
 import type { Provider } from "@/types/provider";
 
 const mocks = vi.hoisted(() => ({
@@ -308,6 +309,88 @@ describe("ProxyForwarder - DeepSeek Responses reasoning rectifier", () => {
     expect(shadow.getSpecialSettings()).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ type: "deepseek_responses_reasoning_rectifier", hit: true }),
+      ])
+    );
+  });
+
+  it("skips proactive repair when the final filter disables thinking despite provider preference", async () => {
+    const session = createSession([
+      { type: "message", role: "user", content: "check" },
+      { type: "function_call", call_id: "c1", name: "probe", arguments: "{}" },
+      { type: "function_call_output", call_id: "c1", output: "7" },
+    ]);
+    const provider = { ...createProvider(), codexReasoningEffortPreference: "high" } as Provider;
+    vi.mocked(requestFilterEngine.applyFinal).mockImplementationOnce(async (_session, message) => {
+      (message as Record<string, unknown>).reasoning = { effort: "none" };
+    });
+    let capturedBody: string | null = null;
+
+    vi.spyOn(ProxyForwarder as never, "fetchWithoutAutoDecode").mockImplementationOnce(
+      async (_url: string, init: { body?: unknown }) => {
+        if (typeof init.body === "string") capturedBody = init.body;
+        return okResponse();
+      }
+    );
+
+    const { doForward } = ProxyForwarder as unknown as {
+      doForward: (session: ProxySession, provider: Provider, baseUrl: string) => Promise<Response>;
+    };
+    await doForward(session, provider, provider.url);
+
+    const sent = JSON.parse(capturedBody!) as {
+      input: Array<{ type?: string }>;
+      reasoning?: unknown;
+    };
+    expect(sent.reasoning).toEqual({ effort: "none" });
+    expect(sent.input[1]?.type).toBe("function_call");
+    expect(
+      session
+        .getSpecialSettings()
+        ?.some((setting) => setting.type === "deepseek_responses_reasoning_rectifier") ?? false
+    ).toBe(false);
+  });
+
+  it("repairs when the final filter enables thinking despite provider preference none", async () => {
+    const session = createSession([
+      { type: "message", role: "user", content: "check" },
+      { type: "function_call", call_id: "c1", name: "probe", arguments: "{}" },
+      { type: "function_call_output", call_id: "c1", output: "7" },
+    ]);
+    const provider = { ...createProvider(), codexReasoningEffortPreference: "none" } as Provider;
+    vi.mocked(requestFilterEngine.applyFinal).mockImplementationOnce(async (_session, message) => {
+      (message as Record<string, unknown>).reasoning = { effort: "high" };
+    });
+    let capturedBody: string | null = null;
+
+    vi.spyOn(ProxyForwarder as never, "fetchWithoutAutoDecode").mockImplementationOnce(
+      async (_url: string, init: { body?: unknown }) => {
+        if (typeof init.body === "string") capturedBody = init.body;
+        return okResponse();
+      }
+    );
+
+    const { doForward } = ProxyForwarder as unknown as {
+      doForward: (session: ProxySession, provider: Provider, baseUrl: string) => Promise<Response>;
+    };
+    await doForward(session, provider, provider.url);
+
+    const sent = JSON.parse(capturedBody!) as {
+      input: Array<{ type?: string }>;
+      reasoning?: unknown;
+    };
+    expect(sent.reasoning).toEqual({ effort: "high" });
+    expect(sent.input[1]).toEqual({
+      type: "reasoning",
+      summary: [],
+      content: [{ type: "reasoning_text", text: " " }],
+    });
+    expect(sent.input[2]?.type).toBe("function_call");
+    expect(session.getSpecialSettings()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: "deepseek_responses_reasoning_rectifier",
+          insertedReasoningItems: 1,
+        }),
       ])
     );
   });

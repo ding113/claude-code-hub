@@ -6,6 +6,7 @@ import { db } from "@/drizzle/db";
 import { systemSettings } from "@/drizzle/schema";
 import { logger } from "@/lib/logger";
 import { DEFAULT_SITE_TITLE } from "@/lib/site-title";
+import { DeepSeekResponsesReasoningRectifierMigrationRequiredError } from "@/lib/validation/deepseek-responses-reasoning-settings";
 import { REPLAY_CACHE_TTL_MINUTES_DEFAULT } from "@/lib/validation/replay-settings";
 import {
   DEFAULT_FAKE_STREAMING_WHITELIST,
@@ -666,6 +667,28 @@ async function runUpdateAttempt<T>(
   }
 }
 
+async function systemSettingsColumnExists(
+  executor: SystemSettingsMutationExecutor,
+  columnName: string
+): Promise<boolean> {
+  if (typeof executor.execute !== "function") {
+    return true;
+  }
+  const result = await executor.execute(sql`
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = current_schema()
+      AND table_name = 'system_settings'
+      AND column_name = ${columnName}
+    LIMIT 1
+  `);
+  if (Array.isArray(result)) {
+    return result.length > 0;
+  }
+  const rows = (result as { rows?: unknown[] } | null | undefined)?.rows;
+  return Array.isArray(rows) && rows.length > 0;
+}
+
 async function performSettingsUpdate(
   executor: SystemSettingsMutationExecutor,
   updates: Partial<typeof systemSettings.$inferInsert>,
@@ -1016,6 +1039,13 @@ export async function updateSystemSettings(
       updates.enableMemoryAdmission = payload.enableMemoryAdmission;
     }
 
+    if (
+      payload.enableDeepSeekResponsesReasoningRectifier === false &&
+      !(await systemSettingsColumnExists(executor, "enable_deepseek_responses_reasoning_rectifier"))
+    ) {
+      throw new DeepSeekResponsesReasoningRectifierMigrationRequiredError();
+    }
+
     let updated;
     try {
       updated = await performSettingsUpdate(
@@ -1078,9 +1108,7 @@ export async function updateSystemSettings(
       settings.enableDeepSeekResponsesReasoningRectifier !==
         payload.enableDeepSeekResponsesReasoningRectifier
     ) {
-      throw new Error(
-        "system_settings 表缺少 enable_deepseek_responses_reasoning_rectifier 列，请执行数据库迁移以升级数据库结构。"
-      );
+      throw new DeepSeekResponsesReasoningRectifierMigrationRequiredError();
     }
 
     return settings;

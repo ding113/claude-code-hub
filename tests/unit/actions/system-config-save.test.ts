@@ -53,6 +53,10 @@ vi.mock("@/lib/public-status/rebuild-hints", () => ({
 
 // Import the action after mocks are set up
 import { saveSystemSettings } from "@/actions/system-config";
+import {
+  DEEPSEEK_RESPONSES_REASONING_RECTIFIER_MIGRATION_REQUIRED_ERROR_CODE,
+  DeepSeekResponsesReasoningRectifierMigrationRequiredError,
+} from "@/lib/validation/deepseek-responses-reasoning-settings";
 
 describe("saveSystemSettings", () => {
   beforeEach(() => {
@@ -419,6 +423,21 @@ describe("saveSystemSettings", () => {
         enableHighConcurrencyMode: true,
       })
     );
+  });
+
+  it("should return a stable migration error code for the DeepSeek rectifier setting", async () => {
+    updateSystemSettingsMock.mockRejectedValue(
+      new DeepSeekResponsesReasoningRectifierMigrationRequiredError()
+    );
+
+    const result = await saveSystemSettings({
+      enableDeepSeekResponsesReasoningRectifier: false,
+    });
+
+    expect(result).toMatchObject({
+      ok: false,
+      errorCode: DEEPSEEK_RESPONSES_REASONING_RECTIFIER_MIGRATION_REQUIRED_ERROR_CODE,
+    });
   });
 
   it("should pass enableMemoryAdmission through validation and save, then invalidate the cache", async () => {

@@ -512,6 +512,7 @@ describe("SystemSettings：数据库缺列时的保存兜底", () => {
     const result = await updateSystemSettings({
       siteTitle: "Updated Title",
       codexPriorityBillingSource: "actual",
+      enableDeepSeekResponsesReasoningRectifier: true,
     });
 
     expect(result.siteTitle).toBe("Updated Title");
@@ -720,7 +721,7 @@ describe("SystemSettings：数据库缺列时的保存兜底", () => {
     vi.useRealTimers();
   });
 
-  test("updateSystemSettings 缺少 rectifier 列且显式关闭开关时应返回迁移错误", async () => {
+  test("updateSystemSettings 缺少 rectifier 列且显式关闭开关时应返回迁移错误并避免写入其他字段", async () => {
     vi.resetModules();
 
     const now = new Date("2026-01-04T00:00:00.000Z");
@@ -764,7 +765,7 @@ describe("SystemSettings：数据库缺列时的保存兜底", () => {
         select: selectMock,
         update: updateMock,
         insert: vi.fn(() => createThenableQuery([])),
-        execute: vi.fn(async () => ({ count: 0 })),
+        execute: vi.fn(async () => []),
       },
     }));
 
@@ -775,9 +776,11 @@ describe("SystemSettings：数据库缺列时的保存兜底", () => {
         siteTitle: "Updated Title",
         enableDeepSeekResponsesReasoningRectifier: false,
       })
-    ).rejects.toThrow("enable_deepseek_responses_reasoning_rectifier");
+    ).rejects.toMatchObject({
+      errorCode: "DEEPSEEK_RESPONSES_REASONING_RECTIFIER_MIGRATION_REQUIRED",
+    });
 
-    expect(updateMock).toHaveBeenCalledTimes(2);
+    expect(updateMock).not.toHaveBeenCalled();
 
     vi.useRealTimers();
   });

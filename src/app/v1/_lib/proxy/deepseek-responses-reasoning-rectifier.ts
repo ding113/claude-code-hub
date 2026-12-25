@@ -259,12 +259,12 @@ export function normalizeDeepSeekResponsesReasoningInput(
 }
 
 /**
- * Rectify a Responses API request body in place when thinking mode is enabled.
- * Provider/endpoint eligibility must be checked by the caller before invoking.
+ * Rectify a Responses input array in place without re-checking thinking mode.
+ * The reactive path uses this after the official endpoint itself confirmed the
+ * request was in thinking mode with the reasoning_text replay error.
  */
-export function rectifyDeepSeekResponsesReasoning(
-  message: Record<string, unknown>,
-  reasoningEffortPreference?: string | null
+export function rectifyDeepSeekResponsesReasoningBody(
+  message: Record<string, unknown>
 ): DeepSeekResponsesReasoningRectifierResult {
   const result: DeepSeekResponsesReasoningRectifierResult = {
     applied: false,
@@ -274,7 +274,6 @@ export function rectifyDeepSeekResponsesReasoning(
   };
 
   if (!Array.isArray(message.input)) return result;
-  if (!isDeepSeekResponsesThinkingEnabled(message, reasoningEffortPreference)) return result;
 
   const normalized = normalizeDeepSeekResponsesReasoningInput(message.input);
   if (!normalized.applied) return result;
@@ -286,4 +285,32 @@ export function rectifyDeepSeekResponsesReasoning(
     movedReasoningItems: normalized.movedReasoningItems,
     paddedReasoningItems: normalized.paddedReasoningItems,
   };
+}
+
+/**
+ * Rectify a Responses API request body in place when thinking mode is enabled.
+ * Provider/endpoint eligibility must be checked by the caller before invoking.
+ */
+export function rectifyDeepSeekResponsesReasoning(
+  message: Record<string, unknown>,
+  reasoningEffortPreference?: string | null
+): DeepSeekResponsesReasoningRectifierResult {
+  if (!Array.isArray(message.input)) {
+    return {
+      applied: false,
+      insertedReasoningItems: 0,
+      movedReasoningItems: 0,
+      paddedReasoningItems: 0,
+    };
+  }
+  if (!isDeepSeekResponsesThinkingEnabled(message, reasoningEffortPreference)) {
+    return {
+      applied: false,
+      insertedReasoningItems: 0,
+      movedReasoningItems: 0,
+      paddedReasoningItems: 0,
+    };
+  }
+
+  return rectifyDeepSeekResponsesReasoningBody(message);
 }

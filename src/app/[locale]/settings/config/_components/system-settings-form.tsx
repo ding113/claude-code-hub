@@ -52,6 +52,7 @@ import {
   shouldWarnQuotaLeaseCapZero,
   shouldWarnQuotaLeasePercentZero,
 } from "@/lib/utils/validation/quota-lease-warnings";
+import { DEEPSEEK_RESPONSES_REASONING_RECTIFIER_MIGRATION_REQUIRED_ERROR_CODE } from "@/lib/validation/deepseek-responses-reasoning-settings";
 import { DISCOVERY_FIELD_LIMITS } from "@/lib/validation/discovery-settings";
 import {
   REPLAY_CACHE_TTL_INVALID_ERROR_CODE,
@@ -465,13 +466,15 @@ export function SystemSettingsForm({
 
       if (!result.ok) {
         const errorMessage =
-          result.errorCode === "DISCOVERY_WINDOW_INVALID"
-            ? t("discoveryWindowInvalid")
-            : result.errorCode === "DISCOVERY_SETTINGS_INVALID"
-              ? t("discoverySettingsInvalid")
-              : result.errorCode === REPLAY_CACHE_TTL_INVALID_ERROR_CODE
-                ? t("replayCacheTtlInvalid")
-                : result.error || t("saveFailed");
+          result.errorCode === DEEPSEEK_RESPONSES_REASONING_RECTIFIER_MIGRATION_REQUIRED_ERROR_CODE
+            ? t("deepSeekResponsesReasoningRectifierMigrationRequired")
+            : result.errorCode === "DISCOVERY_WINDOW_INVALID"
+              ? t("discoveryWindowInvalid")
+              : result.errorCode === "DISCOVERY_SETTINGS_INVALID"
+                ? t("discoverySettingsInvalid")
+                : result.errorCode === REPLAY_CACHE_TTL_INVALID_ERROR_CODE
+                  ? t("replayCacheTtlInvalid")
+                  : result.error || t("saveFailed");
         toast.error(errorMessage);
         return;
       }

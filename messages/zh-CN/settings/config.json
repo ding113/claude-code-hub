@@ -93,6 +93,7 @@
     "enableResponseInputRectifierDesc": "自动将 /v1/responses 请求中的非数组 input（字符串简写或带 role/type 的单消息对象）规范化为标准数组格式后再处理（默认开启）。",
     "enableDeepSeekResponsesReasoningRectifier": "启用 DeepSeek Responses reasoning 整流器",
     "enableDeepSeekResponsesReasoningRectifierDesc": "在转发官方 DeepSeek /responses 请求前，当 thinking 模式的工具调用历史缺少或未在步骤开头提供非空明文 reasoning_text 时，自动补齐或前移 reasoning_text 后再转发，以预防 400 错误（默认开启）。",
+    "deepSeekResponsesReasoningRectifierMigrationRequired": "该开关需要先完成数据库迁移才能修改，请执行数据库迁移后重试。",
     "allowNonConversationEndpointProviderFallback": "允许非对话端点跨供应商 fallback",
     "allowNonConversationEndpointProviderFallbackDesc": "控制 /v1/messages/count_tokens 与 /v1/responses/compact 在当前供应商失败时，是否沿用现有决策链切换到兼容供应商重试。默认开启，并继续保持 raw passthrough 与非计费语义。",
     "streamGateMode": "流式内容门控",
