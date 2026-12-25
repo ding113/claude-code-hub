@@ -8017,23 +8017,25 @@ export class ProxyForwarder {
           if (attempt.dispatched)
             session.lastFailedCodexAudit = attempt.session.codexAttempt?.audit ?? null;
           const attemptError = error instanceof Error ? error : new Error(String(error));
+          const attemptErrorCategory = await categorizeErrorAsync(attemptError);
           lastError = attemptError;
-          lastErrorCategory = await categorizeErrorAsync(attemptError);
+          lastErrorCategory = attemptErrorCategory;
           const errorMessage =
             attemptError instanceof ProxyError
               ? attemptError.getDetailedErrorMessage()
               : attemptError.message;
 
           if (attempt.endpointAudit.endpointId != null) {
-            const isTimeoutError = lastError instanceof ProxyError && lastError.statusCode === 524;
-            if (isTimeoutError || lastErrorCategory === ErrorCategory.SYSTEM_ERROR) {
-              await recordEndpointFailure(attempt.endpointAudit.endpointId, lastError).catch(
+            const isTimeoutError =
+              attemptError instanceof ProxyError && attemptError.statusCode === 524;
+            if (isTimeoutError || attemptErrorCategory === ErrorCategory.SYSTEM_ERROR) {
+              await recordEndpointFailure(attempt.endpointAudit.endpointId, attemptError).catch(
                 () => undefined
               );
             }
           }
 
-          if (lastErrorCategory === ErrorCategory.CLIENT_ABORT) {
+          if (attemptErrorCategory === ErrorCategory.CLIENT_ABORT) {
             attempt.pending = false;
             coordinator.cancelRequest();
             session.addProviderToChain(provider, {
@@ -8046,21 +8048,21 @@ export class ProxyForwarder {
             });
             cleanupAttempt(attempt, "client_abort");
             await settleFailure(
-              lastError instanceof ProxyError
-                ? lastError
+              attemptError instanceof ProxyError
+                ? attemptError
                 : new ProxyError("Request aborted by client", 499, undefined, true),
               { preserveBinding: true, cancellationKind: "client_abort" }
             );
             return;
           }
 
-          if (lastErrorCategory === ErrorCategory.LOCAL_OVERLOAD) {
-            if (isLocalCapacityError(lastError)) {
+          if (attemptErrorCategory === ErrorCategory.LOCAL_OVERLOAD) {
+            if (isLocalCapacityError(attemptError)) {
               cleanupAttempt(attempt, null, { statusCode: 429, reason: "local_overload" });
-              await settleFailure(lastError, { preserveBinding: true });
+              await settleFailure(attemptError, { preserveBinding: true });
               return;
             }
-            const admission = findDbPoolAdmissionError(lastError);
+            const admission = findDbPoolAdmissionError(attemptError);
             const safeAdmissionMessage = admission?.message ?? "Database pool admission exceeded";
             session.addProviderToChain(provider, {
               ...attempt.endpointAudit,
@@ -8080,10 +8082,10 @@ export class ProxyForwarder {
               },
             });
             cleanupAttempt(attempt, null, {
-              statusCode: lastError instanceof ProxyError ? lastError.statusCode : 503,
+              statusCode: attemptError instanceof ProxyError ? attemptError.statusCode : 503,
               reason: "local_overload",
             });
-            await settleFailure(lastError, { preserveBinding: true });
+            await settleFailure(attemptError, { preserveBinding: true });
             return;
           }
           // A failure can race the async selection/endpoint setup of the wave
@@ -8265,22 +8267,22 @@ export class ProxyForwarder {
               : coordinator.markFailed(id);
           if (failedStickyProbe || failedReservedStickyFallback) coordinator.removeAttempt(id);
           const failedChainEntry =
-            lastErrorCategory === ErrorCategory.NON_RETRYABLE_CLIENT_ERROR
+            attemptErrorCategory === ErrorCategory.NON_RETRYABLE_CLIENT_ERROR
               ? buildClientErrorChainEntry(
                   provider,
                   attempt.endpointAudit,
                   attempt.sequence,
-                  lastError,
+                  attemptError,
                   errorMessage,
                   buildRequestDetails(session),
-                  buildMatchedRuleDetails(await getErrorDetectionResultAsync(lastError)),
+                  buildMatchedRuleDetails(await getErrorDetectionResultAsync(attemptError)),
                   rawCrossProviderFallbackEnabled
                 )
               : buildRetryFailedChainEntry(
                   provider,
                   attempt.endpointAudit,
                   attempt.sequence,
-                  lastError,
+                  attemptError,
                   errorMessage,
                   buildRequestDetails(session),
                   rawCrossProviderFallbackEnabled
@@ -8288,11 +8290,11 @@ export class ProxyForwarder {
           session.addProviderToChain(provider, {
             ...failedChainEntry,
             reason:
-              lastErrorCategory === ErrorCategory.NON_RETRYABLE_CLIENT_ERROR
+              attemptErrorCategory === ErrorCategory.NON_RETRYABLE_CLIENT_ERROR
                 ? "client_error_non_retryable"
-                : lastErrorCategory === ErrorCategory.RESOURCE_NOT_FOUND
+                : attemptErrorCategory === ErrorCategory.RESOURCE_NOT_FOUND
                   ? "resource_not_found"
-                  : lastErrorCategory === ErrorCategory.SYSTEM_ERROR
+                  : attemptErrorCategory === ErrorCategory.SYSTEM_ERROR
                     ? "system_error"
                     : "retry_failed",
             routingAttemptId: attempt.id,
@@ -8303,25 +8305,25 @@ export class ProxyForwarder {
           // DiscoveryValidityParser，见 6644 附近抛的通用 ProxyError），所以这里没有
           // isRequestScopedGateFailure 判定 —— 同类的空流误记账需要单独修 discovery 侧。
           if (
-            !(lastError instanceof DiscoveryValidityLimitError) &&
-            lastErrorCategory === ErrorCategory.PROVIDER_ERROR &&
-            !(lastError instanceof ProxyError && lastError.statusCode === 404)
+            !(attemptError instanceof DiscoveryValidityLimitError) &&
+            attemptErrorCategory === ErrorCategory.PROVIDER_ERROR &&
+            !(attemptError instanceof ProxyError && attemptError.statusCode === 404)
           ) {
-            await recordFailure(provider.id, lastError).catch(() => undefined);
+            await recordFailure(provider.id, attemptError).catch(() => undefined);
           }
           cleanupAttempt(attempt, null, {
-            statusCode: lastError instanceof ProxyError ? lastError.statusCode : undefined,
+            statusCode: attemptError instanceof ProxyError ? attemptError.statusCode : undefined,
             reason:
-              lastErrorCategory == null
+              attemptErrorCategory == null
                 ? "unknown_error"
-                : ErrorCategory[lastErrorCategory].toLowerCase(),
+                : ErrorCategory[attemptErrorCategory].toLowerCase(),
           });
-          if (lastErrorCategory === ErrorCategory.NON_RETRYABLE_CLIENT_ERROR) {
+          if (attemptErrorCategory === ErrorCategory.NON_RETRYABLE_CLIENT_ERROR) {
             // Client/input errors are independent of the selected provider.
             // Stop Discovery immediately so the same invalid request is not
             // fanned out or masked by a later generic fallback error.
             await settleFailure(
-              ProxyForwarder.resolveHedgeTerminalError(lastError, lastErrorCategory),
+              ProxyForwarder.resolveHedgeTerminalError(attemptError, attemptErrorCategory),
               { preserveBinding: true }
             );
             return;
@@ -8375,7 +8377,7 @@ export class ProxyForwarder {
           }
           if (coordinator.activeAttempts.length === 0 && noMoreCandidates) {
             await settleFailure(
-              ProxyForwarder.resolveHedgeTerminalError(lastError, lastErrorCategory)
+              ProxyForwarder.resolveHedgeTerminalError(attemptError, attemptErrorCategory)
             );
           }
         })
