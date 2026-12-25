@@ -8189,24 +8189,30 @@ export class ProxyForwarder {
               });
             } catch (retryLaunchError) {
               if (retrySetupReservation.cancellationKind || committed || settled) return;
-              lastError =
+              const retryLaunchAttemptError =
                 retryLaunchError instanceof Error
                   ? retryLaunchError
                   : new Error(String(retryLaunchError));
-              recordSetupFailure(provider, attempt.kind, lastError);
-              lastErrorCategory = await categorizeErrorAsync(lastError);
-              if (lastErrorCategory === ErrorCategory.CLIENT_ABORT) {
+              lastError = retryLaunchAttemptError;
+              lastErrorCategory = null;
+              recordSetupFailure(provider, attempt.kind, retryLaunchAttemptError);
+              const retryLaunchAttemptCategory =
+                await categorizeErrorAsync(retryLaunchAttemptError);
+              if (lastError === retryLaunchAttemptError) {
+                lastErrorCategory = retryLaunchAttemptCategory;
+              }
+              if (retryLaunchAttemptCategory === ErrorCategory.CLIENT_ABORT) {
                 coordinator.cancelRequest();
                 await settleFailure(
-                  lastError instanceof ProxyError
-                    ? lastError
+                  retryLaunchAttemptError instanceof ProxyError
+                    ? retryLaunchAttemptError
                     : new ProxyError("Request aborted by client", 499, undefined, true),
                   { preserveBinding: true, cancellationKind: "client_abort" }
                 );
                 return;
               }
-              if (lastErrorCategory === ErrorCategory.LOCAL_OVERLOAD) {
-                await settleFailure(lastError, { preserveBinding: true });
+              if (retryLaunchAttemptCategory === ErrorCategory.LOCAL_OVERLOAD) {
+                await settleFailure(retryLaunchAttemptError, { preserveBinding: true });
                 return;
               }
               if (stickyProbeActive && provider.id === initialProvider.id) {
@@ -8254,7 +8260,10 @@ export class ProxyForwarder {
               }
               if (coordinator.activeAttempts.length === 0 && noMoreCandidates) {
                 await settleFailure(
-                  ProxyForwarder.resolveHedgeTerminalError(lastError, lastErrorCategory)
+                  ProxyForwarder.resolveHedgeTerminalError(lastError, lastErrorCategory),
+                  lastErrorCategory === ErrorCategory.NON_RETRYABLE_CLIENT_ERROR
+                    ? { preserveBinding: true }
+                    : undefined
                 );
               }
             }
@@ -8507,6 +8516,7 @@ export class ProxyForwarder {
             } catch (error) {
               if (isCandidateSetupReservationActive(reservation)) {
                 lastError = error instanceof Error ? error : new Error(String(error));
+                lastErrorCategory = null;
                 recordSetupFailure(candidate, "normal", lastError);
                 // The setup placeholder remains in the current round so another
                 // candidate can consume the same reserved slot.
@@ -8928,6 +8938,7 @@ export class ProxyForwarder {
       } catch (error) {
         initialLaunchFailed = true;
         lastError = error instanceof Error ? error : new Error(String(error));
+        lastErrorCategory = null;
         recordSetupFailure(initialProvider, "normal", lastError);
         stickyProbeActive = false;
       }
