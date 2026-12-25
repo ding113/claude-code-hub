@@ -7,6 +7,7 @@ import type { UpdateSystemSettingsInput } from "@/types/system-config";
 
 // 近代新增列（最新在前），降级链按引入顺序逐层累计剥离。
 const RECENT_COLUMNS = [
+  "enableDeepSeekResponsesReasoningRectifier",
   "enableMemoryAdmission",
   "legacyHedgeMaxInFlight",
   "replayCacheTtlMinutes",
@@ -32,6 +33,7 @@ const RECENT_COLUMNS = [
 
 // 全量字段集.
 const FULL_COLUMNS = [
+  "enableDeepSeekResponsesReasoningRectifier",
   "enableMemoryAdmission",
   "replayCacheTtlMinutes",
   "cacheEffectivenessEnabled",
@@ -95,6 +97,7 @@ const FULL_COLUMNS = [
 // 历史世代字段集（冻结）：passThrough 世代之前的 schema 没有以下五列，
 // 但仍包含 enableThinkingEffortConflictRectifier / allowNonConversationEndpointProviderFallback。
 const PASS_THROUGH_ERA_OMIT = [
+  "enableDeepSeekResponsesReasoningRectifier",
   "legacyHedgeMaxInFlight",
   "billHedgeLosers",
   "billNonSuccessfulRequests",
@@ -240,6 +243,7 @@ describe("SystemSettings：列降级阶梯的尝试序列锁定", () => {
     expect(selections[passThroughIndex]).toContain("enableThinkingEffortConflictRectifier");
     expect(selections[passThroughIndex]).toContain("allowNonConversationEndpointProviderFallback");
     expect(selections[passThroughIndex]).not.toContain("passThroughUpstreamErrorMessage");
+    expect(selections[passThroughIndex]).not.toContain("enableDeepSeekResponsesReasoningRectifier");
 
     // 世代字段集选出的真实值要透传，缺失列由 transformer 落默认值。
     expect(result.siteTitle).toBe("Era Row");
@@ -391,7 +395,7 @@ describe("SystemSettings：列降级阶梯的尝试序列锁定", () => {
     let updateCallIndex = 0;
     const updateMock = vi.fn(() => {
       updateCallIndex += 1;
-      const shouldResolve = updateCallIndex === 12;
+      const shouldResolve = updateCallIndex === 13;
       const query: Record<string, unknown> = {};
       query.set = vi.fn(() => query);
       query.where = vi.fn(() => query);
@@ -430,7 +434,7 @@ describe("SystemSettings：列降级阶梯的尝试序列锁定", () => {
       codexPriorityBillingSource: "actual",
     });
 
-    expect(updateMock).toHaveBeenCalledTimes(12);
+    expect(updateMock).toHaveBeenCalledTimes(13);
     expect(result.siteTitle).toBe("Tail Success");
     expect(result.codexPriorityBillingSource).toBe("actual");
   });

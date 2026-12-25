@@ -1,4 +1,5 @@
 import type { AuthSession } from "@/lib/auth";
+import { DEEPSEEK_RESPONSES_REASONING_RECTIFIER_MIGRATION_REQUIRED_ERROR_CODE } from "@/lib/validation/deepseek-responses-reasoning-settings";
 import type { SystemSettings } from "@/types/system-config";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -59,6 +60,7 @@ const settings: SystemSettings = {
   enableThinkingBudgetRectifier: true,
   enableBillingHeaderRectifier: true,
   enableResponseInputRectifier: true,
+  enableDeepSeekResponsesReasoningRectifier: true,
   allowNonConversationEndpointProviderFallback: true,
   fakeStreamingWhitelist: [{ model: "gpt-image-2", groupTags: [] }],
   enableCodexSessionIdCompletion: true,
@@ -209,6 +211,27 @@ describe("v1 system config endpoints", () => {
       });
       expect(validReplayTtl.response.status).toBe(200);
     }
+  });
+
+  test("returns migration instructions for the DeepSeek rectifier setting on an old schema", async () => {
+    saveSystemSettingsMock.mockResolvedValueOnce({
+      ok: false,
+      error: "DeepSeek Responses reasoning rectifier requires a database migration.",
+      errorCode: DEEPSEEK_RESPONSES_REASONING_RECTIFIER_MIGRATION_REQUIRED_ERROR_CODE,
+    });
+
+    const got = await callV1Route({
+      method: "PUT",
+      pathname: "/api/v1/system/settings",
+      headers: { Authorization: "Bearer admin-token" },
+      body: { enableDeepSeekResponsesReasoningRectifier: false },
+    });
+
+    expect(got.response.status).toBe(400);
+    expect(got.json).toMatchObject({
+      errorCode: DEEPSEEK_RESPONSES_REASONING_RECTIFIER_MIGRATION_REQUIRED_ERROR_CODE,
+    });
+    expect(got.json.detail).toContain("database migration");
   });
 
   test("returns a stable error code for out-of-range Discovery settings", async () => {

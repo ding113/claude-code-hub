@@ -117,6 +117,11 @@ export interface SystemSettings {
   // 自动规范化为数组格式，确保下游处理兼容 OpenAI 完整规范
   enableResponseInputRectifier: boolean;
 
+  // DeepSeek Responses reasoning 整流器（默认开启）
+  // 目标：官方 DeepSeek /responses 在 thinking 模式下要求工具调用步骤回传非空 reasoning_text；
+  // 当压缩或跨供应商回放的历史缺失、为空或仅有 summary 时，自动补齐或前移明文 reasoning_text
+  enableDeepSeekResponsesReasoningRectifier: boolean;
+
   // 非对话端点跨供应商 fallback（默认开启）
   // 当前仅作用于 count_tokens / compact 这两个 raw endpoint
   allowNonConversationEndpointProviderFallback: boolean;
@@ -266,6 +271,9 @@ export interface UpdateSystemSettingsInput {
 
   // Response API input 整流器（可选）
   enableResponseInputRectifier?: boolean;
+
+  // DeepSeek Responses reasoning 整流器（可选）
+  enableDeepSeekResponsesReasoningRectifier?: boolean;
 
   // 非对话端点跨供应商 fallback（可选）
   allowNonConversationEndpointProviderFallback?: boolean;

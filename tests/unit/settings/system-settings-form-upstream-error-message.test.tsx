@@ -44,6 +44,7 @@ type FormSettings = Pick<
   | "enableThinkingSignatureRectifier"
   | "enableBillingHeaderRectifier"
   | "enableResponseInputRectifier"
+  | "enableDeepSeekResponsesReasoningRectifier"
   | "enableThinkingBudgetRectifier"
   | "enableCodexSessionIdCompletion"
   | "enableClaudeMetadataUserIdInjection"
@@ -86,6 +87,7 @@ const baseSettings: FormSettings = {
   enableThinkingSignatureRectifier: true,
   enableBillingHeaderRectifier: true,
   enableResponseInputRectifier: true,
+  enableDeepSeekResponsesReasoningRectifier: true,
   enableThinkingBudgetRectifier: true,
   enableCodexSessionIdCompletion: true,
   enableClaudeMetadataUserIdInjection: true,

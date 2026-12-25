@@ -7,6 +7,7 @@ import {
   invalidateAllOverviewCaches,
   invalidateAllStatisticsCaches,
 } from "@/lib/redis";
+import { getDeepSeekResponsesReasoningRectifierMigrationErrorCode } from "@/lib/validation/deepseek-responses-reasoning-settings";
 import {
   DISCOVERY_SETTINGS_INVALID_ERROR_CODE,
   DISCOVERY_WINDOW_INVALID_ERROR_CODE,
@@ -108,6 +109,8 @@ export async function POST(req: Request) {
       enableGeminiFunctionIdRectifier: validated.enableGeminiFunctionIdRectifier,
       enableBillingHeaderRectifier: validated.enableBillingHeaderRectifier,
       enableResponseInputRectifier: validated.enableResponseInputRectifier,
+      enableDeepSeekResponsesReasoningRectifier:
+        validated.enableDeepSeekResponsesReasoningRectifier,
       streamGateMode: validated.streamGateMode,
       affinityIgnoreClientSessionId: validated.affinityIgnoreClientSessionId,
       enableMemoryAdmission: validated.enableMemoryAdmission,
@@ -152,6 +155,17 @@ export async function POST(req: Request) {
       }
       const firstError = error.issues[0];
       return Response.json({ error: firstError.message || "数据验证失败" }, { status: 400 });
+    }
+
+    const migrationErrorCode = getDeepSeekResponsesReasoningRectifierMigrationErrorCode(error);
+    if (migrationErrorCode) {
+      return Response.json(
+        {
+          error: "DeepSeek Responses reasoning rectifier requires a database migration.",
+          errorCode: migrationErrorCode,
+        },
+        { status: 400 }
+      );
     }
 
     logger.error("更新系统配置失败", { error });

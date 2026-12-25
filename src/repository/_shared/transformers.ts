@@ -300,6 +300,8 @@ export function toSystemSettings(dbSettings: any): SystemSettings {
     enableGeminiFunctionIdRectifier: dbSettings?.enableGeminiFunctionIdRectifier ?? true,
     enableBillingHeaderRectifier: dbSettings?.enableBillingHeaderRectifier ?? true,
     enableResponseInputRectifier: dbSettings?.enableResponseInputRectifier ?? true,
+    enableDeepSeekResponsesReasoningRectifier:
+      dbSettings?.enableDeepSeekResponsesReasoningRectifier ?? true,
     allowNonConversationEndpointProviderFallback:
       dbSettings?.allowNonConversationEndpointProviderFallback ?? true,
     fakeStreamingWhitelist: normalizeFakeStreamingWhitelist(dbSettings?.fakeStreamingWhitelist),

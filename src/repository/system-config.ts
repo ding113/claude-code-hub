@@ -1,11 +1,12 @@
 "use server";
 
-import { asc, eq } from "drizzle-orm";
+import { asc, eq, sql } from "drizzle-orm";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import { db } from "@/drizzle/db";
 import { systemSettings } from "@/drizzle/schema";
 import { logger } from "@/lib/logger";
 import { DEFAULT_SITE_TITLE } from "@/lib/site-title";
+import { DeepSeekResponsesReasoningRectifierMigrationRequiredError } from "@/lib/validation/deepseek-responses-reasoning-settings";
 import { REPLAY_CACHE_TTL_MINUTES_DEFAULT } from "@/lib/validation/replay-settings";
 import {
   DEFAULT_FAKE_STREAMING_WHITELIST,
@@ -16,7 +17,8 @@ import { coalesceDataReads } from "./_shared/coalesce-read";
 import { toSystemSettings } from "./_shared/transformers";
 
 type TransactionExecutor = Parameters<Parameters<typeof db.transaction>[0]>[0];
-type SystemSettingsMutationExecutor = Pick<TransactionExecutor, "update">;
+type SystemSettingsMutationExecutor = Pick<TransactionExecutor, "update"> &
+  Partial<Pick<TransactionExecutor, "execute">>;
 
 function isTableMissingError(error: unknown, depth = 0): boolean {
   if (!error || depth > 5) {
@@ -171,6 +173,7 @@ function createFallbackSettings(): SystemSettings {
     enableGeminiFunctionIdRectifier: true,
     enableBillingHeaderRectifier: true,
     enableResponseInputRectifier: true,
+    enableDeepSeekResponsesReasoningRectifier: true,
     allowNonConversationEndpointProviderFallback: true,
     fakeStreamingWhitelist: DEFAULT_FAKE_STREAMING_WHITELIST.map((entry) => ({
       model: entry.model,
@@ -287,6 +290,13 @@ const RECENT_COLUMN_LADDER: ReadonlyArray<{
   // 本层更新失败（仍有列缺失）时记录的告警
   updateWarn: string;
 }> = [
+  {
+    key: "enableDeepSeekResponsesReasoningRectifier",
+    column: systemSettings.enableDeepSeekResponsesReasoningRectifier,
+    selectWarn:
+      "system_settings 缺少 enableDeepSeekResponsesReasoningRectifier，回退到上一代字段集。",
+    updateWarn: "system_settings 缺少 enableDeepSeekResponsesReasoningRectifier，继续降级更新。",
+  },
   {
     key: "enableMemoryAdmission",
     column: systemSettings.enableMemoryAdmission,
@@ -426,9 +436,10 @@ const RECENT_COLUMN_LADDER: ReadonlyArray<{
   },
 ];
 
-// 历史世代字段集（冻结）：passThrough 世代之前的 schema 没有以下五列。
+// 历史世代字段集（冻结）：passThrough 世代之前的 schema 没有以下列；新列也不应被重新选回。
 // 注意：世代字段集相对近代阶梯末层会重新选取更晚引入的列（与历史实现一致）。
 const PASS_THROUGH_ERA_OMIT: readonly string[] = [
+  "enableDeepSeekResponsesReasoningRectifier",
   "legacyHedgeMaxInFlight",
   "billHedgeLosers",
   "billNonSuccessfulRequests",
@@ -626,6 +637,74 @@ async function loadSystemSettings(): Promise<SystemSettings> {
   }
 }
 
+const SYSTEM_SETTINGS_UPDATE_SAVEPOINT = "cch_system_settings_update";
+
+async function runUpdateAttempt<T>(
+  executor: SystemSettingsMutationExecutor,
+  run: () => Promise<T>
+): Promise<T> {
+  const execute =
+    executor !== db && typeof executor.execute === "function"
+      ? executor.execute.bind(executor)
+      : undefined;
+  if (!execute) {
+    return run();
+  }
+
+  const savepoint = sql.raw(`SAVEPOINT ${SYSTEM_SETTINGS_UPDATE_SAVEPOINT}`);
+  const release = sql.raw(`RELEASE SAVEPOINT ${SYSTEM_SETTINGS_UPDATE_SAVEPOINT}`);
+  const rollback = sql.raw(`ROLLBACK TO SAVEPOINT ${SYSTEM_SETTINGS_UPDATE_SAVEPOINT}`);
+
+  await execute(savepoint);
+  try {
+    const result = await run();
+    await execute(release);
+    return result;
+  } catch (error) {
+    await execute(rollback);
+    await execute(release);
+    throw error;
+  }
+}
+
+async function systemSettingsColumnExists(
+  executor: SystemSettingsMutationExecutor,
+  columnName: string
+): Promise<boolean> {
+  if (typeof executor.execute !== "function") {
+    return true;
+  }
+  const result = await executor.execute(sql`
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = current_schema()
+      AND table_name = 'system_settings'
+      AND column_name = ${columnName}
+    LIMIT 1
+  `);
+  if (Array.isArray(result)) {
+    return result.length > 0;
+  }
+  const rows = (result as { rows?: unknown[] } | null | undefined)?.rows;
+  return Array.isArray(rows) && rows.length > 0;
+}
+
+async function performSettingsUpdate(
+  executor: SystemSettingsMutationExecutor,
+  updates: Partial<typeof systemSettings.$inferInsert>,
+  selection: SettingsSelection,
+  settingsId: number
+) {
+  const [updated] = await runUpdateAttempt(executor, async () =>
+    executor
+      .update(systemSettings)
+      .set(updates)
+      .where(eq(systemSettings.id, settingsId))
+      .returning(selection)
+  );
+  return updated;
+}
+
 // 近代阶梯全部失败后的历史世代降级更新（passThrough -> highConcurrency -> codex）。
 async function runLegacyUpdateFallbacks(
   executor: SystemSettingsMutationExecutor,
@@ -641,11 +720,12 @@ async function runLegacyUpdateFallbacks(
   try {
     // 从已剥离近代列的对象继续裁剪，避免把新列重新带回旧 schema 再次失败。
     const withoutPassThroughUpdates = omitKeys(prunedUpdates, ["passThroughUpstreamErrorMessage"]);
-    [updated] = await executor
-      .update(systemSettings)
-      .set(withoutPassThroughUpdates)
-      .where(eq(systemSettings.id, settingsId))
-      .returning(returningWithoutPassThrough);
+    updated = await performSettingsUpdate(
+      executor,
+      withoutPassThroughUpdates,
+      returningWithoutPassThrough,
+      settingsId
+    );
   } catch (passThroughFallbackError) {
     if (!isUndefinedColumnError(passThroughFallbackError)) {
       throw passThroughFallbackError;
@@ -662,11 +742,12 @@ async function runLegacyUpdateFallbacks(
     const legacyUpdates = omitKeys(downgradedUpdates, ["codexPriorityBillingSource"]);
 
     try {
-      [updated] = await executor
-        .update(systemSettings)
-        .set(downgradedUpdates)
-        .where(eq(systemSettings.id, settingsId))
-        .returning(returningWithoutHighConcurrencyMode);
+      updated = await performSettingsUpdate(
+        executor,
+        downgradedUpdates,
+        returningWithoutHighConcurrencyMode,
+        settingsId
+      );
     } catch (downgradedFallbackError) {
       if (!isUndefinedColumnError(downgradedFallbackError)) {
         throw downgradedFallbackError;
@@ -676,19 +757,21 @@ async function runLegacyUpdateFallbacks(
         error: downgradedFallbackError,
       });
 
-      [updated] = await executor
-        .update(systemSettings)
-        .set(legacyUpdates)
-        .where(eq(systemSettings.id, settingsId))
-        .returning(returningWithoutCodexAndHighConcurrency);
+      updated = await performSettingsUpdate(
+        executor,
+        legacyUpdates,
+        returningWithoutCodexAndHighConcurrency,
+        settingsId
+      );
     }
 
     if (!updated) {
-      [updated] = await executor
-        .update(systemSettings)
-        .set(legacyUpdates)
-        .where(eq(systemSettings.id, settingsId))
-        .returning(returningWithoutCodexAndHighConcurrency);
+      updated = await performSettingsUpdate(
+        executor,
+        legacyUpdates,
+        returningWithoutCodexAndHighConcurrency,
+        settingsId
+      );
     }
   }
 
@@ -851,6 +934,12 @@ export async function updateSystemSettings(
       updates.enableResponseInputRectifier = payload.enableResponseInputRectifier;
     }
 
+    // DeepSeek Responses reasoning 整流器开关（如果提供）
+    if (payload.enableDeepSeekResponsesReasoningRectifier !== undefined) {
+      updates.enableDeepSeekResponsesReasoningRectifier =
+        payload.enableDeepSeekResponsesReasoningRectifier;
+    }
+
     // 非对话端点跨供应商 fallback 开关（如果提供）
     if (payload.allowNonConversationEndpointProviderFallback !== undefined) {
       updates.allowNonConversationEndpointProviderFallback =
@@ -950,13 +1039,21 @@ export async function updateSystemSettings(
       updates.enableMemoryAdmission = payload.enableMemoryAdmission;
     }
 
+    if (
+      payload.enableDeepSeekResponsesReasoningRectifier === false &&
+      !(await systemSettingsColumnExists(executor, "enable_deepseek_responses_reasoning_rectifier"))
+    ) {
+      throw new DeepSeekResponsesReasoningRectifierMigrationRequiredError();
+    }
+
     let updated;
     try {
-      [updated] = await executor
-        .update(systemSettings)
-        .set(updates)
-        .where(eq(systemSettings.id, current.id))
-        .returning(buildFullSettingsSelection());
+      updated = await performSettingsUpdate(
+        executor,
+        updates,
+        buildFullSettingsSelection(),
+        current.id
+      );
     } catch (error) {
       if (!isUndefinedColumnError(error)) {
         throw error;
@@ -980,11 +1077,12 @@ export async function updateSystemSettings(
         }
 
         try {
-          [updated] = await executor
-            .update(systemSettings)
-            .set(prunedUpdates)
-            .where(eq(systemSettings.id, current.id))
-            .returning(prunedReturning);
+          updated = await performSettingsUpdate(
+            executor,
+            prunedUpdates,
+            prunedReturning,
+            current.id
+          );
         } catch (rungError) {
           if (!isUndefinedColumnError(rungError)) {
             throw rungError;
@@ -1003,7 +1101,17 @@ export async function updateSystemSettings(
       throw new Error("更新系统设置失败");
     }
 
-    return toSystemSettings(updated);
+    const settings = toSystemSettings(updated);
+    // 旧 schema 的降级更新会剥离尚未迁移的列；此时显式关闭开关不能伪装成保存成功。
+    if (
+      payload.enableDeepSeekResponsesReasoningRectifier !== undefined &&
+      settings.enableDeepSeekResponsesReasoningRectifier !==
+        payload.enableDeepSeekResponsesReasoningRectifier
+    ) {
+      throw new DeepSeekResponsesReasoningRectifierMigrationRequiredError();
+    }
+
+    return settings;
   } catch (error) {
     if (isTableMissingError(error)) {
       throw new Error("系统设置数据表不存在，请先执行数据库迁移。");
