@@ -130,6 +130,7 @@ function createDeepSeekProvider(
     key: "k",
     preserveClientIp: false,
     priority: 0,
+    maxRetryAttempts: 1,
     codexReasoningEffortPreference: effortPreference,
   } as unknown as Provider;
 }
@@ -269,5 +270,55 @@ describe("ProxyForwarder - DeepSeek Responses reactive rectifier", () => {
     const special = JSON.stringify(session.getSpecialSettings() ?? []);
     expect(special).toContain("deepseek_responses_reasoning_rectifier");
     expect(special).toContain('"insertedReasoningItems":1');
+  });
+
+  test("does not intercept a 503 whose body merely contains reasoning_text wording", async () => {
+    const session = createSession();
+    session.setProvider(createDeepSeekProvider());
+    const doForward = vi.spyOn(ProxyForwarder as any, "doForward");
+    doForward.mockImplementation(async (s: ProxySession) => {
+      const input = (s.request.message as Record<string, unknown>).input as Array<{
+        type?: string;
+      }>;
+      expect(input[1]?.type).toBe("function_call");
+      throw new ProxyError(DEEPSEEK_REASONING_ERROR, 503, {
+        body: "",
+        providerId: 86,
+        providerName: "deepseek",
+      });
+    });
+
+    await expect(ProxyForwarder.send(session)).rejects.toThrow();
+
+    expect(doForward.mock.calls.length).toBeGreaterThanOrEqual(1);
+    expect(JSON.stringify(session.getSpecialSettings() ?? [])).not.toContain(
+      "deepseek_responses_reasoning_rectifier"
+    );
+  });
+
+  test("does not intercept synthetic or inferred 400 errors", async () => {
+    const session = createSession();
+    session.setProvider(createDeepSeekProvider());
+    const doForward = vi.spyOn(ProxyForwarder as any, "doForward");
+    doForward.mockImplementation(async (s: ProxySession) => {
+      const input = (s.request.message as Record<string, unknown>).input as Array<{
+        type?: string;
+      }>;
+      expect(input[1]?.type).toBe("function_call");
+      throw new ProxyError(DEEPSEEK_REASONING_ERROR, 400, {
+        body: "",
+        providerId: 86,
+        providerName: "deepseek",
+        statusCodeInferred: true,
+        isSyntheticFake200: true,
+      });
+    });
+
+    await expect(ProxyForwarder.send(session)).rejects.toThrow();
+
+    expect(doForward.mock.calls.length).toBeGreaterThanOrEqual(1);
+    expect(JSON.stringify(session.getSpecialSettings() ?? [])).not.toContain(
+      "deepseek_responses_reasoning_rectifier"
+    );
   });
 });

@@ -1508,11 +1508,22 @@ function getReactiveRectifierDisplayName(rectifierType: ReactiveRectifierType): 
   return rectifierType;
 }
 
+function isRealUpstreamHttp400(error: Error): boolean {
+  return (
+    error instanceof ProxyError &&
+    error.statusCode === 400 &&
+    error.upstreamError?.statusCodeInferred !== true &&
+    error.upstreamError?.isSyntheticFake200 !== true
+  );
+}
+
 async function tryApplyReactiveRectifier(params: {
   error: Error;
   provider: Provider;
   /** 本次尝试实际使用的上游 base URL（endpoint 覆写时与 provider.url 不同） */
   baseUrl?: string;
+  /** hedge/discovery attempt 的取消信号，用于可取消的 body 展开 */
+  attemptAbortSignal?: AbortSignal;
   requestSession: ProxySession;
   persistSession: ProxySession;
   errorMessage: string;
@@ -1544,7 +1555,8 @@ async function tryApplyReactiveRectifier(params: {
   const isOfficialDeepSeekCodexResponsesRequest =
     provider.providerType === "codex" &&
     normalizeEndpointPath(requestSession.requestUrl.pathname) === V1_ENDPOINT_PATHS.RESPONSES &&
-    isOfficialDeepSeekResponsesBaseUrl(params.baseUrl ?? provider.url);
+    isOfficialDeepSeekResponsesBaseUrl(params.baseUrl ?? provider.url) &&
+    isRealUpstreamHttp400(params.error);
 
   const registry = isAnthropicProvider
     ? REACTIVE_ANTHROPIC_RECTIFIERS
@@ -1581,11 +1593,17 @@ async function tryApplyReactiveRectifier(params: {
     }
 
     if (requestSession.request.coreBody) {
+      const expansionSignals = [requestSession.clientAbortSignal, params.attemptAbortSignal].filter(
+        (signal): signal is AbortSignal => Boolean(signal)
+      );
+      const combinedSignal =
+        expansionSignals.length > 1 ? combineAbortSignals(expansionSignals) : null;
       try {
-        await expandBody(requestSession.request, requestSession.clientAbortSignal);
+        await expandBody(requestSession.request, combinedSignal?.signal ?? expansionSignals[0]);
       } catch (cause) {
         const aborted =
           requestSession.clientAbortSignal?.aborted === true ||
+          params.attemptAbortSignal?.aborted === true ||
           (cause instanceof Error && isClientAbortError(cause));
         return {
           aborted,
@@ -1595,6 +1613,8 @@ async function tryApplyReactiveRectifier(params: {
               ? cause
               : new Error("Request body expansion failed", { cause }),
         };
+      } finally {
+        combinedSignal?.cleanup();
       }
     }
     const requestDetailsBeforeRectify = buildRequestDetails(requestSession);
@@ -6018,6 +6038,7 @@ export class ProxyForwarder {
         error,
         provider: attempt.provider,
         baseUrl: attempt.baseUrl,
+        attemptAbortSignal: admissionControllers.get(attempt)?.signal,
         requestSession: attempt.session,
         persistSession: session,
         errorMessage,
@@ -6034,6 +6055,7 @@ export class ProxyForwarder {
         return;
       }
       if (reactiveRectifierResult.matched) {
+        if (settled || winnerCommitted || attempt.settled) return;
         if (!reactiveRectifierResult.applied) {
           if (reactiveRectifierResult.reason === "not_applicable") {
             logger.info(
@@ -8078,6 +8100,7 @@ export class ProxyForwarder {
             error: lastError,
             provider,
             baseUrl: attempt.baseUrl,
+            attemptAbortSignal: attempt.controller.signal,
             requestSession: attempt.session,
             persistSession: session,
             errorMessage,
