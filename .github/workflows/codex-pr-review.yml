@@ -19,6 +19,7 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
+      pull-requests: write
     outputs:
       review_result: ${{ steps.run_codex.outputs.final-message }}
 
@@ -28,7 +29,6 @@ jobs:
         with:
           ref: refs/pull/${{ github.event.pull_request.number }}/merge
           fetch-depth: 0
-          persist-credentials: false
 
       - name: Pre-fetch base and head refs
         env:
@@ -42,6 +42,9 @@ jobs:
       - name: Run Codex for Comprehensive PR Review
         id: run_codex
         uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11 # v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
         with:
           openai-api-key: ${{ secrets.OPENAI_API_KEY }}
           responses-api-endpoint: ${{ secrets.OPENAI_BASE_URL }}
