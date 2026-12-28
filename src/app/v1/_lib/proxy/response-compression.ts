@@ -13,9 +13,27 @@ const DIGEST_HEADERS = ["content-md5", "content-digest", "repr-digest", "digest"
 export const REPRESENTATION_HEADERS = [...DIGEST_HEADERS, "etag"];
 
 export function upstreamAcceptEncoding(method: string, headers: Headers) {
-  return method === "HEAD" || headers.has("range") || hasNoTransform(headers)
-    ? "identity"
-    : ACCEPT_ENCODINGS;
+  if (method === "HEAD" || headers.has("range") || hasNoTransform(headers)) return "identity";
+  const accept = headers.get("accept-encoding");
+  if (accept === null) return ACCEPT_ENCODINGS;
+
+  // 上游 SSE 可能禁止转换，不能代客户端接受其无法解码的原始帧。
+  // 保留可用编码和权重，让只支持其中一种编码的上游仍可正常协商。
+  const preferences = encodingPreferences(accept);
+  const codings: [string, number][] = [];
+  for (const name of ["zstd", "gzip"] as const) {
+    if (preferences[name]) codings.push([name, preferences[name]]);
+  }
+  if (
+    !preferences.coding ||
+    !preferences.identity ||
+    /(?:^|,)\s*identity\s*(?:;|,|$)/i.test(accept)
+  ) {
+    codings.push(["identity", preferences.identity]);
+  }
+  return codings
+    .map(([name, quality]) => (quality === 1 ? name : `${name};q=${quality}`))
+    .join(", ");
 }
 
 // 只在内部控制通道携带等级，HTTP Content-Encoding 始终为标准编码名。

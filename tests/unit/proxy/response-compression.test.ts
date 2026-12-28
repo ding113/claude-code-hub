@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   canEncodeUpload,
   encodingPreferences,
+  upstreamAcceptEncoding,
   withResponseCompression as wrap,
 } from "@/app/v1/_lib/proxy/response-compression";
 import { withEncodingTarget } from "../../../server-lib/response-encoding";
@@ -28,6 +29,36 @@ function request(accept: string, extra?: Record<string, string>) {
     headers: { "accept-encoding": accept, "content-type": "application/json", ...extra },
   });
 }
+
+describe("上游响应编码协商", () => {
+  it.each([
+    [null, "zstd, gzip"],
+    ["", "identity"],
+    ["identity", "identity"],
+    ["gzip, deflate, br", "gzip"],
+    ["zstd", "zstd"],
+    ["x-gzip", "gzip"],
+    ["gzip, zstd;q=0.8", "zstd;q=0.8, gzip"],
+    ["zstd;q=0, *;q=0.4", "gzip;q=0.4"],
+    ["gzip;q=0.4, identity;q=1", "gzip;q=0.4, identity"],
+    ["zstd, gzip;q=0.5, identity;q=0", "zstd, gzip;q=0.5, identity;q=0"],
+    ["br", "identity"],
+    ["*;q=0", "identity;q=0"],
+  ])("只声明客户端接受的编码并保留权重 %s", (accept, expected) => {
+    const headers = new Headers();
+    if (accept !== null) headers.set("accept-encoding", accept);
+    expect(upstreamAcceptEncoding("POST", headers)).toBe(expected);
+  });
+
+  it.each([
+    ["HEAD", {}],
+    ["GET", { range: "bytes=0-1" }],
+    ["POST", { "cache-control": "private, NO-TRANSFORM" }],
+  ])("保留 %s 请求的原始表示约束", (method, extra) => {
+    const headers = new Headers({ "accept-encoding": "zstd, gzip", ...extra });
+    expect(upstreamAcceptEncoding(method, headers)).toBe("identity");
+  });
+});
 
 describe("下行压缩", () => {
   it("没有原生响应时由 Next 处理，避免返回缺少编码头的二进制正文", async () => {

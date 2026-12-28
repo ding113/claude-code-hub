@@ -5,7 +5,14 @@ import { text } from "node:stream/consumers";
 import { gunzipSync, gzipSync, zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProxyForwarder } from "@/app/v1/_lib/proxy/forwarder";
-import { ACCEPT_ENCODINGS } from "@/app/v1/_lib/proxy/response-compression";
+import { takeOriginal } from "@/app/v1/_lib/proxy/preserved-sse";
+import {
+  ACCEPT_ENCODINGS,
+  encodingPreferences,
+  upstreamAcceptEncoding,
+  withResponseCompression,
+} from "@/app/v1/_lib/proxy/response-compression";
+import type { ProxySession } from "@/app/v1/_lib/proxy/session";
 import {
   observeUploadSupport,
   planUpload,
@@ -14,6 +21,7 @@ import {
 } from "@/app/v1/_lib/proxy/upstream-compression";
 import { MultiFrameDecoder } from "@/lib/zstd-stream";
 import { executeProviderTest } from "@/lib/provider-testing/test-service";
+import { withEncodingTarget } from "../../../server-lib/response-encoding";
 
 const forward = (
   ProxyForwarder as unknown as {
@@ -21,7 +29,8 @@ const forward = (
       url: string,
       init: RequestInit & { uploadPlan: UploadPlan },
       providerId: number,
-      providerName: string
+      providerName: string,
+      session?: ProxySession
     ): Promise<Response>;
   }
 ).fetchWithoutAutoDecode;
@@ -31,6 +40,91 @@ describe("上游请求和响应独立协商", () => {
   afterEach(() => {
     vi.useRealTimers();
   });
+
+  it.each(["identity", "gzip", "gzip, deflate, br", "zstd", "zstd, gzip;q=0.5, identity;q=0"])(
+    "禁止转换的 SSE 不因上游超额声明编码而拒收：%s",
+    async (accept) => {
+      const payload = 'event: response.completed\ndata: {"usage":{"total_tokens":3}}\n\n';
+      const server = createServer((req, res) => {
+        req.resume();
+        const coding = encodingPreferences(req.headers["accept-encoding"] ?? null).coding;
+        res.setHeader("Content-Type", "text/event-stream");
+        res.setHeader("Cache-Control", "no-cache, no-transform");
+        if (coding) res.setHeader("Content-Encoding", coding);
+        res.end(
+          coding === "zstd"
+            ? zstdCompressSync(payload)
+            : coding === "gzip"
+              ? gzipSync(payload)
+              : payload
+        );
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      try {
+        const { port } = server.address() as import("node:net").AddressInfo;
+        const url = `http://127.0.0.1:${port}/v1/responses`;
+        const request = new Request(url, {
+          method: "POST",
+          headers: { "accept-encoding": accept, "content-type": "application/json" },
+        });
+        const target = { req: { headers: {} }, setHeader: vi.fn() };
+        let metered = "";
+        const result: Response = await withEncodingTarget(target, async () => {
+          const response = await forward(
+            url,
+            {
+              method: "POST",
+              body: "{}",
+              headers: new Headers({
+                "accept-encoding": upstreamAcceptEncoding(request.method, request.headers),
+                "content-type": "application/json",
+              }),
+              uploadPlan: planUpload(2, url),
+            },
+            2,
+            "test",
+            {
+              provider: { providerType: "codex" },
+              originalFormat: "response",
+              headers: request.headers,
+              request: { message: { stream: true } },
+              shouldPersistSessionDebugArtifacts: () => false,
+            } as unknown as ProxySession
+          );
+          const observed = new Response(
+            response.body!.pipeThrough(
+              new TransformStream({
+                transform(chunk, controller) {
+                  metered += new TextDecoder().decode(chunk);
+                  controller.enqueue(chunk);
+                },
+              })
+            ),
+            response
+          );
+          return withResponseCompression(
+            () => takeOriginal(response)?.deliver(request, observed) ?? observed
+          )(request);
+        });
+        expect(result.status).toBe(200);
+        expect(result.headers.get("cache-control")).toBe("no-cache, no-transform");
+        const coding = encodingPreferences(accept).coding;
+        expect(result.headers.get("content-encoding")).toBe(coding);
+        const wire = await result.bytes();
+        const plain =
+          coding === "zstd"
+            ? zstdDecompressSync(wire)
+            : coding === "gzip"
+              ? gunzipSync(wire)
+              : Buffer.from(wire);
+        expect(plain.toString()).toBe(payload);
+        await vi.waitFor(() => expect(metered).toBe(payload));
+      } finally {
+        server.closeAllConnections();
+        await new Promise((resolve) => server.close(resolve));
+      }
+    }
+  );
 
   it("只采纳同一供应商、同一资源的明确声明，五分钟后重新协商", () => {
     vi.useFakeTimers();
