@@ -17,7 +17,7 @@ import {
   injectClaudeMetadataUserIdWithContext,
 } from "@/lib/claude-code/metadata-user-id";
 import { applyCodexProviderOverridesWithAudit } from "@/lib/codex/provider-overrides";
-import { getCachedSystemSettings, isHttp2Enabled } from "@/lib/config";
+import { getCachedSystemSettings } from "@/lib/config";
 import { getEnvConfig } from "@/lib/config/env.schema";
 import { PROVIDER_DEFAULTS, PROVIDER_LIMITS } from "@/lib/constants/provider.constants";
 import { mergeResolvedCustomHeaders } from "@/lib/custom-headers";
@@ -145,7 +145,7 @@ import {
   syncOpenAIImageMultipartFromLogicalBody,
   validateOpenAIImageRequest,
 } from "./openai-image-compat";
-import { PreservedSse, transferOriginal } from "./preserved-sse";
+import { PreservedResponse, transferOriginal } from "./preserved-response";
 import { ProxyProviderResolver } from "./provider-selector";
 import { abortReplayOwnership, releaseReplayOwnership } from "./replay/replay-spool";
 import {
@@ -154,6 +154,7 @@ import {
   hasNoTransform,
   needsOriginalStream,
   STREAM_CODING_HEADER,
+  UPSTREAM_CODING_HEADER,
   upstreamAcceptEncoding,
 } from "./response-compression";
 import { isJsonResponseContentType, isMalformedJsonResponseBody } from "./response-content-type";
@@ -2399,7 +2400,7 @@ export class ProxyForwarder {
                 response,
                 validationLimit
               );
-              response = validation.response;
+              response = transferOriginal(response, validation.response);
               inspectedText = validation.text;
               replayJsonValidationExceededLimit = validation.exceededLimit;
               if (validation.exceededLimit) releaseReplayOwnership(session);
@@ -4071,6 +4072,8 @@ export class ProxyForwarder {
       });
     }
 
+    const { enableHttp2: http2EnabledBySetting, enableCompressionProbe } =
+      await getCachedSystemSettings();
     const uploadPlan =
       session.method === "POST" &&
       requestBody !== undefined &&
@@ -4078,20 +4081,21 @@ export class ProxyForwarder {
       !hasNoTransform(session.headers) &&
       canEncodeUpload(processedHeaders) &&
       isJsonResponseContentType(processedHeaders.get("content-type"))
-        ? planUpload(provider.id, proxyUrl, provider.customHeaders)
+        ? planUpload(provider.id, proxyUrl, provider.customHeaders, enableCompressionProbe)
         : undefined;
     if (uploadPlan) {
       processedHeaders.delete("content-length");
       if (uploadPlan.coding) processedHeaders.set("content-encoding", uploadPlan.coding);
     }
-    const streamEncoding = isStreaming
-      ? planStreamEncoding(
-          provider.id,
-          proxyUrl,
-          processedHeaders,
-          session.headers.get("accept-encoding")
-        )
-      : undefined;
+    const streamEncoding =
+      enableCompressionProbe && isStreaming
+        ? planStreamEncoding(
+            provider.id,
+            proxyUrl,
+            processedHeaders,
+            session.headers.get("accept-encoding")
+          )
+        : undefined;
 
     if (session.shouldPersistSessionDebugArtifacts()) {
       const detailSnapshotSession = session as ProxySessionWithDetailSnapshotRuntime;
@@ -4261,7 +4265,6 @@ export class ProxyForwarder {
     };
 
     // ⭐ 获取 HTTP/2 全局开关设置
-    const http2EnabledBySetting = await isHttp2Enabled();
     let enableHttp2 = http2EnabledBySetting;
     let http2Attempted = false;
 
@@ -4967,6 +4970,7 @@ export class ProxyForwarder {
       cleanupCombinedSignal();
     };
 
+    session.confirmUploadFallback = uploadPlan?.confirmFallback;
     return response;
   }
 
@@ -9232,6 +9236,7 @@ export class ProxyForwarder {
     );
     target.requestUrl = new URL(source.requestUrl.toString());
     target.forwardedRequestBody = source.forwardedRequestBody;
+    target.confirmUploadFallback = source.confirmUploadFallback;
     target.codexAttempt = source.codexAttempt;
     target.setCacheTtlResolved(source.getCacheTtlResolved());
     target.setContext1mApplied(source.getContext1mApplied());
@@ -9796,10 +9801,10 @@ export class ProxyForwarder {
     if (init.uploadPlan) {
       if (coding) headersObj["content-encoding"] = coding;
       else delete headersObj["content-encoding"];
-      if (session && coding !== init.uploadPlan.coding) {
+      if (session) {
         const snapshot = (session as ProxySessionWithDetailSnapshotRuntime)
           .detailSnapshotRequestAfter;
-        if (snapshot) {
+        if (snapshot && snapshot.headers.get("content-encoding") !== coding) {
           snapshot.headers = new Headers(headersObj);
           if (!deferDetailSnapshotPersistence) void persistRequestAfterSnapshot(session, snapshot);
         }
@@ -9876,7 +9881,10 @@ export class ProxyForwarder {
 
     if (init.streamEncoding) {
       // Go 直发流的计量副本没有 Content-Encoding，原始编码只在控制通道可见。
-      const original = viaCore && stream ? undiciRes.headers[STREAM_CODING_HEADER] : undefined;
+      const original =
+        viaCore && stream
+          ? (undiciRes.headers[UPSTREAM_CODING_HEADER] ?? undiciRes.headers[STREAM_CODING_HEADER])
+          : undefined;
       observeStreamEncoding(
         init.streamEncoding,
         undiciRes.statusCode,
@@ -9934,10 +9942,11 @@ export class ProxyForwarder {
 
     const bodyless = init.method === "HEAD" || [204, 205, 304].includes(undiciRes.statusCode);
     if (bodyless) rawBody.resume();
-    // 串行、同协议的 SSE 可以原样直发。格式转换、并发候选和 WebSocket 有各自的输出协议。
-    let original: PreservedSse | undefined;
+    // 串行、同协议的 SSE 和 JSON 可以原样直发。格式转换、并发候选和 WebSocket 有各自的输出协议。
+    let original: PreservedResponse | undefined;
     const capture =
       undiciRes.statusCode === 200 &&
+      !bodyless &&
       needsOriginalStream(responseHeaders) &&
       !deferDetailSnapshotPersistence &&
       session?.provider &&
@@ -9945,7 +9954,7 @@ export class ProxyForwarder {
       mapProviderTypeToFamily(session.provider.providerType) ===
         mapClientFormatToProtocolFamily(session.originalFormat)
         ? (coding: ContentCoding) => {
-            original = new PreservedSse(
+            original = new PreservedResponse(
               coding,
               new Headers(responseHeaders),
               resolveStreamGateCaps().prebufferByteCap

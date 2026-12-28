@@ -12,7 +12,7 @@ import {
 } from "./response-compression";
 
 // 只跟随实际被选中的响应，避免重试或切换供应商时混入上一次的字节。
-const originals = new WeakMap<Response, PreservedSse>();
+const originals = new WeakMap<Response, PreservedResponse>();
 
 export function transferOriginal(source: Response, wrapped: Response): Response {
   const original = originals.get(source);
@@ -29,9 +29,9 @@ export function takeOriginal(response: Response) {
   return original;
 }
 
-// Node 直连或经代理接收禁止转换的 SSE。门控需要先读取解压后的首帧，
+// Node 直连或经代理接收禁止转换的 SSE 或 JSON。响应检查需要先读取解压后的正文，
 // 其间保留有预算的原始前缀。提交以后由客户端的 pull 控制下一次读取。
-export class PreservedSse {
+export class PreservedResponse {
   private lease = getMemoryGovernor().tryLease(0, "gate");
   private buffered = 0;
   private prefix: Buffer[] = [];
@@ -195,7 +195,7 @@ export class PreservedSse {
 }
 
 // 沿用原有的空闲超时。只有保留原始流时才需要扣除客户端背压耗时。
-export function watchStreamIdle(onIdle: () => void, ms: number, original?: PreservedSse) {
+export function watchStreamIdle(onIdle: () => void, ms: number, original?: PreservedResponse) {
   if (!original) return setTimeout(onIdle, ms);
   const deadline = original.readClock() + ms;
   let timer = setTimeout(check, ms);

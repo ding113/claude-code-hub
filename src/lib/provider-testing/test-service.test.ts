@@ -1,9 +1,12 @@
 import { zstdDecompressSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-const { fetchMock } = vi.hoisted(() => ({
+const { fetchMock, getCachedSystemSettings } = vi.hoisted(() => ({
   fetchMock: vi.fn<typeof fetch>(),
+  getCachedSystemSettings: vi.fn(async () => ({ enableCompressionProbe: false })),
 }));
+
+vi.mock("@/lib/config", () => ({ getCachedSystemSettings }));
 
 vi.mock("@/lib/proxy-agent", () => ({
   createProxyAgentForProvider: vi.fn(() => null),
@@ -89,6 +92,7 @@ describe("executeProviderTest", () => {
     });
 
     expect(result.success).toBe(true);
+    expect(new Headers(fetchMock.mock.calls[0]?.[1]?.headers).has("content-encoding")).toBe(false);
     expect(result.model).toBe("gpt-4.1-mini");
     expect(result.content).toBe("pong");
   });
@@ -387,6 +391,7 @@ describe("executeProviderTest", () => {
   });
 
   test("openai-compatible 在首个模板返回 400 时，应自动回退到下一个模板", async () => {
+    getCachedSystemSettings.mockResolvedValueOnce({ enableCompressionProbe: true });
     const errorBody = JSON.stringify({
       error: {
         message: "bad request",

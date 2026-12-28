@@ -102,6 +102,7 @@ export async function saveSystemSettings(formData: {
   verboseProviderError?: boolean;
   passThroughUpstreamErrorMessage?: boolean;
   enableHttp2?: boolean;
+  enableCompressionProbe?: boolean;
   enableOpenaiResponsesWebsocket?: boolean;
   enableHighConcurrencyMode?: boolean;
   interceptAnthropicWarmupRequests?: boolean;
@@ -195,6 +196,7 @@ export async function saveSystemSettings(formData: {
       verboseProviderError: validated.verboseProviderError,
       passThroughUpstreamErrorMessage: validated.passThroughUpstreamErrorMessage,
       enableHttp2: validated.enableHttp2,
+      enableCompressionProbe: validated.enableCompressionProbe,
       enableOpenaiResponsesWebsocket: validated.enableOpenaiResponsesWebsocket,
       enableHighConcurrencyMode: validated.enableHighConcurrencyMode,
       interceptAnthropicWarmupRequests: validated.interceptAnthropicWarmupRequests,

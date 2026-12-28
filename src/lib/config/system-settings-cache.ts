@@ -100,6 +100,7 @@ export function getCachedSystemSettingsOnlyCache(): SystemSettings | null {
 export const DEFAULT_SETTINGS: Pick<
   SystemSettings,
   | "enableHttp2"
+  | "enableCompressionProbe"
   | "enableOpenaiResponsesWebsocket"
   | "enableHighConcurrencyMode"
   | "interceptAnthropicWarmupRequests"
@@ -134,6 +135,7 @@ export const DEFAULT_SETTINGS: Pick<
   | "enableMemoryAdmission"
 > = {
   enableHttp2: false,
+  enableCompressionProbe: false,
   enableOpenaiResponsesWebsocket: true,
   enableHighConcurrencyMode: false,
   interceptAnthropicWarmupRequests: false,
@@ -258,6 +260,7 @@ async function refreshSystemSettings(now: number): Promise<SystemSettings> {
       cleanupBatchSize: 10000,
       enableClientVersionCheck: false,
       enableHttp2: DEFAULT_SETTINGS.enableHttp2,
+      enableCompressionProbe: DEFAULT_SETTINGS.enableCompressionProbe,
       enableOpenaiResponsesWebsocket: DEFAULT_SETTINGS.enableOpenaiResponsesWebsocket,
       enableHighConcurrencyMode: DEFAULT_SETTINGS.enableHighConcurrencyMode,
       interceptAnthropicWarmupRequests: DEFAULT_SETTINGS.interceptAnthropicWarmupRequests,

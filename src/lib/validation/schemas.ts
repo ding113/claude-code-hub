@@ -1048,6 +1048,7 @@ export const UpdateSystemSettingsSchema = z
     passThroughUpstreamErrorMessage: z.boolean().optional(),
     // 启用 HTTP/2 连接供应商（可选）
     enableHttp2: z.boolean().optional(),
+    enableCompressionProbe: z.boolean().optional(),
     // 非成功请求按 token 用量计费（可选；默认关闭）
     billNonSuccessfulRequests: z.boolean().optional(),
     // 供应商竞速输家计费（可选；默认开启）

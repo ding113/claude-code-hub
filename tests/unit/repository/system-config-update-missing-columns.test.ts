@@ -298,33 +298,25 @@ describe("SystemSettings：数据库缺列时的保存兜底", () => {
     vi.useFakeTimers();
     vi.setSystemTime(now);
 
-    // 第一次 select(fullSelection) 因新列缺失而抛 42703；
-    // The DeepSeek rectifier, memory admission and legacy hedge columns are the newest rungs,
-    // so they are stripped before replay columns.
-    const selectMock = vi
-      .fn()
-      .mockReturnValueOnce(createRejectedThenableQuery({ code: "42703" }))
-      .mockReturnValueOnce(createRejectedThenableQuery({ code: "42703" }))
-      .mockReturnValueOnce(createRejectedThenableQuery({ code: "42703" }))
-      .mockReturnValueOnce(createRejectedThenableQuery({ code: "42703" }))
-      .mockReturnValueOnce(createRejectedThenableQuery({ code: "42703" }))
-      .mockReturnValueOnce(
-        createThenableQuery([
-          {
-            id: 1,
-            siteTitle: "CC Hub",
-            allowGlobalUsageView: false,
-            currencyDisplay: "USD",
-            billingModelSource: "original",
-            codexPriorityBillingSource: "requested",
-            enableHttp2: true,
-            enableThinkingSignatureRectifier: true,
-            enableThinkingBudgetRectifier: true,
-            createdAt: now,
-            updatedAt: now,
-          },
-        ])
-      );
+    const selectMock = vi.fn((selection: Record<string, unknown>) =>
+      "cacheEffectivenessEnabled" in selection
+        ? createRejectedThenableQuery({ code: "42703" })
+        : createThenableQuery([
+            {
+              id: 1,
+              siteTitle: "CC Hub",
+              allowGlobalUsageView: false,
+              currencyDisplay: "USD",
+              billingModelSource: "original",
+              codexPriorityBillingSource: "requested",
+              enableHttp2: true,
+              enableThinkingSignatureRectifier: true,
+              enableThinkingBudgetRectifier: true,
+              createdAt: now,
+              updatedAt: now,
+            },
+          ])
+    );
 
     vi.doMock("@/drizzle/db", () => ({
       db: {
@@ -340,15 +332,16 @@ describe("SystemSettings：数据库缺列时的保存兜底", () => {
     const result = await getSystemSettings();
 
     // 降级读取成功（未抛错），缺失列由 transformer 落默认值。
-    expect(selectMock).toHaveBeenCalledTimes(6);
     expect(result.siteTitle).toBe("CC Hub");
     expect(result.enableHttp2).toBe(true);
     expect(result.affinityIgnoreClientSessionId).toBe(true);
     expect(result.streamGateMode).toBe("enforce");
+    expect(result.enableCompressionProbe).toBe(false);
     expect(result.enableMemoryAdmission).toBe(false);
     expect(result.enableDeepSeekResponsesReasoningRectifier).toBe(true);
 
-    const successfulSelection = selectMock.mock.calls[5]?.[0] as Record<string, unknown>;
+    const successfulSelection = selectMock.mock.calls.at(-1)?.[0];
+    expect(successfulSelection).not.toHaveProperty("enableCompressionProbe");
     expect(successfulSelection).not.toHaveProperty("enableDeepSeekResponsesReasoningRectifier");
     expect(successfulSelection).not.toHaveProperty("enableMemoryAdmission");
     expect(successfulSelection).not.toHaveProperty("legacyHedgeMaxInFlight");
@@ -897,6 +890,7 @@ describe("SystemSettings：数据库缺列时的保存兜底", () => {
     const updateMock = vi
       .fn()
       .mockReturnValueOnce(rejectedUpdateQuery)
+      .mockReturnValueOnce(rejectedUpdateQuery)
       .mockReturnValueOnce(degradedUpdateQuery);
 
     const transactionMock = vi.fn();
@@ -922,9 +916,10 @@ describe("SystemSettings：数据库缺列时的保存兜底", () => {
       errorCode: "DEEPSEEK_RESPONSES_REASONING_RECTIFIER_MIGRATION_REQUIRED",
     });
 
-    // 仅尝试过一次完整 UPDATE（42703 未落库），在降级剥离 rectifier 列之前即拒绝，
+    // 完整字段集和仅剥离压缩探测的字段集都缺早列（42703 未落库），在剥离 rectifier 前拒绝，
     // 既未提交部分字段，也未在默认路径开启可能与单连接池死锁的外层事务。
-    expect(updateMock).toHaveBeenCalledTimes(1);
+    expect(updateMock).toHaveBeenCalledTimes(2);
+    expect(degradedUpdateQuery.set).not.toHaveBeenCalled();
     expect(transactionMock).not.toHaveBeenCalled();
 
     vi.useRealTimers();

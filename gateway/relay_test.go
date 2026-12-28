@@ -171,6 +171,7 @@ func TestStreamHandoff(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(io.Discard, r.Body)
 				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set(upstreamCodingHeader, "fake")
 				var dst io.Writer = w
 				var encoder streamEncoder
 				if upCoding != "" {
@@ -236,6 +237,9 @@ func TestStreamHandoff(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer obs.Body.Close()
+			if obs.Header.Get(upstreamCodingHeader) != upCoding {
+				t.Fatal(obs.Header)
+			}
 			if obs.Header.Get("Content-Encoding") != "" || obs.Header.Get("ETag") != "" || obs.Header.Get("Content-Digest") != "" || obs.Header.Get(streamCodingHeader) != preserved {
 				t.Fatal(obs.Header)
 			}

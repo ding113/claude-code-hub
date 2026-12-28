@@ -20,10 +20,12 @@ import { readResponseTextUpTo } from "./response-text";
 export interface UploadPlan {
   key?: string;
   providerId?: number;
+  mode: "probe" | "negotiate" | "identity";
   coding: ContentCoding | null;
+  confirmFallback?: () => void;
 }
 
-// 仅记忆同一供应商、同一 URL 实测成功的回退编码。过期后重新尝试首选编码。
+// 按资源记忆上游声明或成功回退的格式。进程内按访问过期，不定时扫描或续期。
 const MAX_RESOURCES = 1024;
 const ENCODING_TTL_MS = 12 * 60 * 60 * 1000;
 const uploadSupport = new TTLMap<string, ContentCoding | null>({
@@ -90,49 +92,84 @@ export function observeStreamEncoding(
   }
 }
 
-export function configuredUpload(
-  customHeaders?: Record<string, string> | null
-): ContentCoding | null {
+// 连接测试不传供应商 ID，不读写线上缓存。
+export function planUpload(
+  providerId: number | null,
+  url: string,
+  customHeaders?: Record<string, string> | null,
+  probe = false
+): UploadPlan {
   // 仅管理员的静态配置可覆盖首选编码，客户端请求头和模板不能指定上游编码。
   const value = Object.entries(customHeaders ?? {}).find(
     ([name]) => name.toLowerCase() === "content-encoding"
   )?.[1];
   const configured = typeof value === "string" ? value.trim().toLowerCase() : "";
-  if (configured === "identity") return null;
-  return isContentCoding(configured) ? configured : "zstd";
-}
-
-export function planUpload(
-  providerId: number,
-  url: string,
-  customHeaders?: Record<string, string> | null
-): UploadPlan {
-  const configured = configuredUpload(customHeaders);
-  if (!configured) return { providerId, coding: null };
-  const key = `${providerId}:${configured}:${url}`;
+  if (configured === "identity") return { mode: "identity", coding: null };
+  const mode = probe ? "probe" : "negotiate";
+  const initial = isContentCoding(configured) ? configured : probe ? "zstd" : null;
+  if (providerId === null) return { mode, coding: initial };
+  const key = `${providerId}:${mode}:${initial ?? ""}:${url}`;
   const cached = uploadSupport.get(key);
-  return { key, providerId, coding: cached === undefined ? configured : cached };
+  return { key, providerId, mode, coding: cached === undefined ? initial : cached };
 }
 
-// 只对明确拒收的请求更换编码。网络错误、限流、模型参数错误和已经开始的生成不能重放。
-async function rejectedUpload(response: Response) {
-  if (response.status === 415 || response.status === 411) return true;
-  if (response.status !== 400 && response.status !== 422) return false;
-  const { text } = await readResponseTextUpTo(response.clone(), 4096);
+function isEncodingError(text: unknown) {
+  if (typeof text !== "string") return false;
   return (
     /(?:unsupported|invalid|unknown|unrecognized)[ _-]+(?:request[ _-]+)?(?:content[ _-]?encoding|compression)|content[ _-]?encoding.{0,64}(?:unsupported|not supported|invalid)/i.test(
       text
     ) ||
     /failed to decompress|decompression failed|解压失败|不支持的压缩/i.test(text) ||
     // 不识别 Content-Encoding 的网关可能把压缩后的请求体当成 UTF-8 JSON。
-    /(?:request body|payload).{0,24}(?:invalid json|not valid json|not valid utf-?8)|invalid character .{1,12} looking for beginning of value|invalid[_ ]json(?:[_ ](?:body|payload)|["'.]|$)|could not parse (?:the )?json body/i.test(
+    /(?:request body|payload).{0,24}(?:invalid json|not valid json|not valid utf-?8)|invalid character .{1,12} looking for beginning of value|^(?:invalid[_ ]json(?:[_ ](?:body|payload))?|json_invalid)(?:[.:]|$)|could not parse (?:the )?json body|error parsing the (?:request )?body/i.test(
       text
     )
   );
 }
 
+// 只检查诊断字段。错误响应可能原样包含模型名、用户输入或无关参数。
+function hasEncodingError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return isEncodingError(error);
+  const { message, type, code, detail } = error as Record<string, unknown>;
+  return [message, type, code, detail].some(isEncodingError);
+}
+
+async function rejectedUpload(response: Response) {
+  if (response.status === 415 || response.status === 411) return true;
+  if (response.status !== 400 && response.status !== 422) return false;
+  try {
+    const { text } = await readResponseTextUpTo(response.clone(), 4096);
+    const body = text.trim();
+    if (!body.startsWith("{") && !body.startsWith("[")) return isEncodingError(body);
+    const error = JSON.parse(body);
+    return (
+      hasEncodingError(error) ||
+      hasEncodingError(error.error) ||
+      (Array.isArray(error.detail) && error.detail.some(hasEncodingError))
+    );
+  } catch {
+    // 正文中断或不完整时保留原 HTTP 错误，不据此重放。
+    return false;
+  }
+}
+
 // 未声明能力时先尝试兼容面较广的 gzip。显式声明时只选对方接受的编码。
 const UPLOAD_FALLBACKS = ["gzip", "br"] as const;
+
+// 只保留缓存所需的小字段，不能让长流持有请求体或重试响应。
+function fallbackConfirmation(
+  key: string,
+  providerId: number | undefined,
+  coding: ContentCoding | null
+) {
+  return () => {
+    uploadSupport.set(key, coding);
+    logger.info("ProxyForwarder: remembered upload fallback", {
+      providerId,
+      coding: coding ?? "identity",
+    });
+  };
+}
 
 // 生产转发与连接测试共用此逻辑，测试不传 key，不会影响线上缓存。
 export async function sendWithUploadFallback(
@@ -142,9 +179,24 @@ export async function sendWithUploadFallback(
 ): Promise<Response> {
   let coding = plan.coding;
   let response = await send(coding);
-  if (response.ok) return response;
-  // 曾回退到明文的资源可能后来要求压缩。仅在明确拒绝明文时重试，管理员禁用时不探测。
-  if (!coding && (!plan.key || response.status !== 415)) return response;
+  if (plan.mode === "identity") return response;
+  const probe = plan.mode === "probe";
+  if (response.ok) {
+    // RFC 9110 §12.5.3：成功响应中的 Accept-Encoding 适用于该资源的后续请求。
+    if (!probe && plan.key) {
+      const hint = response.headers.get("accept-encoding");
+      if (hint !== null) {
+        const choices = encodingPreferences(hint);
+        if (choices.coding !== coding && (choices.coding || choices.identity)) {
+          uploadSupport.set(plan.key, choices.coding);
+        }
+      }
+    }
+    return response;
+  }
+  // 标准协商只在 415 明确排除当前编码、同时给出替代选项时重试一次。
+  if ((!probe || !coding) && response.status !== 415) return response;
+  if (!probe && !response.headers.has("accept-encoding")) return response;
   const rejected = new Set<ContentCoding>();
   let accept: string | null = null;
   while (!signal?.aborted && (await rejectedUpload(response))) {
@@ -172,14 +224,11 @@ export async function sendWithUploadFallback(
     void response.body?.cancel().catch(() => {});
     coding = next;
     response = await send(coding);
-    if (!coding) break;
+    if (!probe || !coding) break;
   }
   if (response.ok && plan.key) {
-    uploadSupport.set(plan.key, coding);
-    logger.info("ProxyForwarder: remembered upload fallback", {
-      providerId: plan.providerId,
-      coding: coding ?? "identity",
-    });
+    // HTTP 200 仍可能是错误 JSON、损坏的压缩帧或未完成的 SSE。
+    plan.confirmFallback = fallbackConfirmation(plan.key, plan.providerId, coding);
   }
   return response;
 }

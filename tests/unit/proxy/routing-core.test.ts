@@ -332,6 +332,7 @@ describe("routing control socket", () => {
     );
     expect(marker.headers.get("x-cch-routing-encoding")).toBe("zstd;level=2");
     expect(isControlHeader("x-cch-routing-encoding")).toBe(true);
+    expect(isControlHeader("x-cch-routing-upstream-encoding")).toBe(true);
     expect(marker.headers.get("vary")).toBe("Accept-Encoding");
     const body = Buffer.from(await marker.arrayBuffer());
     const compress = compression();

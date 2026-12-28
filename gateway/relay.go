@@ -16,9 +16,10 @@ import (
 )
 
 const (
-	streamHeader       = "X-Cch-Routing-Stream"
-	streamCodingHeader = "X-Cch-Routing-Encoding"
-	auditTrailer       = "X-Cch-Routing-Audit"
+	streamHeader         = "X-Cch-Routing-Stream"
+	streamCodingHeader   = "X-Cch-Routing-Encoding"
+	upstreamCodingHeader = "X-Cch-Routing-Upstream-Encoding"
+	auditTrailer         = "X-Cch-Routing-Audit"
 )
 
 // Only the serial native SSE path can hand off its response. Until the

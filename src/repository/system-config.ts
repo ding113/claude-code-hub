@@ -164,6 +164,7 @@ function createFallbackSettings(): SystemSettings {
     verboseProviderError: false,
     passThroughUpstreamErrorMessage: true,
     enableHttp2: false,
+    enableCompressionProbe: false,
     enableOpenaiResponsesWebsocket: true,
     enableHighConcurrencyMode: false,
     interceptAnthropicWarmupRequests: false,
@@ -290,6 +291,12 @@ const RECENT_COLUMN_LADDER: ReadonlyArray<{
   // 本层更新失败（仍有列缺失）时记录的告警
   updateWarn: string;
 }> = [
+  {
+    key: "enableCompressionProbe",
+    column: systemSettings.enableCompressionProbe,
+    selectWarn: "system_settings 缺少 enableCompressionProbe，回退到上一代字段集。",
+    updateWarn: "system_settings 缺少 enableCompressionProbe，继续降级更新。",
+  },
   {
     key: "enableDeepSeekResponsesReasoningRectifier",
     column: systemSettings.enableDeepSeekResponsesReasoningRectifier,
@@ -439,6 +446,7 @@ const RECENT_COLUMN_LADDER: ReadonlyArray<{
 // 历史世代字段集（冻结）：passThrough 世代之前的 schema 没有以下列；新列也不应被重新选回。
 // 注意：世代字段集相对近代阶梯末层会重新选取更晚引入的列（与历史实现一致）。
 const PASS_THROUGH_ERA_OMIT: readonly string[] = [
+  "enableCompressionProbe",
   "enableDeepSeekResponsesReasoningRectifier",
   "legacyHedgeMaxInFlight",
   "billHedgeLosers",
@@ -889,6 +897,9 @@ export async function updateSystemSettings(
     if (payload.enableHttp2 !== undefined) {
       updates.enableHttp2 = payload.enableHttp2;
     }
+    if (payload.enableCompressionProbe !== undefined) {
+      updates.enableCompressionProbe = payload.enableCompressionProbe;
+    }
 
     // OpenAI Responses WebSocket 开关（如果提供）
     if (payload.enableOpenaiResponsesWebsocket !== undefined) {
@@ -1075,6 +1086,11 @@ export async function updateSystemSettings(
 
         if (updated) {
           continue;
+        }
+
+        // 旧库可以按默认关闭运行，但不能把未保存的开启操作报告为成功。
+        if (rung.key === "enableCompressionProbe" && payload.enableCompressionProbe) {
+          throw error;
         }
 
         // 如果降级将剥离显式关闭的 DeepSeek Responses 整流器开关，

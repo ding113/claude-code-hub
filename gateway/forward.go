@@ -199,7 +199,7 @@ func stripTransportHeaders(h http.Header) {
 }
 
 func stripControlHeaders(h http.Header) {
-	for _, field := range []string{bodyHeader, transportError, streamHeader, streamCodingHeader, auditTrailer, "X-Cch-Metadata-Bytes", "X-Cch-Internal-Secret", "X-Cch-Responses-Ws-Forward", "X-Cch-Responses-Ws-Session", "X-Cch-Client-Transport"} {
+	for _, field := range []string{bodyHeader, transportError, streamHeader, streamCodingHeader, upstreamCodingHeader, auditTrailer, "X-Cch-Metadata-Bytes", "X-Cch-Internal-Secret", "X-Cch-Responses-Ws-Forward", "X-Cch-Responses-Ws-Session", "X-Cch-Client-Transport"} {
 		h.Del(field)
 	}
 }
@@ -254,9 +254,13 @@ func (g *gateway) forward(w http.ResponseWriter, r *http.Request) {
 	mediaType, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
 	if a.Stream != nil && a.Stream.Owner != "" && resp.StatusCode == http.StatusOK && decodable && strings.EqualFold(strings.TrimSpace(mediaType), "text/event-stream") {
 		w.Header().Del("Content-Encoding")
-		if coding != "" && noTransform(resp.Header) {
-			// 控制连接读取明文，原始编码仅用于客户端直发。
-			w.Header().Set(streamCodingHeader, strings.TrimPrefix(coding, "x-"))
+		if coding != "" {
+			// 计量副本已解压。记录原编码供探测使用，只有禁止转换的流要求原样直发。
+			original := strings.TrimPrefix(coding, "x-")
+			w.Header().Set(upstreamCodingHeader, original)
+			if noTransform(resp.Header) {
+				w.Header().Set(streamCodingHeader, original)
+			}
 		}
 		if err := g.serveStream(ctx, cancel, w, resp, a.Stream, coding); err != nil {
 			panic(http.ErrAbortHandler)

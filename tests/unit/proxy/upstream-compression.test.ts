@@ -12,7 +12,7 @@ import {
 } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProxyForwarder } from "@/app/v1/_lib/proxy/forwarder";
-import { takeOriginal } from "@/app/v1/_lib/proxy/preserved-sse";
+import { takeOriginal } from "@/app/v1/_lib/proxy/preserved-response";
 import {
   ACCEPT_ENCODINGS,
   encodingPreferences,
@@ -20,6 +20,7 @@ import {
   withResponseCompression,
 } from "@/app/v1/_lib/proxy/response-compression";
 import type { ProxySession } from "@/app/v1/_lib/proxy/session";
+import { ProxyResponseHandler } from "@/app/v1/_lib/proxy/response-handler";
 import {
   observeStreamEncoding,
   planStreamEncoding,
@@ -31,6 +32,14 @@ import {
 import { MultiFrameDecoder } from "@/lib/zstd-stream";
 import { executeProviderTest } from "@/lib/provider-testing/test-service";
 import { withEncodingTarget } from "../../../server-lib/response-encoding";
+
+vi.mock("@/lib/config", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/config")>()),
+  getCachedSystemSettings: async () => ({ enableCompressionProbe: false }),
+}));
+
+const probeUpload = (id: number, url: string, customHeaders?: Record<string, string>) =>
+  planUpload(id, url, customHeaders, true);
 
 const forward = (
   ProxyForwarder as unknown as {
@@ -146,6 +155,72 @@ describe("上游请求和响应独立协商", () => {
     }
   );
 
+  it("只接受 br 的客户端收到禁止转换的原始 JSON，内部仍能读取明文", async () => {
+    const wire = brotliCompressSync(json);
+    const server = createServer((req, res) => {
+      req.resume();
+      res
+        .writeHead(200, {
+          "content-type": "application/json",
+          "content-encoding": "br",
+          "cache-control": "no-transform",
+        })
+        .end(wire);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const handler = vi
+      .spyOn(
+        ProxyResponseHandler as unknown as {
+          handleNonStream(session: ProxySession, response: Response): Promise<Response>;
+        },
+        "handleNonStream"
+      )
+      .mockImplementation(async (_, response) => {
+        expect(await response.clone().text()).toBe(json);
+        return response;
+      });
+    try {
+      const { port } = server.address() as import("node:net").AddressInfo;
+      const url = `http://127.0.0.1:${port}/v1/responses`;
+      const request = new Request(url, {
+        method: "POST",
+        headers: { "accept-encoding": "br, identity;q=0" },
+      });
+      const session = {
+        provider: { providerType: "codex" },
+        originalFormat: "response",
+        headers: request.headers,
+        context: { req: { raw: request } },
+        request: { message: { stream: false } },
+        shouldPersistSessionDebugArtifacts: () => false,
+      } as unknown as ProxySession;
+      const route = withResponseCompression(async () => {
+        const response = await forward(
+          url,
+          {
+            method: "POST",
+            body: "{}",
+            headers: request.headers,
+            uploadPlan: planUpload(4, url),
+          },
+          4,
+          "test",
+          session
+        );
+        return ProxyResponseHandler.dispatch(session, response);
+      });
+      const target = { req: { headers: {} }, setHeader: vi.fn() };
+      const result: Response = await withEncodingTarget(target, () => route(request));
+      expect(result.status).toBe(200);
+      expect(result.headers.get("content-encoding")).toBe("br");
+      expect(Buffer.from(await result.bytes())).toEqual(wire);
+    } finally {
+      handler.mockRestore();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it("上游忽略权重时在后续请求优先使用 zstd，失去支持后恢复 gzip，不重放 POST", async () => {
     const seen: string[] = [];
     const server = createServer((req, res) => {
@@ -208,9 +283,9 @@ describe("上游请求和响应独立协商", () => {
     expect(plan().accept).toBe("zstd");
     observeStreamEncoding(plan().state!, 406, new Headers());
     expect(plan().accept).toBe(both);
-    vi.advanceTimersByTime(12 * 60 * 60 * 1000 - 1);
+    vi.advanceTimersByTime(11 * 60 * 60 * 1000);
     expect(plan().state).toBeUndefined();
-    vi.advanceTimersByTime(1);
+    vi.advanceTimersByTime(2 * 60 * 60 * 1000);
     expect(plan().state).toBeDefined();
   });
 
@@ -234,26 +309,90 @@ describe("上游请求和响应独立协商", () => {
     expect(headers.get("accept-encoding")).toBe("zstd, identity;q=0.2");
   });
 
-  it("默认先发 zstd，仅记忆同一供应商和 URL 成功的回退，12 小时后重试首选编码", async () => {
+  it("默认按资源学习成功响应的声明，标准协商与主动探测互不影响", async () => {
     vi.useFakeTimers();
-    const plan = planUpload(1, "/test");
+    const path = "/negotiate";
+    const plan = () => planUpload(1, path);
+    expect(plan().coding).toBeNull();
+    await sendWithUploadFallback(
+      plan(),
+      async () => new Response(null, { headers: { "accept-encoding": "gzip, br, zstd" } })
+    );
+    expect(plan().coding).toBe("zstd");
+    expect(planUpload(2, path).coding).toBeNull();
+    expect(planUpload(1, `${path}?other`).coding).toBeNull();
+    const send = vi.fn(async (coding: string | null) =>
+      coding === "zstd"
+        ? new Response(null, { status: 415, headers: { "accept-encoding": "gzip" } })
+        : new Response("ok")
+    );
+    const retry = plan();
+    await sendWithUploadFallback(retry, send);
+    expect(send.mock.calls).toEqual([["zstd"], ["gzip"]]);
+    expect(plan().coding).toBe("zstd");
+    retry.confirmFallback!();
+    expect(plan().coding).toBe("gzip");
+    expect(probeUpload(1, path).coding).toBe("zstd");
+    expect(planUpload(null, path).coding).toBeNull();
+    vi.advanceTimersByTime(13 * 60 * 60 * 1000);
+    expect(plan().coding).toBeNull();
+  });
+
+  it("关闭探测时尊重静态编码，不因无声明、正文诊断或媒体类型错误重试", async () => {
+    const plan = planUpload(1, "/static", { "content-encoding": "br" });
+    expect(plan.coding).toBe("br");
+    for (const status of [400, 411, 415, 422]) {
+      const send = vi.fn(async () => new Response("unsupported content encoding", { status }));
+      expect((await sendWithUploadFallback(plan, send)).status).toBe(status);
+      expect(send).toHaveBeenCalledOnce();
+    }
+    const reject = vi.fn(
+      async () => new Response(null, { status: 415, headers: { "accept-encoding": "br, zstd" } })
+    );
+    await sendWithUploadFallback(plan, reject);
+    expect(reject).toHaveBeenCalledOnce();
+  });
+
+  it("标准协商仅在明确拒绝明文时重试一次，管理员指定 identity 时不重试", async () => {
+    const send = vi.fn(
+      async (coding: string | null) =>
+        new Response(null, {
+          status: 415,
+          headers: { "accept-encoding": coding ? "gzip" : "zstd, identity;q=0" },
+        })
+    );
+    await sendWithUploadFallback(planUpload(1, "/required"), send);
+    expect(send.mock.calls).toEqual([[null], ["zstd"]]);
+    send.mockClear();
+    await sendWithUploadFallback(
+      probeUpload(1, "/required", { "Content-Encoding": "identity" }),
+      send
+    );
+    expect(send.mock.calls).toEqual([[null]]);
+  });
+
+  it("主动探测先发 zstd，仅记忆同一供应商和 URL 成功的回退，约 12 小时后重试首选编码", async () => {
+    vi.useFakeTimers();
+    const plan = probeUpload(1, "/test");
     const seen: Array<string | null> = [];
     await sendWithUploadFallback(plan, async (coding) => {
       seen.push(coding);
       return coding === "gzip" ? new Response("ok") : new Response(null, { status: 415 });
     });
     expect(seen).toEqual(["zstd", "gzip"]);
-    expect(planUpload(1, "/test").coding).toBe("gzip");
-    expect(planUpload(1, "/test?x=1").coding).toBe("zstd");
-    expect(planUpload(2, "/test").coding).toBe("zstd");
-    vi.advanceTimersByTime(12 * 60 * 60 * 1000 - 1);
-    expect(planUpload(1, "/test").coding).toBe("gzip");
-    vi.advanceTimersByTime(1);
-    expect(planUpload(1, "/test").coding).toBe("zstd");
+    expect(probeUpload(1, "/test").coding).toBe("zstd");
+    plan.confirmFallback!();
+    expect(planUpload(1, "/test").coding).toBeNull();
+    expect(probeUpload(1, "/test?x=1").coding).toBe("zstd");
+    expect(probeUpload(2, "/test").coding).toBe("zstd");
+    vi.advanceTimersByTime(11 * 60 * 60 * 1000);
+    expect(probeUpload(1, "/test").coding).toBe("gzip");
+    vi.advanceTimersByTime(2 * 60 * 60 * 1000);
+    expect(probeUpload(1, "/test").coding).toBe("zstd");
   });
 
   it("未声明能力时依次换用 gzip、br、明文，缓存明文并保留请求内容", async () => {
-    const plan = planUpload(1, "/plain");
+    const plan = probeUpload(1, "/plain");
     const seen: Array<string | null> = [];
     const response = await sendWithUploadFallback(plan, async (coding) => {
       seen.push(coding);
@@ -265,19 +404,24 @@ describe("上游请求和响应独立协商", () => {
     });
     expect(await response.text()).toBe("ok");
     expect(seen).toEqual(["zstd", "gzip", "br", null]);
-    expect(planUpload(1, "/plain").coding).toBeNull();
+    plan.confirmFallback!();
+    expect(probeUpload(1, "/plain").coding).toBeNull();
     const requireCompression = vi.fn(async (coding: string | null) =>
       coding
         ? new Response("ok")
         : new Response(null, { status: 415, headers: { "accept-encoding": "zstd, identity;q=0" } })
     );
-    await sendWithUploadFallback(planUpload(1, "/plain"), requireCompression);
+    const plain = probeUpload(1, "/plain");
+    await sendWithUploadFallback(plain, requireCompression);
+    plain.confirmFallback!();
     expect(requireCompression.mock.calls).toEqual([[null], ["zstd"]]);
-    expect(planUpload(1, "/plain").coding).toBe("zstd");
+    expect(probeUpload(1, "/plain").coding).toBe("zstd");
   });
 
   it.each([
     [400, "invalid model"],
+    [400, '{"error":{"message":"Unknown model","model":"invalid_json"}}'],
+    [422, '{"detail":[{"type":"string_type","input":"invalid_json"}]}'],
     [422, "invalid field length"],
     [429, "rate limited"],
     [502, "upstream unavailable"],
@@ -286,14 +430,36 @@ describe("上游请求和响应独立协商", () => {
     const send = vi.fn(
       async () => new Response(message, { status, headers: { "accept-encoding": "gzip" } })
     );
-    const result = await sendWithUploadFallback(planUpload(1, "/ordinary"), send);
+    const result = await sendWithUploadFallback(probeUpload(1, "/ordinary"), send);
     expect(await result.text()).toBe(message);
     expect(send).toHaveBeenCalledOnce();
-    expect(planUpload(1, "/ordinary").coding).toBe("zstd");
+    expect(probeUpload(1, "/ordinary").coding).toBe("zstd");
+  });
+
+  it.each([
+    { detail: "There was an error parsing the body" },
+    { detail: [{ type: "json_invalid", loc: ["body", 0] }] },
+    { error: { code: "invalid_json", message: "Bad request" } },
+  ])("上游明确报告 JSON 解析失败时可回退 %o", async (error) => {
+    const send = vi.fn(async (coding: string | null) =>
+      coding === "zstd" ? Response.json(error, { status: 422 }) : new Response("ok")
+    );
+    await sendWithUploadFallback(planUpload(null, "/parse", null, true), send);
+    expect(send.mock.calls).toEqual([["zstd"], ["gzip"]]);
+  });
+
+  it("错误正文断流时保留 HTTP 错误，不重放请求", async () => {
+    const response = new Response(
+      new ReadableStream({ start: (controller) => controller.error(new Error("disconnect")) }),
+      { status: 400 }
+    );
+    const send = vi.fn(async () => response);
+    expect(await sendWithUploadFallback(probeUpload(1, "/broken"), send)).toBe(response);
+    expect(send).toHaveBeenCalledOnce();
   });
 
   it("压缩上传失败或取消时不继续重试，不记忆未验证的格式", async () => {
-    const plan = planUpload(1, "/aborted");
+    const plan = probeUpload(1, "/aborted");
     const rejected = () => new Response(null, { status: 415 });
     const send = vi
       .fn()
@@ -301,7 +467,7 @@ describe("上游请求和响应独立协商", () => {
       .mockRejectedValueOnce(new Error("disconnect"));
     await expect(sendWithUploadFallback(plan, send)).rejects.toThrow("disconnect");
     expect(send).toHaveBeenCalledTimes(2);
-    expect(planUpload(1, "/aborted").coding).toBe("zstd");
+    expect(probeUpload(1, "/aborted").coding).toBe("zstd");
     const controller = new AbortController();
     const cancel = vi.fn(async () => {
       controller.abort();
@@ -351,6 +517,7 @@ describe("上游请求和响应独立协商", () => {
         [5, 415],
         [6, 429],
       ]) {
+        const uploadPlan = probeUpload(1, url);
         const response = await forward(
           url,
           {
@@ -360,7 +527,7 @@ describe("上游请求和响应独立协商", () => {
               "accept-encoding": ACCEPT_ENCODINGS,
               "content-type": "application/json",
             }),
-            uploadPlan: planUpload(1, url),
+            uploadPlan,
           },
           1,
           "test"
@@ -370,6 +537,7 @@ describe("上游请求和响应独立协商", () => {
         expect(response.headers.has("content-length")).toBe(false);
         expect(response.headers.has("etag")).toBe(false);
         expect(await response.json()).toEqual({ n });
+        uploadPlan.confirmFallback?.();
       }
       expect(seen.map((request) => request.coding)).toEqual([
         "zstd",
@@ -407,7 +575,7 @@ describe("上游请求和响应独立协商", () => {
     ["identity", ["zstd", null]],
   ] as const)("415 时仅尝试上游允许的替代格式 %s", async (accept, expected) => {
     const seen: Array<string | null> = [];
-    const plan = planUpload(1, `/configured/${accept}`);
+    const plan = probeUpload(1, `/configured/${accept}`);
     await sendWithUploadFallback(plan, async (coding) => {
       seen.push(coding);
       return new Response(null, { status: 415, headers: { "accept-encoding": accept } });
@@ -419,11 +587,13 @@ describe("上游请求和响应独立协商", () => {
     const send = vi.fn(
       async (coding: string | null) => new Response(null, { status: coding ? 411 : 200 })
     );
-    await sendWithUploadFallback(planUpload(1, "/length"), send);
+    const upload = probeUpload(1, "/length");
+    await sendWithUploadFallback(upload, send);
+    upload.confirmFallback!();
     expect(send.mock.calls).toEqual([["zstd"], [null]]);
-    expect(planUpload(1, "/length").coding).toBeNull();
+    expect(probeUpload(1, "/length").coding).toBeNull();
     const preferred = (value: string) =>
-      planUpload(1, "/configured", { "Content-Encoding": value }).coding;
+      probeUpload(1, "/configured", { "Content-Encoding": value }).coding;
     expect(preferred("gzip")).toBe("gzip");
     expect(preferred("BR")).toBe("br");
     expect(preferred("identity")).toBeNull();

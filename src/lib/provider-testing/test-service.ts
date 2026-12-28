@@ -6,12 +6,13 @@
 
 import { Readable } from "node:stream";
 import { applyOpencodeSessionHeader } from "@/app/v1/_lib/headers";
-import { canEncodeUpload } from "@/app/v1/_lib/proxy/response-compression";
+import { type ContentCoding, canEncodeUpload } from "@/app/v1/_lib/proxy/response-compression";
 import {
-  configuredUpload,
   encodedUpload,
+  planUpload,
   sendWithUploadFallback,
 } from "@/app/v1/_lib/proxy/upstream-compression";
+import { getCachedSystemSettings } from "@/lib/config";
 import { mergeResolvedCustomHeaders } from "@/lib/custom-headers";
 import {
   createProxyAgentForProvider,
@@ -219,6 +220,7 @@ function resolveVersionlessOpenAiFallbackUrl(
 async function runSingleAttempt(
   config: ProviderTestConfig,
   plan: AttemptPlan,
+  probe: boolean,
   timeoutMs: number,
   slowThresholdMs: number,
   fallbackState: VersionlessFallbackState
@@ -252,10 +254,11 @@ async function runSingleAttempt(
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
-      const compressible = canEncodeUpload(new Headers(plan.headers));
-      const initial = compressible ? configuredUpload(config.customHeaders) : null;
+      const upload = canEncodeUpload(new Headers(plan.headers))
+        ? planUpload(null, requestUrl, config.customHeaders, probe)
+        : undefined;
       const json = JSON.stringify(plan.body);
-      const send = (coding: typeof initial) => {
+      const send = (coding: ContentCoding | null) => {
         // 与生产转发一样流式上传，探测只接受固定 Content-Length 的服务器。
         const fetchOptions: RequestInit & { dispatcher?: unknown; duplex?: "half" } = {
           method: "POST",
@@ -274,8 +277,8 @@ async function runSingleAttempt(
       while (true) {
         attemptStartTime = Date.now();
         firstByteMs = undefined;
-        const response = compressible
-          ? await sendWithUploadFallback({ coding: initial }, send, controller.signal)
+        const response = upload
+          ? await sendWithUploadFallback(upload, send, controller.signal)
           : await send(null);
         firstByteMs = Date.now() - attemptStartTime;
 
@@ -386,6 +389,7 @@ export async function executeProviderTest(config: ProviderTestConfig): Promise<P
   const timeoutMs = config.timeoutMs ?? TEST_DEFAULTS.TIMEOUT_MS;
   const slowThresholdMs = config.latencyThresholdMs ?? TEST_DEFAULTS.SLOW_LATENCY_MS;
   const plans = buildAttemptPlans(config);
+  const { enableCompressionProbe } = await getCachedSystemSettings();
   const deadline = Date.now() + timeoutMs;
   const fallbackState: VersionlessFallbackState = {
     hasRetriedVersionlessUrl: false,
@@ -398,6 +402,7 @@ export async function executeProviderTest(config: ProviderTestConfig): Promise<P
     const result = await runSingleAttempt(
       config,
       plan,
+      enableCompressionProbe,
       remainingTimeoutMs,
       slowThresholdMs,
       fallbackState

@@ -9,6 +9,7 @@ const CONTENT_CODINGS = ["zstd", "br", "gzip"] as const;
 export type ContentCoding = (typeof CONTENT_CODINGS)[number];
 export const ACCEPT_ENCODINGS = CONTENT_CODINGS.join(", ");
 export const STREAM_CODING_HEADER = "x-cch-routing-encoding";
+export const UPSTREAM_CODING_HEADER = "x-cch-routing-upstream-encoding";
 export const ENCODING_REJECTED = "NOT_ACCEPTABLE_ENCODING";
 const DIGEST_HEADERS = ["content-md5", "content-digest", "repr-digest", "digest"];
 export const REPRESENTATION_HEADERS = [...DIGEST_HEADERS, "etag"];
@@ -91,7 +92,7 @@ export function needsOriginalStream(headers: Headers) {
   return (
     headers.has("content-encoding") &&
     hasNoTransform(headers) &&
-    isSse(headers) &&
+    (isSse(headers) || isJsonResponseContentType(headers.get("content-type"))) &&
     !!encodingTarget()
   );
 }

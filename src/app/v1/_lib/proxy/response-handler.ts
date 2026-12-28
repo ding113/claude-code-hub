@@ -80,7 +80,7 @@ import {
 import { isDiscoveryProtocolErrorPayload } from "./discovery-validity";
 import { isClientAbortError, isTransportError } from "./errors";
 import { nodeStreamToWebStreamSafe } from "./node-stream-to-web";
-import { type PreservedSse, takeOriginal, watchStreamIdle } from "./preserved-sse";
+import { type PreservedResponse, takeOriginal, watchStreamIdle } from "./preserved-response";
 import {
   abortReplayOwnership,
   createReplaySpoolIfOwner,
@@ -2265,6 +2265,7 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
     effectiveStatusCode >= 200 &&
     effectiveStatusCode < 300 &&
     (streamEndedNormally || clientAbortCompleteSuccess);
+  if (isSuccessfulCompletion) session.confirmUploadFallback?.();
 
   const shouldClearSessionBindingOnFailure =
     !encodingRejected &&
@@ -2785,7 +2786,7 @@ export class ProxyResponseHandler {
       snapshotSession.detailSnapshotResponseBeforeSource = response.clone();
     }
 
-    // 直发原始压缩字节时，回放也应基于相同的未改写事件。
+    // 直发原始压缩字节时，回放也应基于相同的未改写正文。
     const original = takeOriginal(response);
     let fixedResponse = response;
     if (
@@ -2813,10 +2814,6 @@ export class ProxyResponseHandler {
     const contentType = fixedResponse.headers.get("content-type") || "";
     const isSSE = contentType.toLowerCase().includes("text/event-stream");
 
-    if (!isSSE && !forceCodexResponsesStream) {
-      return await ProxyResponseHandler.handleNonStream(session, fixedResponse);
-    }
-
     if (forceCodexResponsesStream && !isSSE) {
       logger.debug(
         "[ResponseHandler] Forcing Codex Responses stream handling without SSE content-type",
@@ -2831,12 +2828,10 @@ export class ProxyResponseHandler {
       );
     }
 
-    const observed = await ProxyResponseHandler.handleStream(
-      session,
-      fixedResponse,
-      undefined,
-      original
-    );
+    const observed =
+      isSSE || forceCodexResponsesStream
+        ? await ProxyResponseHandler.handleStream(session, fixedResponse, undefined, original)
+        : await ProxyResponseHandler.handleNonStream(session, fixedResponse);
     return original ? original.deliver(session.context.req.raw, observed) : observed;
   }
 
@@ -2930,6 +2925,7 @@ export class ProxyResponseHandler {
         const runStatsTask = async () => {
           try {
             const responseText = await readResponseTextWithTaskActivity(responseForStats, taskId);
+            session.confirmUploadFallback?.();
 
             const sessionWithCleanup = session as typeof session & {
               clearResponseTimeout?: () => void;
@@ -3387,6 +3383,7 @@ export class ProxyResponseHandler {
 
         // ⭐ 非流式：读取完整响应体（会等待所有数据下载完成）
         const responseText = await readResponseTextWithTaskActivity(responseForLog, taskId);
+        if (!responseTransformFailed) session.confirmUploadFallback?.();
         const clientVisibleResponseText = finalResponseBodyForSnapshot ?? responseText;
 
         // ⭐ 响应体读取完成：清除响应超时定时器
@@ -3894,7 +3891,7 @@ export class ProxyResponseHandler {
     session: ProxySession,
     response: Response,
     gatewayStream?: IncomingMessage,
-    original?: PreservedSse
+    original?: PreservedResponse
   ): Promise<Response> {
     const messageContext = session.messageContext;
     const provider = session.provider;

@@ -3,11 +3,11 @@ import { PassThrough } from "node:stream";
 import { gzipSync, zstdCompressSync } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
 import {
-  PreservedSse,
+  PreservedResponse,
   takeOriginal,
   transferOriginal,
   watchStreamIdle,
-} from "@/app/v1/_lib/proxy/preserved-sse";
+} from "@/app/v1/_lib/proxy/preserved-response";
 import {
   type ContentCoding,
   withResponseCompression,
@@ -23,7 +23,7 @@ function incoming(coding: ContentCoding, limit = 65536) {
     "content-encoding": coding,
     etag: '"abc"',
   });
-  const saved = new PreservedSse(coding, new Headers(headers), limit);
+  const saved = new PreservedResponse(coding, new Headers(headers), limit);
   const plain = upstreamBody(source, headers, 1, "test", () => saved.tap);
   const response = new Response(plain, { headers });
   saved.bind(response);

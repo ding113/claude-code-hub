@@ -12678,6 +12678,8 @@ export interface operations {
                         passThroughUpstreamErrorMessage: boolean;
                         /** @description Whether upstream HTTP/2 connections are enabled. */
                         enableHttp2: boolean;
+                        /** @description Whether to probe upstream compression support. */
+                        enableCompressionProbe: boolean;
                         /** @description Whether OpenAI Responses websocket upstream mode is enabled. */
                         enableOpenaiResponsesWebsocket: boolean;
                         /** @description Whether high-concurrency mode is enabled. */
@@ -12973,6 +12975,8 @@ export interface operations {
                     passThroughUpstreamErrorMessage?: boolean;
                     /** @description Whether upstream HTTP/2 connections are enabled. */
                     enableHttp2?: boolean;
+                    /** @description Whether to probe upstream compression support. */
+                    enableCompressionProbe?: boolean;
                     /** @description Whether OpenAI Responses websocket upstream mode is enabled. */
                     enableOpenaiResponsesWebsocket?: boolean;
                     /** @description Whether high-concurrency mode is enabled. */
@@ -13141,6 +13145,8 @@ export interface operations {
                         passThroughUpstreamErrorMessage: boolean;
                         /** @description Whether upstream HTTP/2 connections are enabled. */
                         enableHttp2: boolean;
+                        /** @description Whether to probe upstream compression support. */
+                        enableCompressionProbe: boolean;
                         /** @description Whether OpenAI Responses websocket upstream mode is enabled. */
                         enableOpenaiResponsesWebsocket: boolean;
                         /** @description Whether high-concurrency mode is enabled. */

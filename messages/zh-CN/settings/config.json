@@ -71,6 +71,8 @@
     "passThroughUpstreamErrorMessageDesc": "开启后，CCH 会在能提取出安全脱敏后的上游错误消息时替换 `error.message`；否则 `error.message` 回退到通用代理错误。它不会关闭“详细供应商错误信息”控制的 `error.details` 诊断。",
     "enableHttp2": "启用 HTTP/2",
     "enableHttp2Desc": "启用后，代理请求将优先使用 HTTP/2 协议。如果 HTTP/2 失败，将自动降级到 HTTP/1.1。",
+    "enableCompressionProbe": "上游压缩探测",
+    "enableCompressionProbeDesc": "开启后会主动尝试用 zstd 上传 JSON 和接收流式响应。上游明确拒收时会换用其他编码或明文重试，结果缓存约 12 小时。关闭时仅按上游声明和供应商配置协商。",
     "enableOpenaiResponsesWebsocket": "启用 OpenAI Responses WebSocket",
     "enableOpenaiResponsesWebsocketDesc": "启用后，当客户端以 WebSocket 连接 /v1/responses 且选中 Codex 类型供应商时，CCH 会尝试与上游建立 WebSocket。若上游不支持或握手失败，将优雅降级到普通 HTTP Responses，客户端 WebSocket 保持打开；降级不计入熔断。非 WebSocket 客户端与非 Codex 供应商行为不变。",
     "enableHighConcurrencyMode": "启用高并发模式",

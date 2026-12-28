@@ -13,13 +13,15 @@ import { resetGlobalAgentPool } from "@/lib/proxy-agent";
 import type { Provider } from "@/types/provider";
 
 const mocks = vi.hoisted(() => ({
-  isHttp2Enabled: vi.fn(async () => true),
   request: vi.fn(),
 }));
 
 vi.mock("@/lib/config", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/config")>();
-  return { ...actual, isHttp2Enabled: mocks.isHttp2Enabled };
+  return {
+    ...actual,
+    getCachedSystemSettings: async () => ({ enableHttp2: true, enableCompressionProbe: true }),
+  };
 });
 
 vi.mock("@/lib/logger", () => ({
@@ -177,7 +179,6 @@ async function uploadText(init: RequestInit) {
 describe("ProxyForwarder HTTP/2 fallback", () => {
   beforeEach(() => {
     clearHttp2TransportQuarantine();
-    mocks.isHttp2Enabled.mockResolvedValue(true);
     mocks.request.mockReset();
   });
 

@@ -69,6 +69,7 @@ async function SettingsConfigContent({ locale }: { locale: string }) {
             verboseProviderError: settings.verboseProviderError,
             passThroughUpstreamErrorMessage: settings.passThroughUpstreamErrorMessage,
             enableHttp2: settings.enableHttp2,
+            enableCompressionProbe: settings.enableCompressionProbe,
             enableOpenaiResponsesWebsocket: settings.enableOpenaiResponsesWebsocket,
             enableHighConcurrencyMode: settings.enableHighConcurrencyMode,
             enableMemoryAdmission: settings.enableMemoryAdmission,

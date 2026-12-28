@@ -13,6 +13,7 @@ import {
   notAcceptableEncoding,
   prepareClientEncoding,
   STREAM_CODING_HEADER,
+  UPSTREAM_CODING_HEADER,
   varyOnAcceptEncoding,
 } from "./response-compression";
 import type { ProxyRequestPayload } from "./session";
@@ -286,6 +287,7 @@ export function isControlHeader(name: string): boolean {
   return (
     name === STREAM_HEADER ||
     name === STREAM_CODING_HEADER ||
+    name === UPSTREAM_CODING_HEADER ||
     name === AUDIT_TRAILER ||
     name === "trailer"
   );

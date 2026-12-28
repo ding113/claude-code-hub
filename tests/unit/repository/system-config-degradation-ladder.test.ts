@@ -7,6 +7,7 @@ import type { UpdateSystemSettingsInput } from "@/types/system-config";
 
 // 近代新增列（最新在前），降级链按引入顺序逐层累计剥离。
 const RECENT_COLUMNS = [
+  "enableCompressionProbe",
   "enableDeepSeekResponsesReasoningRectifier",
   "enableMemoryAdmission",
   "legacyHedgeMaxInFlight",
@@ -33,6 +34,7 @@ const RECENT_COLUMNS = [
 
 // 全量字段集.
 const FULL_COLUMNS = [
+  "enableCompressionProbe",
   "enableDeepSeekResponsesReasoningRectifier",
   "enableMemoryAdmission",
   "replayCacheTtlMinutes",
@@ -97,6 +99,7 @@ const FULL_COLUMNS = [
 // 历史世代字段集（冻结）：passThrough 世代之前的 schema 没有以下五列，
 // 但仍包含 enableThinkingEffortConflictRectifier / allowNonConversationEndpointProviderFallback。
 const PASS_THROUGH_ERA_OMIT = [
+  "enableCompressionProbe",
   "enableDeepSeekResponsesReasoningRectifier",
   "legacyHedgeMaxInFlight",
   "billHedgeLosers",
@@ -301,6 +304,7 @@ describe("SystemSettings：列降级阶梯的尝试序列锁定", () => {
 
     const payload: UpdateSystemSettingsInput = {
       siteTitle: "Ladder Pin",
+      enableCompressionProbe: false,
       replayCacheTtlMinutes: 45,
       codexPriorityBillingSource: "actual",
       billNonSuccessfulRequests: true,
@@ -337,6 +341,7 @@ describe("SystemSettings：列降级阶梯的尝试序列锁定", () => {
     const fullSetKeys = [
       "updatedAt",
       "siteTitle",
+      "enableCompressionProbe",
       "replayCacheTtlMinutes",
       "codexPriorityBillingSource",
       "billNonSuccessfulRequests",
@@ -372,6 +377,13 @@ describe("SystemSettings：列降级阶梯的尝试序列锁定", () => {
       omit(fullSetKeys, [...downgradedSetOmit, "codexPriorityBillingSource"]),
     ].map(sorted);
     expect(setKeySequence).toEqual(expectedSetSequence);
+
+    // 无法保存开启状态时，不应先提交其余字段再报告成功。
+    updateMock.mockClear();
+    await expect(
+      updateSystemSettings({ siteTitle: "New", enableCompressionProbe: true })
+    ).rejects.toThrow("数据库迁移");
+    expect(updateMock).toHaveBeenCalledOnce();
   });
 
   test("updateSystemSettings 在 highConcurrency 世代命中时停止降级并返回行值", async () => {

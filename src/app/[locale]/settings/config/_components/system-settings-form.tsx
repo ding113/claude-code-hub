@@ -94,6 +94,7 @@ interface SystemSettingsFormProps {
     | "verboseProviderError"
     | "passThroughUpstreamErrorMessage"
     | "enableHttp2"
+    | "enableCompressionProbe"
     | "enableOpenaiResponsesWebsocket"
     | "enableHighConcurrencyMode"
     | "enableMemoryAdmission"
@@ -196,6 +197,9 @@ export function SystemSettingsForm({
     initialSettings.passThroughUpstreamErrorMessage
   );
   const [enableHttp2, setEnableHttp2] = useState(initialSettings.enableHttp2);
+  const [enableCompressionProbe, setEnableCompressionProbe] = useState(
+    initialSettings.enableCompressionProbe ?? false
+  );
   const [enableOpenaiResponsesWebsocket, setEnableOpenaiResponsesWebsocket] = useState(
     initialSettings.enableOpenaiResponsesWebsocket
   );
@@ -432,6 +436,7 @@ export function SystemSettingsForm({
         verboseProviderError,
         passThroughUpstreamErrorMessage,
         enableHttp2,
+        enableCompressionProbe,
         enableOpenaiResponsesWebsocket,
         enableHighConcurrencyMode,
         enableMemoryAdmission,
@@ -499,6 +504,7 @@ export function SystemSettingsForm({
         setVerboseProviderError(result.data.verboseProviderError);
         setPassThroughUpstreamErrorMessage(result.data.passThroughUpstreamErrorMessage);
         setEnableHttp2(result.data.enableHttp2);
+        setEnableCompressionProbe(result.data.enableCompressionProbe);
         setEnableOpenaiResponsesWebsocket(result.data.enableOpenaiResponsesWebsocket);
         setEnableHighConcurrencyMode(result.data.enableHighConcurrencyMode);
         setEnableMemoryAdmission(result.data.enableMemoryAdmission);
@@ -1004,6 +1010,35 @@ export function SystemSettingsForm({
             id="enable-http2"
             checked={enableHttp2}
             onCheckedChange={(checked) => setEnableHttp2(checked)}
+            disabled={isPending}
+          />
+        </div>
+
+        <div className="p-4 rounded-xl bg-white/[0.02] border border-white/5 flex items-center justify-between hover:bg-white/[0.04] transition-colors">
+          <div className="flex items-start gap-3">
+            <div className="w-8 h-8 flex items-center justify-center rounded-lg bg-green-500/10 text-green-400 shrink-0">
+              <Network className="h-4 w-4" />
+            </div>
+            <div>
+              <label
+                htmlFor="enable-compression-probe"
+                className="text-sm font-medium text-foreground"
+              >
+                {t("enableCompressionProbe")}
+              </label>
+              <p
+                id="compression-probe-description"
+                className="text-xs text-muted-foreground mt-0.5"
+              >
+                {t("enableCompressionProbeDesc")}
+              </p>
+            </div>
+          </div>
+          <Switch
+            id="enable-compression-probe"
+            aria-describedby="compression-probe-description"
+            checked={enableCompressionProbe}
+            onCheckedChange={setEnableCompressionProbe}
             disabled={isPending}
           />
         </div>
