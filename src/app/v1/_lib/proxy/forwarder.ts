@@ -1,7 +1,5 @@
 import { STATUS_CODES } from "node:http";
 import type { Readable } from "node:stream";
-import { pipeline as streamPipeline } from "node:stream";
-import { createGunzip, constants as zlibConstants } from "node:zlib";
 import type { Dispatcher } from "undici";
 import { request as undiciRequest } from "undici";
 import { DiscoveryPrebuffer } from "@/app/v1/_lib/proxy/discovery-prebuffer";
@@ -139,7 +137,6 @@ import {
 } from "./gemini-function-id-rectifier";
 import { LocalAdmissionClock } from "./local-admission-clock";
 import { ModelRedirector } from "./model-redirector";
-import { nodeStreamToWebStreamSafe } from "./node-stream-to-web";
 import { ensureOpenAIChatStreamUsageOption } from "./openai-chat-usage-options";
 import {
   cloneOpenAIImageRequestMetadata,
@@ -150,6 +147,7 @@ import {
 } from "./openai-image-compat";
 import { ProxyProviderResolver } from "./provider-selector";
 import { abortReplayOwnership, releaseReplayOwnership } from "./replay/replay-spool";
+import { ACCEPT_ENCODINGS, type ContentCoding } from "./response-compression";
 import { isJsonResponseContentType, isMalformedJsonResponseBody } from "./response-content-type";
 import { getStreamFixerConfig } from "./response-fixer";
 import {
@@ -208,6 +206,13 @@ import {
   type ThinkingSignatureRectifierResult,
   type ThinkingSignatureRectifierTrigger,
 } from "./thinking-signature-rectifier";
+import {
+  encodedUpload,
+  observeUploadSupport,
+  planUpload,
+  type UploadPlan,
+  upstreamBody,
+} from "./upstream-compression";
 
 /** Default User-Agent for Codex CLI requests when none is provided */
 export const DEFAULT_CODEX_USER_AGENT =
@@ -289,7 +294,7 @@ const OUTBOUND_TRANSPORT_HEADER_BLACKLIST = [
 // could rewrite the upstream Host (sending credentials to an attacker-chosen target) or inject
 // hop-by-hop headers that break request framing.
 const PROVIDER_CUSTOM_HEADER_RESERVED_NAMES: ReadonlySet<string> = new Set(
-  ["host", ...OUTBOUND_TRANSPORT_HEADER_BLACKLIST].map((n) => n.toLowerCase())
+  ["host", "content-encoding", ...OUTBOUND_TRANSPORT_HEADER_BLACKLIST].map((n) => n.toLowerCase())
 );
 
 // 把 provider 上配置的自定义请求头（静态值或 {{header.*}} / {{session.*}} 模板）合并到 overrides 中。
@@ -1803,6 +1808,7 @@ function applyClaudeMetadataUserIdInjectionWithAudit(
 interface UndiciFetchOptions extends RequestInit {
   dispatcher?: Dispatcher;
   routingHttp2?: boolean;
+  uploadPlan?: UploadPlan;
   preserveUnderscores?: boolean;
 }
 
@@ -4131,6 +4137,18 @@ export class ProxyForwarder {
       });
     }
 
+    const uploadPlan =
+      session.method === "POST" &&
+      requestBody !== undefined &&
+      !ProxyForwarder.getEndpointPolicy(session).bypassForwarderPreprocessing &&
+      isJsonResponseContentType(processedHeaders.get("content-type"))
+        ? planUpload(provider.id, proxyUrl, provider.customHeaders)
+        : undefined;
+    if (uploadPlan) {
+      processedHeaders.delete("content-length");
+      if (uploadPlan.coding) processedHeaders.set("content-encoding", uploadPlan.coding);
+    }
+
     if (session.shouldPersistSessionDebugArtifacts()) {
       const detailSnapshotSession = session as ProxySessionWithDetailSnapshotRuntime;
       detailSnapshotSession.detailSnapshotRequestAfter = {
@@ -4291,6 +4309,7 @@ export class ProxyForwarder {
     const init: UndiciFetchOptions = {
       method: session.method,
       preserveUnderscores: isGemini,
+      uploadPlan,
       headers: processedHeaders,
       signal: transportController.signal, // 使用组合信号
       ...(requestBody ? { body: requestBody } : {}),
@@ -4312,7 +4331,7 @@ export class ProxyForwarder {
     // ⭐ 始终使用容错流处理以减少 "TypeError: terminated" 错误
     // 背景：undici fetch 的自动解压在流被提前终止时会抛出 "TypeError: terminated"
     // 这个问题不仅影响 Gemini，也影响 Codex 和其他所有供应商
-    // 使用 fetchWithoutAutoDecode 绕过 undici 的自动解压，手动处理 gzip
+    // 使用 fetchWithoutAutoDecode 统一处理 gzip 和 zstd。
     // 并通过 nodeStreamToWebStreamSafe 实现容错流转换（捕获错误并优雅关闭）
     const useErrorTolerantFetch = true;
 
@@ -4458,9 +4477,7 @@ export class ProxyForwarder {
         );
       }
 
-      // ⭐ 所有供应商使用 undici.request 绕过 fetch 的自动解压
-      // 原因：undici fetch 无法关闭自动解压，上游可能无视 accept-encoding: identity 返回 gzip
-      // 当 gzip 流被提前终止时（如连接关闭），undici Gunzip 会抛出 "TypeError: terminated"
+      // 使用原始响应流，确保解析、筛选和计费看到的是解压后的数据。
       response = responsesWsResponse
         ? responsesWsResponse
         : useErrorTolerantFetch
@@ -9568,7 +9585,7 @@ export class ProxyForwarder {
     const overrides: Record<string, string> = {
       host: HeaderProcessor.extractHost(upstreamBaseUrl),
       "content-type": "application/json", // 确保 Content-Type
-      "accept-encoding": "identity", // 禁用压缩：避免 undici ZlibError（代理应透传原始数据）
+      "accept-encoding": session.headers.has("range") ? "identity" : ACCEPT_ENCODINGS,
     };
 
     // 自定义请求头：在默认覆盖之后、鉴权头之前合并；剥离任何受保护的鉴权名（防御历史脏数据）
@@ -9661,7 +9678,7 @@ export class ProxyForwarder {
     const overrides: Record<string, string> = {
       host: HeaderProcessor.extractHost(baseUrl),
       "content-type": "application/json",
-      "accept-encoding": "identity",
+      "accept-encoding": session.headers.has("range") ? "identity" : ACCEPT_ENCODINGS,
       "user-agent": session.headers.get("user-agent") ?? session.userAgent ?? "claude-code-hub",
     };
 
@@ -9733,7 +9750,7 @@ export class ProxyForwarder {
    * 当上游服务器忽略 accept-encoding: identity 仍返回 gzip 时，如果 gzip 流被提前终止
    * （如连接关闭），undici 的 Gunzip 会抛出 "TypeError: terminated" 错误。
    *
-   * 解决方案：使用 undici.request 获取未自动解压的原始流，手动用容错方式处理 gzip。
+   * 解决方案：使用原始响应流，按 Content-Encoding 解压 gzip 或 zstd。
    */
   private static async fetchWithoutAutoDecode(
     url: string,
@@ -9752,7 +9769,7 @@ export class ProxyForwarder {
       providerName,
       url: new URL(url).origin, // 只记录域名，隐藏路径和参数
       method: init.method,
-      reason: "Using manual gzip handling to avoid terminated error",
+      reason: "Decode upstream content before proxy processing",
     });
 
     // 将 Headers 对象转换为 Record<string, string>
@@ -9807,28 +9824,52 @@ export class ProxyForwarder {
               : await getStreamFixerConfig(),
           }
         : undefined;
-    const direct = viaCore
-      ? await forwardWithCore(
+    const send = async (coding: ContentCoding | null) => {
+      if (init.uploadPlan) {
+        if (coding) headersObj["content-encoding"] = coding;
+        else delete headersObj["content-encoding"];
+      }
+      if (viaCore) {
+        return forwardWithCore(
           url,
           init,
           headersObj,
           init.routingHttp2 === true,
           session?.request.coreBody,
           session?.getEndpointPolicy().bypassForwarderPreprocessing,
-          stream
-        )
-      : null;
-    const undiciRes =
-      direct ??
-      (await undiciRequest(url, {
+          stream,
+          coding
+        );
+      }
+      const body = toUndiciBody(init.body);
+      return undiciRequest(url, {
         method: init.method as string,
         headers: headersObj,
-        body: toUndiciBody(init.body),
+        body: coding && body != null ? encodedUpload(body, coding) : body,
         signal: init.signal,
         dispatcher: init.dispatcher,
         bodyTimeout,
         headersTimeout,
-      }));
+      });
+    };
+
+    const upload = init.uploadPlan;
+    let undiciRes = await send(upload?.coding ?? null);
+    if (upload) {
+      const observe = (plan: UploadPlan) =>
+        observeUploadSupport(
+          plan,
+          undiciRes.statusCode,
+          undiciRes.headers["accept-encoding"]?.toString() ?? null
+        );
+      const alternative = observe(upload);
+      // 仅在对方明确拒绝请求格式时重新编码一次。成功、断流、超时都不能重放 POST。
+      if (undiciRes.statusCode === 415 && alternative !== upload.coding && !init.signal?.aborted) {
+        undiciRes.body.once("error", () => {}).destroy();
+        undiciRes = await send(alternative);
+        observe({ ...upload, coding: alternative });
+      }
+    }
 
     // ⭐ 立即为 undici body 添加错误处理，防止 uncaughtException
     // 必须在任何其他操作之前设置，否则 ECONNRESET 等错误会导致 uncaughtException
@@ -9836,7 +9877,6 @@ export class ProxyForwarder {
     rawBody.once("error", (err) => {
       const code = (err as NodeJS.ErrnoException).code;
       // 客户端/上游断连是高频路径事件，降级为 debug 以减少噪音
-      // 集合需与下方 streamPipeline 回调中的 isExpectedDisconnect 保持一致
       const isExpectedDisconnect =
         code === "ECONNRESET" ||
         code === "UND_ERR_SOCKET" ||
@@ -9908,12 +9948,11 @@ export class ProxyForwarder {
       }
     }
 
-    // 检测响应是否为 gzip 压缩
-    if (direct && stream) {
+    if (viaCore && stream) {
       const parked = gateResponse(
-        direct.body,
+        rawBody as import("node:http").IncomingMessage,
         {
-          status: direct.statusCode,
+          status: undiciRes.statusCode,
           headers: responseHeaders,
         },
         init.signal,
@@ -9922,84 +9961,7 @@ export class ProxyForwarder {
       if (parked) return parked;
     }
 
-    const encoding = responseHeaders.get("content-encoding")?.toLowerCase() || "";
-    let bodyStream: ReadableStream<Uint8Array>;
-
-    if (encoding.includes("gzip")) {
-      logger.debug("ProxyForwarder: Response is gzip encoded, decompressing manually", {
-        providerId,
-        providerName,
-        contentEncoding: encoding,
-      });
-
-      // 创建容错 Gunzip 解压器
-      const gunzip = createGunzip({
-        flush: zlibConstants.Z_SYNC_FLUSH,
-        finishFlush: zlibConstants.Z_SYNC_FLUSH,
-      });
-
-      // 捕获 Gunzip 错误：使用 destroy(err) 而非 end()，避免与下游 cancel() 调用
-      // destroy(reason) 之间出现状态竞争，导致 native zlib 段错误（issue #1147）
-      gunzip.on("error", (err) => {
-        logger.warn("ProxyForwarder: Gunzip decompression error", {
-          providerId,
-          providerName,
-          error: err.message,
-          note: "Stream destroyed; partial data may already have been forwarded",
-        });
-        if (!gunzip.destroyed) {
-          try {
-            gunzip.destroy(err);
-          } catch {
-            // ignore
-          }
-        }
-      });
-
-      // 使用 stream.pipeline() 替代 .pipe()，确保任一端出错时双向 destroy
-      // 原子完成，消除 .pipe() 在错误路径上残留的清理竞争窗口
-      streamPipeline(rawBody, gunzip, (err) => {
-        if (err) {
-          const code = (err as NodeJS.ErrnoException).code;
-          const isExpectedDisconnect =
-            code === "ECONNRESET" ||
-            code === "UND_ERR_SOCKET" ||
-            code === "UND_ERR_ABORTED" ||
-            code === "ABORT_ERR" ||
-            code === "ERR_STREAM_PREMATURE_CLOSE";
-          const log = isExpectedDisconnect ? logger.debug : logger.warn;
-          log("ProxyForwarder: rawBody->gunzip pipeline ended with error", {
-            providerId,
-            providerName,
-            error: err.message,
-            errorCode: code,
-          });
-        }
-      });
-
-      // 将 Gunzip 流转换为 Web 流（容错版本）
-      bodyStream = nodeStreamToWebStreamSafe(gunzip, providerId, providerName);
-
-      // 移除 content-encoding 和 content-length（避免下游再解压或使用错误长度）
-      responseHeaders.delete("content-encoding");
-      responseHeaders.delete("content-length");
-    } else {
-      // 非 gzip：直接转换 Node 流为 Web 流
-      logger.debug("ProxyForwarder: Response is not gzip encoded, passing through", {
-        providerId,
-        providerName,
-        contentEncoding: encoding || "(none)",
-      });
-      // 注意：使用前面已添加错误处理器的 rawBody
-      bodyStream = nodeStreamToWebStreamSafe(rawBody, providerId, providerName);
-    }
-
-    logger.debug("ProxyForwarder: undici.request completed, returning wrapped response", {
-      providerId,
-      providerName,
-      statusCode: undiciRes.statusCode,
-      hasGzip: encoding.includes("gzip"),
-    });
+    const bodyStream = upstreamBody(rawBody, responseHeaders, providerId, providerName);
 
     return new Response(bodyStream, {
       status: undiciRes.statusCode,

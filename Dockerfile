@@ -23,7 +23,7 @@ ENV CI=true
 RUN --mount=type=cache,target=/app/.next/cache bun run build
 
 FROM node:26.15.1-trixie-slim AS runner
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libzstd1 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=gateway /cch-gateway /usr/local/bin/cch-gateway
 WORKDIR /app

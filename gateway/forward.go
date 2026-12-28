@@ -86,13 +86,14 @@ func newTransportPool() *transportPool {
 }
 
 type attempt struct {
-	URL     string            `json:"url"`
-	Method  string            `json:"method"`
-	Headers map[string]string `json:"headers"`
-	HTTP2   bool              `json:"http2"`
-	Body    *bodyReference    `json:"body"`
-	Raw     bool              `json:"raw"`
-	Stream  *streamOptions    `json:"stream"`
+	URL            string            `json:"url"`
+	Method         string            `json:"method"`
+	Headers        map[string]string `json:"headers"`
+	UploadEncoding string            `json:"uploadEncoding"`
+	HTTP2          bool              `json:"http2"`
+	Body           *bodyReference    `json:"body"`
+	Raw            bool              `json:"raw"`
+	Stream         *streamOptions    `json:"stream"`
 }
 
 // RoundTrip is allowed to finish before the last upload read. The transport's
@@ -173,6 +174,11 @@ func (g *gateway) prepare(r *http.Request, a *attempt) (*http.Request, *http.Tra
 		// perform that last read against a closed control request.
 		req.Body = io.NopCloser(io.LimitReader(r.Body, req.ContentLength))
 	}
+	if a.UploadEncoding != "" && req.Body != nil && !a.Raw {
+		if err := encodeUpload(req, a.UploadEncoding); err != nil {
+			return nil, nil, err
+		}
+	}
 	t := g.upstream.http1
 	if a.HTTP2 {
 		t = g.upstream.http2
@@ -193,7 +199,7 @@ func stripTransportHeaders(h http.Header) {
 }
 
 func stripControlHeaders(h http.Header) {
-	for _, field := range []string{bodyHeader, transportError, streamHeader, auditTrailer, "X-Cch-Metadata-Bytes", "X-Cch-Internal-Secret", "X-Cch-Responses-Ws-Forward", "X-Cch-Responses-Ws-Session", "X-Cch-Client-Transport"} {
+	for _, field := range []string{bodyHeader, transportError, streamHeader, streamCodingHeader, auditTrailer, "X-Cch-Metadata-Bytes", "X-Cch-Internal-Secret", "X-Cch-Responses-Ws-Forward", "X-Cch-Responses-Ws-Session", "X-Cch-Client-Transport"} {
 		h.Del(field)
 	}
 }
@@ -244,8 +250,15 @@ func (g *gateway) forward(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(resp.StatusCode)
 		return
 	}
-	if a.Stream != nil && a.Stream.Owner != "" && resp.StatusCode == http.StatusOK && resp.Header.Get("Content-Encoding") == "" && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
-		if err := g.serveStream(ctx, cancel, w, resp, a.Stream); err != nil {
+	coding, decodable := streamCoding(resp.Header)
+	if a.Stream != nil && a.Stream.Owner != "" && resp.StatusCode == http.StatusOK && decodable && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+		w.Header().Del("Content-Encoding")
+		if coding != "" {
+			w.Header().Del("Content-MD5")
+			w.Header().Del("Content-Digest")
+			w.Header().Del("ETag")
+		}
+		if err := g.serveStream(ctx, cancel, w, resp, a.Stream, coding); err != nil {
 			panic(http.ErrAbortHandler)
 		}
 		return

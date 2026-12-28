@@ -156,6 +156,8 @@ const FORBIDDEN_UPSTREAM_WS_HEADERS = new Set([
   "content-length",
   "transfer-encoding",
   "accept",
+  "accept-encoding",
+  "content-encoding",
   "content-type",
   ...RESERVED_INTERNAL_HEADERS,
 ]);

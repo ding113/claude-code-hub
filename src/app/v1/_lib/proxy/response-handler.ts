@@ -2760,7 +2760,8 @@ export class ProxyResponseHandler {
             source
           );
         },
-        (audit) => recordStreamFixerAudit(session, audit)
+        (audit) => recordStreamFixerAudit(session, audit),
+        session.context.req.raw
       );
     }
     const forceCodexResponsesStream = shouldForceCodexResponsesStreamHandling(session, response);

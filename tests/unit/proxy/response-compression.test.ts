@@ -1,0 +1,140 @@
+// @vitest-environment node
+import { Readable } from "node:stream";
+import { createGunzip, createZstdDecompress, gunzipSync, zstdDecompressSync } from "node:zlib";
+import { describe, expect, it, vi } from "vitest";
+import {
+  negotiateEncoding,
+  withResponseCompression as wrap,
+} from "@/app/v1/_lib/proxy/response-compression";
+import { withEncodingTarget } from "../../../server-lib/response-encoding";
+
+function withResponseCompression(handle: () => Response) {
+  const route = wrap(handle);
+  return async (req: Request): Promise<Response> => {
+    const target = { req: { headers: {} }, setHeader: vi.fn() };
+    const result: Response = await withEncodingTarget(target, () => route(req));
+    const coding = result.headers.get("content-encoding");
+    if (coding === "gzip" || coding === "zstd") {
+      expect(target.setHeader).toHaveBeenCalledWith("Content-Encoding", coding);
+    }
+    return result;
+  };
+}
+
+function request(accept: string, extra?: Record<string, string>) {
+  return new Request("https://proxy.example/v1/responses", {
+    method: "POST",
+    headers: { "accept-encoding": accept, "content-type": "application/json", ...extra },
+  });
+}
+
+describe("下行压缩", () => {
+  it("没有原生响应时由 Next 处理，避免返回缺少编码头的二进制正文", async () => {
+    const result = await wrap(() => Response.json({ ok: true }))(request("zstd"));
+    expect(result.headers.has("content-encoding")).toBe(false);
+    expect(await result.json()).toEqual({ ok: true });
+  });
+
+  it.each([
+    [null, null],
+    ["", null],
+    ["gzip, ZSTD", "zstd"],
+    ["gzip, zstd;q=0.8", "gzip"],
+    ["zstd;q=0, *;q=0.4", "gzip"],
+    ["gzip;q=0, *;q=0", null],
+    ["gzip;q=0.4, identity;q=1", null],
+    ["zstd;q=bad, br", null],
+    ["zstd;q=0, gzip;q=0", null],
+  ])("遵守权重和通配符 %s", (value, expected) => {
+    expect(negotiateEncoding(value)).toBe(expected);
+  });
+
+  it.each(["zstd", "gzip"])("为 JSON 协商 %s 并清理失效的实体头", async (coding) => {
+    const handle = withResponseCompression(() =>
+      Response.json(
+        { text: "测试" },
+        {
+          headers: {
+            vary: "Origin",
+            "content-length": "8",
+            etag: '"old"',
+            "content-digest": "old",
+          },
+        }
+      )
+    );
+    const response = await handle(request(coding));
+    expect(response.headers.get("content-encoding")).toBe(coding);
+    expect(response.headers.get("vary")).toBe("Origin, Accept-Encoding");
+    expect(response.headers.get("accept-encoding")).toBe("zstd, gzip");
+    for (const key of ["content-length", "etag", "content-digest"]) {
+      expect(response.headers.has(key)).toBe(false);
+    }
+    const decode = coding === "gzip" ? gunzipSync : zstdDecompressSync;
+    expect(JSON.parse(decode(await response.bytes()).toString())).toEqual({ text: "测试" });
+  });
+
+  it("未声明解码能力时不按客户端名称强制编码", async () => {
+    const response = await withResponseCompression(() => Response.json({ ok: true }))(
+      new Request("https://proxy.example", { headers: { "user-agent": "codex_cli_rs/0.180.0" } })
+    );
+    expect(response.headers.get("content-encoding")).toBeNull();
+    expect(response.headers.get("vary")).toBe("Accept-Encoding");
+    expect(await response.json()).toEqual({ ok: true });
+  });
+
+  it.each([
+    { requestHeaders: { range: "bytes=0-1" } },
+    { requestHeaders: { "cache-control": "no-transform" } },
+    { headers: { "cache-control": "private, NO-TRANSFORM" } },
+    { headers: { "content-encoding": "br" } },
+    { headers: { "content-type": "image/png" } },
+    { status: 206 },
+  ] as {
+    requestHeaders?: Record<string, string>;
+    headers?: Record<string, string>;
+    status?: number;
+  }[])("保留无需转换的响应 %o", async ({ requestHeaders, headers, status }) => {
+    const response = await withResponseCompression(
+      () =>
+        new Response("ok", { headers: { "content-type": "application/json", ...headers }, status })
+    )(request("zstd", requestHeaders));
+    expect(response.headers.get("content-encoding")).toBe(headers?.["content-encoding"] ?? null);
+    expect(await response.text()).toBe("ok");
+  });
+
+  it.each(["zstd", "gzip"])("%s 逐条刷新 SSE，读到首条时上游仍然打开", async (coding) => {
+    const encoder = new TextEncoder();
+    const source = new TransformStream<Uint8Array, Uint8Array>();
+    const writer = source.writable.getWriter();
+    const response = await withResponseCompression(
+      () =>
+        new Response(source.readable, {
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        })
+    )(request(coding));
+    const decoder = coding === "gzip" ? createGunzip() : createZstdDecompress();
+    const decoded = Readable.fromWeb(
+      response.body! as import("node:stream/web").ReadableStream
+    ).pipe(decoder);
+    const chunks = decoded[Symbol.asyncIterator]();
+    await writer.write(encoder.encode("data: first\n\n"));
+    expect((await chunks.next()).value.toString()).toBe("data: first\n\n");
+    await writer.write(encoder.encode("data: last\n\n"));
+    await writer.close();
+    expect((await chunks.next()).value.toString()).toBe("data: last\n\n");
+    expect((await chunks.next()).done).toBe(true);
+  });
+
+  it("客户端取消向源流传播", async () => {
+    const cancel = vi.fn();
+    const response = await withResponseCompression(
+      () =>
+        new Response(new ReadableStream({ cancel }), {
+          headers: { "content-type": "text/event-stream" },
+        })
+    )(request("zstd"));
+    await response.body?.cancel();
+    await vi.waitFor(() => expect(cancel).toHaveBeenCalledTimes(1));
+  });
+});

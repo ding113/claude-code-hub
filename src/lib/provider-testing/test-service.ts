@@ -63,9 +63,15 @@ export function buildProviderTestHeaders(
   const headers = getTestHeaders(config.providerType, config.apiKey, config.providerUrl, overrides);
   if (config.customHeaders) {
     const lookup = new Headers(headers);
-    mergeResolvedCustomHeaders(headers, config.customHeaders, {
-      getHeader: (name) => lookup.get(name),
-    });
+    // 探测发送明文 JSON，不能复制代理专用的请求体压缩配置。
+    mergeResolvedCustomHeaders(
+      headers,
+      config.customHeaders,
+      {
+        getHeader: (name) => lookup.get(name),
+      },
+      new Set(["content-encoding"])
+    );
   }
   applyOpencodeSessionHeader(headers, config.providerUrl);
   return headers;

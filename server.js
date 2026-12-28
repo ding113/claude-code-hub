@@ -595,6 +595,8 @@ async function forwardToInternalHttp(
     }
   }
   internalHeaders["accept"] = "text/event-stream";
+  // WS 隧道按 UTF-8 文本读取内部 SSE，不能继承握手的 HTTP 压缩协商。
+  internalHeaders["accept-encoding"] = "identity";
   internalHeaders["content-type"] = "application/json";
   internalHeaders[CLIENT_TRANSPORT_HEADER] = "websocket";
   internalHeaders[WS_FORWARD_FLAG_HEADER] = "1";
@@ -1193,10 +1195,15 @@ async function main() {
     startSpoolCleanup({ onError: (error) => log("warn", "spool_cleanup_failed", { error: String(error) }) });
   }
 
+  const { withEncodingTarget } = require("./server-lib/response-encoding");
   const requestListener = async (req, res) => {
     try {
       const parsedUrl = parse(req.url, true);
-      await handler(req, res, parsedUrl);
+      if (/^\/v1(?:beta)?\//.test(parsedUrl.pathname)) {
+        await withEncodingTarget(res, () => handler(req, res, parsedUrl));
+      } else {
+        await handler(req, res, parsedUrl);
+      }
     } catch (err) {
       log("error", "http_handler_error", {
         error: String(err && err.message ? err.message : err),

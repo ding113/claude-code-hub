@@ -3,6 +3,12 @@ import { LocalCapacityError } from "@/lib/memory/governor";
 import type { ResponseFixerConfig } from "@/types/system-config";
 import type { FingerprintChain } from "./affinity/fingerprint";
 import { bindClientAbortListener } from "./client-abort-listener";
+import {
+  type ContentCoding,
+  gatewayEncoding,
+  hasNoTransform,
+  prepareClientEncoding,
+} from "./response-compression";
 import type { ProxyRequestPayload } from "./session";
 
 export const ROUTING_BODY_HEADER = "x-cch-routing-body";
@@ -143,7 +149,8 @@ export async function forwardWithCore(
     format: string;
     fixer: ResponseFixerConfig | null;
     idleTimeoutMs: number;
-  }
+  },
+  uploadEncoding?: ContentCoding | null
 ) {
   const wire = init.body;
   const data =
@@ -163,7 +170,16 @@ export async function forwardWithCore(
     : undefined;
   const response = await callRoutingCore(
     "/forward",
-    { url, method: init.method, headers, http2, body: reference, raw, stream },
+    {
+      url,
+      method: init.method,
+      headers,
+      http2,
+      body: reference,
+      raw,
+      stream,
+      uploadEncoding: uploadEncoding && gatewayEncoding(uploadEncoding),
+    },
     init.signal,
     reference ? null : data
   );
@@ -186,6 +202,7 @@ export function checkCoreStreamEnd(source: IncomingMessage): void {
 }
 
 const STREAM_HEADER = "x-cch-routing-stream";
+const STREAM_CODING_HEADER = "x-cch-routing-encoding";
 const AUDIT_TRAILER = "x-cch-routing-audit";
 
 interface CoreStream {
@@ -261,7 +278,12 @@ export function isCoreStream(response: Response): boolean {
 }
 
 export function isControlHeader(name: string): boolean {
-  return name === STREAM_HEADER || name === AUDIT_TRAILER || name === "trailer";
+  return (
+    name === STREAM_HEADER ||
+    name === STREAM_CODING_HEADER ||
+    name === AUDIT_TRAILER ||
+    name === "trailer"
+  );
 }
 
 // The one-byte marker flushes response headers through Next immediately.
@@ -271,7 +293,8 @@ export function isControlHeader(name: string): boolean {
 export async function handoffStream(
   response: Response,
   observe: (source: IncomingMessage) => Promise<Response>,
-  audit: (value: string) => void
+  audit: (value: string) => void,
+  request?: Request
 ): Promise<Response> {
   const relay = streams.get(response);
   if (!relay) throw new Error("Stream not owned by gateway");
@@ -311,13 +334,10 @@ export async function handoffStream(
     });
     const headers = new Headers(observed.headers);
     headers.delete("content-length");
-    // Go swaps in the plain upstream bytes, so Next must not encode the marker.
-    const cacheControl = headers.get("cache-control");
-    const hasNoTransform =
-      cacheControl
-        ?.split(",")
-        .some((directive) => directive.trim().toLowerCase() === "no-transform") ?? false;
-    if (!hasNoTransform) {
+    // 在添加控制响应专用的 no-transform 前协商，只有 Go 替换成真正的正文后才能编码。
+    const coding = request && prepareClientEncoding(request, observed, headers);
+    if (coding) headers.set(STREAM_CODING_HEADER, gatewayEncoding(coding));
+    if (!hasNoTransform(headers)) {
       headers.append("cache-control", "no-transform");
     }
     headers.set(STREAM_HEADER, id);

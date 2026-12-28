@@ -326,8 +326,12 @@ describe("routing control socket", () => {
         new Response(Readable.toWeb(source) as ReadableStream<Uint8Array>, {
           headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
         }),
-      vi.fn()
+      vi.fn(),
+      new Request("http://local/", { headers: { "accept-encoding": "zstd, gzip" } })
     );
+    expect(marker.headers.get("x-cch-routing-encoding")).toBe("zstd;level=2");
+    expect(isControlHeader("x-cch-routing-encoding")).toBe(true);
+    expect(marker.headers.get("vary")).toBe("Accept-Encoding");
     const body = Buffer.from(await marker.arrayBuffer());
     const compress = compression();
     const web = createServer((req, res) =>
@@ -364,8 +368,10 @@ describe("routing control socket", () => {
             "cache-control": "no-cache, no-transform",
           },
         }),
-      vi.fn()
+      vi.fn(),
+      new Request("http://local/", { headers: { "accept-encoding": "zstd" } })
     );
+    expect(marker.headers.has("x-cch-routing-encoding")).toBe(false);
     expect(marker.headers.get("cache-control")).toBe("no-cache, no-transform");
     await marker.arrayBuffer();
   });

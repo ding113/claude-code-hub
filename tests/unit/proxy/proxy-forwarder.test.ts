@@ -325,7 +325,7 @@ describe("ProxyForwarder - buildGeminiHeaders headers passthrough", () => {
     expect(resultHeaders.get("x-api-key")).toBeNull();
     expect(resultHeaders.get("authorization")).toBeNull();
     expect(resultHeaders.get("x-goog-api-key")).toBe("upstream-api-key");
-    expect(resultHeaders.get("accept-encoding")).toBe("identity");
+    expect(resultHeaders.get("accept-encoding")).toBe("zstd, gzip");
     expect(resultHeaders.get("content-type")).toBe("application/json");
     expect(resultHeaders.get("host")).toBe("generativelanguage.googleapis.com");
   });
