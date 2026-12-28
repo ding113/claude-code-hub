@@ -85,6 +85,13 @@ describe("Node 禁止转换的压缩 SSE", () => {
     await vi.waitFor(() => expect(source.destroyed).toBe(true));
   });
 
+  it("模拟流式丢弃原始帧后继续解码，不再占用首包预算", async () => {
+    const { source, response } = incoming("gzip", 32);
+    takeOriginal(response)!.discardWire();
+    source.end(gzipSync('{"ok":true}'));
+    expect(await response.json()).toEqual({ ok: true });
+  });
+
   it("首包受预算限制", async () => {
     const { source, response } = incoming("gzip", 32);
     source.end(gzipSync("data: prefix\n\n"));

@@ -466,7 +466,7 @@ describe("ProxyReplayGuard：completed 全量重放", () => {
     }
   });
 
-  it("已解码 JSON 回放按本次请求协商，不复用原始压缩帧的校验信息", async () => {
+  it("明文 JSON 回放保留 no-transform 和原始校验信息", async () => {
     const identity = expectedIdentity();
     storeControl.getMeta.mockResolvedValueOnce(
       makeMeta(identity, {
@@ -482,8 +482,8 @@ describe("ProxyReplayGuard：completed 全量重放", () => {
     );
     storeControl.readChunks.mockResolvedValueOnce(['{"ok":true}']);
     const response = await ProxyReplayGuard.ensure(makeSession());
-    expect(response?.headers.get("cache-control")).toBe("private, no-store");
-    expect(response?.headers.has("etag")).toBe(false);
+    expect(response?.headers.get("cache-control")).toBe("no-transform, private");
+    expect(response?.headers.get("etag")).toBe('"original"');
     expect(await response?.json()).toEqual({ ok: true });
   });
 

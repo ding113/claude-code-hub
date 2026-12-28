@@ -2519,6 +2519,36 @@ describe("ProxyResponseHandler stream client abort finalization", () => {
     }
   );
 
+  it("读取保留的 JSON 前缀能刷新任务进度，只有回放副本重新协商编码", async () => {
+    const session = createSession(new AbortController().signal);
+    session.provider!.requestTimeoutNonStreamingMs = 30_000;
+    Object.assign(session, { replayState: { role: "owner" } });
+    const raw = { headers: new Headers({ "accept-encoding": "br" }) };
+    Object.assign(session.context, { req: { raw } });
+    const decoded = Response.json({ ok: true }, { headers: { "cache-control": "no-transform" } });
+    const original = new PreservedResponse("br", decoded.headers, 65536);
+    original.bind(decoded);
+    original.tap.write(Buffer.from([1]));
+    original.tap.end(Buffer.from([2]));
+    const create = vi.spyOn(replaySpool, "createReplaySpoolIfOwner").mockReturnValue(null);
+    try {
+      const result = await ProxyResponseHandler.dispatch(session, decoded);
+      expect(result.headers.get("cache-control")).toBe("no-transform");
+      expect(create.mock.calls[0][1].headers.get("cache-control")).toBe("private, no-store");
+      expect(AsyncTaskManager.register).toHaveBeenCalledWith(
+        "non-stream-123",
+        expect.any(Function),
+        expect.objectContaining({ staleTimeoutMs: 60_000 })
+      );
+      await drainAsyncTasks();
+      vi.mocked(AsyncTaskManager.touch).mockClear();
+      expect(new Uint8Array(await result.arrayBuffer())).toEqual(new Uint8Array([1, 2]));
+      expect(AsyncTaskManager.touch).toHaveBeenCalledWith("non-stream-123");
+    } finally {
+      create.mockRestore();
+    }
+  });
+
   it("拒收原始 JSON 编码时按 406 结算，不保存回放或触发供应商熔断", async () => {
     const session = createSession(new AbortController().signal);
     const raw = { headers: new Headers({ "accept-encoding": "gzip" }) };

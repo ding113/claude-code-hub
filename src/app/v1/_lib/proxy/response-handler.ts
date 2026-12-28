@@ -71,6 +71,7 @@ import {
 import {
   createDemandDrivenResponsePump,
   type DemandDrivenResponsePump,
+  PENDING_CHUNK_DEADLINE_MS,
 } from "./demand-driven-response-pump";
 import {
   acquireDetachedStreamLease,
@@ -222,10 +223,18 @@ type BoundedStreamTextSnapshot = {
   chunkCount: number;
 };
 
-function resolveNonStreamTaskStaleTimeoutMs(provider: Provider): number {
-  return provider.requestTimeoutNonStreamingMs > 0
-    ? provider.requestTimeoutNonStreamingMs
-    : Number.POSITIVE_INFINITY;
+function resolveNonStreamTaskStaleTimeoutMs(
+  provider: Provider,
+  taskId: string,
+  original?: PreservedResponse
+): number {
+  const timeout = provider.requestTimeoutNonStreamingMs;
+  if (!(timeout > 0)) return Number.POSITIVE_INFINITY;
+  if (!original) return timeout;
+  // 解码器在等待下游读取原始帧时无法推进。以实际消费进度刷新后台任务，
+  // 上游总超时和客户端停读期限依旧各自生效。
+  original.onClientProgress = () => AsyncTaskManager.touch(taskId);
+  return Math.max(timeout, PENDING_CHUNK_DEADLINE_MS);
 }
 
 function resolveStreamTaskStaleTimeoutMs(): number {
@@ -2833,7 +2842,12 @@ export class ProxyResponseHandler {
     const observed =
       isSSE || forceCodexResponsesStream
         ? await ProxyResponseHandler.handleStream(session, fixedResponse, undefined, original)
-        : await ProxyResponseHandler.handleNonStream(session, fixedResponse, encodingRejected);
+        : await ProxyResponseHandler.handleNonStream(
+            session,
+            fixedResponse,
+            encodingRejected,
+            original
+          );
     return original
       ? original.deliver(session.context.req.raw, observed, encodingRejected)
       : observed;
@@ -2842,7 +2856,8 @@ export class ProxyResponseHandler {
   private static async handleNonStream(
     session: ProxySession,
     response: Response,
-    encodingRejected = false
+    encodingRejected = false,
+    original?: PreservedResponse
   ): Promise<Response> {
     const messageContext = session.messageContext;
     const provider = session.provider;
@@ -2867,6 +2882,14 @@ export class ProxyResponseHandler {
       if (targetResponse.status < 200 || targetResponse.status >= 300) {
         void abortReplayOwnership(session, "non_stream_http_error");
         return null;
+      }
+      // 仅原样直发压缩帧时，回放存储的明文与客户端收到的表示不同。
+      // 原始帧摘要已在解码时移除，新的回放响应按本次请求协商编码。
+      if (original && session.replayState?.role === "owner") {
+        const headers = new Headers(targetResponse.headers);
+        headers.set("cache-control", "private, no-store");
+        const decoded = new Response(null, { status: targetResponse.status, headers });
+        return createReplaySpoolIfOwner(session, decoded, "buffered");
       }
       return createReplaySpoolIfOwner(session, targetResponse, "buffered");
     };
@@ -3188,7 +3211,7 @@ export class ProxyResponseHandler {
           {
             taskType: "non-stream-passthrough-stats",
             abortController: statsAbortController,
-            staleTimeoutMs: resolveNonStreamTaskStaleTimeoutMs(provider),
+            staleTimeoutMs: resolveNonStreamTaskStaleTimeoutMs(provider, taskId, original),
           }
         );
 
@@ -3888,7 +3911,7 @@ export class ProxyResponseHandler {
       {
         taskType: "non-stream-processing",
         abortController,
-        staleTimeoutMs: resolveNonStreamTaskStaleTimeoutMs(provider),
+        staleTimeoutMs: resolveNonStreamTaskStaleTimeoutMs(provider, taskId, original),
       }
     );
 

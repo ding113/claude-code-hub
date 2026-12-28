@@ -32,6 +32,7 @@ export function takeOriginal(response: Response) {
 // Node 直连或经代理接收禁止转换的 SSE 或 JSON。响应检查需要先读取解压后的正文，
 // 其间保留有预算的原始前缀。提交以后由客户端的 pull 控制下一次读取。
 export class PreservedResponse {
+  onClientProgress?: () => void;
   private lease = getMemoryGovernor().tryLease(0, "gate");
   private buffered = 0;
   private prefix: Buffer[] = [];
@@ -51,6 +52,7 @@ export class PreservedResponse {
     },
     pull: () => {
       if (!this.reader) return;
+      this.onClientProgress?.();
       if (this.sendPrefixChunk()) return;
       // 队列清空才归还首包额度。close() 本身不会丢弃仍未被读走的块。
       if (this.finished) this.controller.close();
@@ -78,6 +80,7 @@ export class PreservedResponse {
       if (this.reader && (this.prefix.length || (this.controller.desiredSize ?? 0) <= 0)) {
         this.pausedAt = performance.now();
         this.timeout?.pauseResponseTimeout?.();
+        this.onClientProgress?.();
         this.pending = () => done(null, chunk);
         if (!this.prefix.length) this.watchClient();
       } else {
@@ -101,6 +104,11 @@ export class PreservedResponse {
 
   bind(response: Response) {
     originals.set(response, this);
+  }
+
+  // 模拟流式只使用解码后的 JSON，无需等待客户端消费原始帧。
+  discardWire() {
+    void this.wire.cancel().catch(() => {});
   }
 
   // Web 队列只放一个块，让每次读取都触发 pull，按最后一次消费时间刷新停读期限。
@@ -164,7 +172,7 @@ export class PreservedResponse {
     if (this.failure || rejected) {
       // wire 可能已因额度不足进入错误态，不能依赖其 cancel 回调释放计费分支。
       void observed.body?.cancel(this.failure ?? ENCODING_REJECTED).catch(() => {});
-      void this.wire.cancel().catch(() => {});
+      this.discardWire();
       if (this.failure) throw this.failure;
       return notAcceptableEncoding();
     }

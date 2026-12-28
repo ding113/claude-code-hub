@@ -8,6 +8,7 @@ export interface FakeStreamingAttemptOutcome {
   status: number;
   body: string;
   providerId: string;
+  confirmUploadEncoding?: () => void;
 }
 
 export type AttemptPerformer = (
@@ -145,6 +146,7 @@ export async function orchestrateFakeStreamingAttempts(
     });
 
     if (validation.ok) {
+      if (!input.abortSignal.aborted) outcome.confirmUploadEncoding?.();
       return {
         ok: true,
         finalBody: outcome.body,
