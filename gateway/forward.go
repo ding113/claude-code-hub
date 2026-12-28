@@ -254,9 +254,9 @@ func (g *gateway) forward(w http.ResponseWriter, r *http.Request) {
 	if a.Stream != nil && a.Stream.Owner != "" && resp.StatusCode == http.StatusOK && decodable && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
 		w.Header().Del("Content-Encoding")
 		if coding != "" {
-			w.Header().Del("Content-MD5")
-			w.Header().Del("Content-Digest")
-			w.Header().Del("ETag")
+			for _, field := range []string{"Content-MD5", "Content-Digest", "Repr-Digest", "Digest", "ETag"} {
+				w.Header().Del(field)
+			}
 		}
 		if err := g.serveStream(ctx, cancel, w, resp, a.Stream, coding); err != nil {
 			panic(http.ErrAbortHandler)

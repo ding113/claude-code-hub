@@ -1,8 +1,15 @@
 import { pipeline, type Readable } from "node:stream";
-import { constants, createGunzip, createZstdDecompress } from "node:zlib";
+import { constants, createGunzip } from "node:zlib";
 import { logger } from "@/lib/logger";
+import { zstdDecoder } from "@/lib/zstd-stream";
 import { nodeStreamToWebStreamSafe } from "./node-stream-to-web";
-import { type ContentCoding, createEncoder, negotiateEncoding } from "./response-compression";
+import { parseContentEncoding } from "./request-body-codec";
+import {
+  type ContentCoding,
+  clearRepresentationHeaders,
+  createEncoder,
+  encodingPreferences,
+} from "./response-compression";
 
 export interface UploadPlan {
   key: string;
@@ -14,18 +21,24 @@ export interface UploadPlan {
 const uploadSupport = new Map<string, { coding: ContentCoding | null; until: number }>();
 const MAX_RESOURCES = 1024;
 
-export function planUpload(
-  providerId: number,
-  url: string,
+export function configuredUpload(
   customHeaders?: Record<string, string> | null
-): UploadPlan {
+): ContentCoding | null {
   // 只有管理员静态配置才能预先声明上传能力，绝不信任客户端传入或模板复制的编码头。
   const value = Object.entries(customHeaders ?? {}).find(
     ([name]) => name.toLowerCase() === "content-encoding"
   )?.[1];
   const configured = typeof value === "string" ? value.trim().toLowerCase() : "";
-  const initial = configured === "zstd" || configured === "gzip" ? configured : null;
-  const key = `${providerId}:${configured}:${url}`;
+  return configured === "zstd" || configured === "gzip" ? configured : null;
+}
+
+export function planUpload(
+  providerId: number,
+  url: string,
+  customHeaders?: Record<string, string> | null
+): UploadPlan {
+  const initial = configuredUpload(customHeaders);
+  const key = `${providerId}:${initial ?? ""}:${url}`;
   const cached = uploadSupport.get(key);
   return { key, coding: cached && cached.until > Date.now() ? cached.coding : initial };
 }
@@ -35,12 +48,18 @@ export function observeUploadSupport(
   status: number,
   acceptEncoding: string | null
 ): ContentCoding | null {
-  if (status !== 415 && (status < 200 || status >= 300 || acceptEncoding === null)) {
+  if (acceptEncoding === null || (status !== 415 && (status < 200 || status >= 300))) {
     return plan.coding;
   }
-  const coding = negotiateEncoding(acceptEncoding);
-  // 原编码仍被明确列为可接受时，415 可能来自媒体类型，不能擅自重放。
-  if (status === 415 && coding === plan.coding) return plan.coding;
+  const choices = encodingPreferences(acceptEncoding);
+  const { coding } = choices;
+  // 只在上游拒绝原编码且存在可接受的替代项时重试。不能把媒体类型错误当作编码错误。
+  if (
+    status === 415 &&
+    (choices[plan.coding ?? "identity"] > 0 || (!coding && !choices.identity))
+  ) {
+    return plan.coding;
+  }
   uploadSupport.delete(plan.key);
   if (uploadSupport.size >= MAX_RESOURCES) {
     const oldest = uploadSupport.keys().next().value;
@@ -63,13 +82,13 @@ export function upstreamBody(
   providerId: number,
   providerName: string
 ): ReadableStream<Uint8Array> {
-  const coding = headers.get("content-encoding")?.trim().toLowerCase();
+  const coding = parseContentEncoding(headers.get("content-encoding")).join(",");
   if (coding !== "gzip" && coding !== "x-gzip" && coding !== "zstd") {
     return nodeStreamToWebStreamSafe(source, providerId, providerName);
   }
   const decoder =
     coding === "zstd"
-      ? createZstdDecompress({ params: { [constants.ZSTD_d_windowLogMax]: 23 } })
+      ? zstdDecoder({ params: { [constants.ZSTD_d_windowLogMax]: 23 } })
       : createGunzip({
           flush: constants.Z_SYNC_FLUSH,
           finishFlush: constants.Z_SYNC_FLUSH,
@@ -93,14 +112,7 @@ export function upstreamBody(
       error: err.message,
     });
   });
-  for (const name of [
-    "content-encoding",
-    "content-length",
-    "content-md5",
-    "content-digest",
-    "etag",
-  ]) {
-    headers.delete(name);
-  }
+  headers.delete("content-encoding");
+  clearRepresentationHeaders(headers);
   return nodeStreamToWebStreamSafe(decoder, providerId, providerName);
 }

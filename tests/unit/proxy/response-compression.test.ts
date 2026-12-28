@@ -3,7 +3,7 @@ import { Readable } from "node:stream";
 import { createGunzip, createZstdDecompress, gunzipSync, zstdDecompressSync } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
 import {
-  negotiateEncoding,
+  encodingPreferences,
   withResponseCompression as wrap,
 } from "@/app/v1/_lib/proxy/response-compression";
 import { withEncodingTarget } from "../../../server-lib/response-encoding";
@@ -46,7 +46,13 @@ describe("下行压缩", () => {
     ["zstd;q=bad, br", null],
     ["zstd;q=0, gzip;q=0", null],
   ])("遵守权重和通配符 %s", (value, expected) => {
-    expect(negotiateEncoding(value)).toBe(expected);
+    expect(encodingPreferences(value).coding).toBe(expected);
+  });
+
+  it.each(["br, identity;q=0", "*;q=0"])("无共同编码时提前返回 406 %s", async (value) => {
+    const handle = vi.fn();
+    expect((await wrap(handle)(request(value))).status).toBe(406);
+    expect(handle).not.toHaveBeenCalled();
   });
 
   it.each(["zstd", "gzip"])("为 JSON 协商 %s 并清理失效的实体头", async (coding) => {

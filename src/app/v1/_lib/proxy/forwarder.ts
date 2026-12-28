@@ -147,7 +147,7 @@ import {
 } from "./openai-image-compat";
 import { ProxyProviderResolver } from "./provider-selector";
 import { abortReplayOwnership, releaseReplayOwnership } from "./replay/replay-spool";
-import { ACCEPT_ENCODINGS, type ContentCoding } from "./response-compression";
+import { type ContentCoding, hasNoTransform, upstreamAcceptEncoding } from "./response-compression";
 import { isJsonResponseContentType, isMalformedJsonResponseBody } from "./response-content-type";
 import { getStreamFixerConfig } from "./response-fixer";
 import {
@@ -4141,6 +4141,7 @@ export class ProxyForwarder {
       session.method === "POST" &&
       requestBody !== undefined &&
       !ProxyForwarder.getEndpointPolicy(session).bypassForwarderPreprocessing &&
+      !hasNoTransform(session.headers) &&
       isJsonResponseContentType(processedHeaders.get("content-type"))
         ? planUpload(provider.id, proxyUrl, provider.customHeaders)
         : undefined;
@@ -9585,7 +9586,7 @@ export class ProxyForwarder {
     const overrides: Record<string, string> = {
       host: HeaderProcessor.extractHost(upstreamBaseUrl),
       "content-type": "application/json", // 确保 Content-Type
-      "accept-encoding": session.headers.has("range") ? "identity" : ACCEPT_ENCODINGS,
+      "accept-encoding": upstreamAcceptEncoding(session.method, session.headers),
     };
 
     // 自定义请求头：在默认覆盖之后、鉴权头之前合并；剥离任何受保护的鉴权名（防御历史脏数据）
@@ -9678,7 +9679,7 @@ export class ProxyForwarder {
     const overrides: Record<string, string> = {
       host: HeaderProcessor.extractHost(baseUrl),
       "content-type": "application/json",
-      "accept-encoding": session.headers.has("range") ? "identity" : ACCEPT_ENCODINGS,
+      "accept-encoding": upstreamAcceptEncoding(session.method, session.headers),
       "user-agent": session.headers.get("user-agent") ?? session.userAgent ?? "claude-code-hub",
     };
 
@@ -9961,7 +9962,11 @@ export class ProxyForwarder {
       if (parked) return parked;
     }
 
-    const bodyStream = upstreamBody(rawBody, responseHeaders, providerId, providerName);
+    const bodyless = init.method === "HEAD" || [204, 205, 304].includes(undiciRes.statusCode);
+    if (bodyless) rawBody.resume();
+    const bodyStream = bodyless
+      ? null
+      : upstreamBody(rawBody, responseHeaders, providerId, providerName);
 
     return new Response(bodyStream, {
       status: undiciRes.statusCode,

@@ -2,14 +2,47 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"io"
 	"math/rand/v2"
 	"net/http"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
+
+func TestCompressedStreamFraming(t *testing.T) {
+	headers := http.Header{"Content-Encoding": {"identity, GZip", "identity"}}
+	coding, ok := streamCoding(headers)
+	if !ok || coding != "gzip" {
+		t.Fatal(coding, ok)
+	}
+	headers.Add("Content-Encoding", "zstd")
+	if _, ok := streamCoding(headers); ok {
+		t.Fatal("多重编码不能按单层解码")
+	}
+	var wire bytes.Buffer
+	gz := gzip.NewWriter(&wire)
+	_, _ = gz.Write([]byte("data: first\n\n"))
+	if err := gz.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	for _, end := range []error{io.EOF, io.ErrUnexpectedEOF} {
+		src := io.MultiReader(bytes.NewReader(wire.Bytes()), iotest.ErrReader(end))
+		decoder, err := decodeStream(src, coding)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(decoder)
+		decoder.Close()
+		if string(data) != "data: first\n\n" || (err == nil) != (end == io.EOF) {
+			t.Fatal(string(data), err)
+		}
+	}
+	_ = gz.Close()
+}
 
 func TestCompressedUpload(t *testing.T) {
 	g := &gateway{upstream: newTransportPool()}

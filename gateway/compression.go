@@ -68,16 +68,43 @@ func encodeUpload(req *http.Request, encoding string) error {
 	return nil
 }
 
+// 部分 SSE 供应商只执行 SYNC_FLUSH 就正常结束 HTTP 正文。与 Node 的
+// finishFlush 行为一致，只容忍这种缺少尾部的 gzip 流，保留传输失败和校验错误。
+type gzipSource struct {
+	io.Reader
+	eof bool
+}
+
+func (s *gzipSource) Read(p []byte) (int, error) {
+	n, err := s.Reader.Read(p)
+	s.eof = err == io.EOF
+	return n, err
+}
+
+type gzipStream struct {
+	*gzip.Reader
+	source *gzipSource
+}
+
+func (s *gzipStream) Read(p []byte) (int, error) {
+	n, err := s.Reader.Read(p)
+	if err == io.ErrUnexpectedEOF && s.source.eof {
+		err = io.EOF
+	}
+	return n, err
+}
+
 // 在直发 SSE 的首个按需读取中创建解码器。gzip.NewReader 会读取帧头，
 // 不应阻塞 /forward 的响应头或绕过首字节和空闲超时。
 func decodeStream(src io.Reader, coding string) (io.ReadCloser, error) {
 	switch coding {
 	case "gzip", "x-gzip":
-		reader, err := gzip.NewReader(src)
+		source := &gzipSource{Reader: src}
+		reader, err := gzip.NewReader(source)
 		if err != nil {
 			return nil, err
 		}
-		return reader, nil
+		return &gzipStream{Reader: reader, source: source}, nil
 	case "zstd":
 		decoder, err := zstd.NewReader(src, zstd.WithDecoderConcurrency(1),
 			zstd.WithDecoderLowmem(true), zstd.WithDecoderMaxWindow(8<<20))
@@ -91,13 +118,16 @@ func decodeStream(src io.Reader, coding string) (io.ReadCloser, error) {
 }
 
 func streamCoding(headers http.Header) (string, bool) {
-	coding := strings.ToLower(strings.TrimSpace(strings.Join(headers.Values("Content-Encoding"), ",")))
-	switch coding {
-	case "", "identity":
-		return "", true
-	case "gzip", "x-gzip", "zstd":
-		return coding, true
-	default:
-		return "", false
+	var coding string
+	for token := range strings.SplitSeq(strings.ToLower(strings.Join(headers.Values("Content-Encoding"), ",")), ",") {
+		name := strings.TrimSpace(token)
+		if name == "" || name == "identity" {
+			continue
+		}
+		if coding != "" || (name != "gzip" && name != "x-gzip" && name != "zstd") {
+			return "", false
+		}
+		coding = name
 	}
+	return coding, true
 }

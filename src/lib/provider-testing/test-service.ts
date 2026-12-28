@@ -4,7 +4,9 @@
  * 统一执行模板探测，并在协议不匹配时自动切换到同套件里的下一个模板。
  */
 
+import { arrayBuffer } from "node:stream/consumers";
 import { applyOpencodeSessionHeader } from "@/app/v1/_lib/headers";
+import { configuredUpload, encodedUpload } from "@/app/v1/_lib/proxy/upstream-compression";
 import { mergeResolvedCustomHeaders } from "@/lib/custom-headers";
 import {
   createProxyAgentForProvider,
@@ -63,14 +65,14 @@ export function buildProviderTestHeaders(
   const headers = getTestHeaders(config.providerType, config.apiKey, config.providerUrl, overrides);
   if (config.customHeaders) {
     const lookup = new Headers(headers);
-    // 探测发送明文 JSON，不能复制代理专用的请求体压缩配置。
+    // 只接受与代理路径一致的静态编码配置，实际编码时再设置请求头。
     mergeResolvedCustomHeaders(
       headers,
       config.customHeaders,
       {
         getHeader: (name) => lookup.get(name),
       },
-      new Set(["content-encoding"])
+      new Set(["content-encoding", "content-length"])
     );
   }
   applyOpencodeSessionHeader(headers, config.providerUrl);
@@ -245,10 +247,13 @@ async function runSingleAttempt(
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
+      const coding = configuredUpload(config.customHeaders);
+      const json = JSON.stringify(plan.body);
+      // 探测可能重试无版本号 URL，保留可重用的字节。
       const fetchOptions: RequestInit & { dispatcher?: unknown } = {
         method: "POST",
-        headers: plan.headers,
-        body: JSON.stringify(plan.body),
+        headers: coding ? { ...plan.headers, "content-encoding": coding } : plan.headers,
+        body: coding ? await arrayBuffer(encodedUpload(json, coding)) : json,
         signal: controller.signal,
       };
       if (dispatcher) {

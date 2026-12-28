@@ -7,6 +7,12 @@ import { zstdLevel } from "./zstd-level";
 export type ContentCoding = "zstd" | "gzip";
 export const ACCEPT_ENCODINGS = "zstd, gzip";
 
+export function upstreamAcceptEncoding(method: string, headers: Headers) {
+  return method === "HEAD" || headers.has("range") || hasNoTransform(headers)
+    ? "identity"
+    : ACCEPT_ENCODINGS;
+}
+
 // 只在内部控制通道携带等级，HTTP Content-Encoding 始终为标准编码名。
 export function gatewayEncoding(coding: ContentCoding) {
   return coding === "zstd" ? `zstd;level=${zstdLevel()}` : coding;
@@ -37,20 +43,34 @@ function isSse(headers: Headers) {
 }
 
 // 不从 UA 推断能力。显式权重优先于通配符，等权时优先 zstd。
-export function negotiateEncoding(value: string | null): ContentCoding | null {
-  if (!value) return null;
+export function encodingPreferences(value: string | null) {
   const weights = new Map<string, number>();
-  for (const entry of value.toLowerCase().split(",")) {
+  for (const entry of value?.toLowerCase().split(",") ?? []) {
     const [name, ...params] = entry.trim().split(/\s*;\s*/);
     const quality = /^q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.exec(params.join(";"));
     weights.set(name, params.length ? Number(quality?.[1] ?? 0) : 1);
   }
-  const wildcard = weights.get("*") ?? 0;
-  const zstd = weights.get("zstd") ?? wildcard;
-  const gzip = weights.get("gzip") ?? wildcard;
+  const wildcard = weights.get("*");
+  const zstd = weights.get("zstd") ?? wildcard ?? 0;
+  const gzip = weights.get("gzip") ?? wildcard ?? 0;
+  const identity = weights.get("identity") ?? (wildcard === 0 ? 0 : 1);
   const best = Math.max(zstd, gzip);
-  if (!best || best < (weights.get("identity") ?? 0)) return null;
-  return zstd >= gzip ? "zstd" : "gzip";
+  const coding: ContentCoding | null =
+    !best || best < (weights.get("identity") ?? 0) ? null : zstd >= gzip ? "zstd" : "gzip";
+  return { coding, zstd, gzip, identity };
+}
+
+export function clearRepresentationHeaders(headers: Headers) {
+  for (const name of [
+    "content-length",
+    "content-md5",
+    "content-digest",
+    "repr-digest",
+    "digest",
+    "etag",
+  ]) {
+    headers.delete(name);
+  }
 }
 
 export function hasNoTransform(headers: Headers): boolean {
@@ -64,7 +84,8 @@ export function hasNoTransform(headers: Headers): boolean {
 export function prepareClientEncoding(
   request: Request,
   response: Response,
-  headers: Headers
+  headers: Headers,
+  coding = encodingPreferences(request.headers.get("accept-encoding")).coding
 ): ContentCoding | null {
   if (
     !response.body ||
@@ -86,18 +107,22 @@ export function prepareClientEncoding(
   if (!vary?.includes("*") && !vary?.includes("accept-encoding")) {
     headers.append("vary", "Accept-Encoding");
   }
-  const coding = negotiateEncoding(request.headers.get("accept-encoding"));
-  if (coding) {
-    headers.delete("content-length");
-    headers.delete("content-md5");
-    headers.delete("content-digest");
-    headers.delete("etag");
-  }
+  if (coding) clearRepresentationHeaders(headers);
   return coding;
 }
 
 export function withResponseCompression(handle: (req: Request) => Response | Promise<Response>) {
   return async (request: Request): Promise<Response> => {
+    // 在创建上游请求和认领 Go 直发流之前拒绝不可满足的协商。
+    const preferences = encodingPreferences(request.headers.get("accept-encoding"));
+    if (
+      request.method !== "OPTIONS" &&
+      request.method !== "HEAD" &&
+      !preferences.identity &&
+      (!preferences.coding || request.headers.has("range") || hasNoTransform(request.headers))
+    ) {
+      return new Response(null, { status: 406, headers: { vary: "Accept-Encoding" } });
+    }
     const response = await handle(request);
     const headers = new Headers(response.headers);
     // 响应中的 Accept-Encoding 声明本资源可接受的后续请求体编码。
@@ -111,7 +136,7 @@ export function withResponseCompression(handle: (req: Request) => Response | Pro
     }
     // 直接运行 next dev 时没有自定义 HTTP 服务器，应由 Next 自己负责压缩。
     const target: import("node:http").ServerResponse | undefined = encodingTarget();
-    const coding = target && prepareClientEncoding(request, response, headers);
+    const coding = target && prepareClientEncoding(request, response, headers, preferences.coding);
     if (target) {
       // Next 在写响应头时才协商内置 gzip，不能对已协商的数据再次编码。
       target.req.headers["accept-encoding"] = "identity";

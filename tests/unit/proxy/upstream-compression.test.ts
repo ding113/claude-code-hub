@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { createServer } from "node:http";
 import { Readable } from "node:stream";
+import { text } from "node:stream/consumers";
 import { gunzipSync, gzipSync, zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProxyForwarder } from "@/app/v1/_lib/proxy/forwarder";
@@ -11,6 +12,8 @@ import {
   upstreamBody,
   type UploadPlan,
 } from "@/app/v1/_lib/proxy/upstream-compression";
+import { MultiFrameDecoder } from "@/lib/zstd-stream";
+import { executeProviderTest } from "@/lib/provider-testing/test-service";
 
 const forward = (
   ProxyForwarder as unknown as {
@@ -58,13 +61,15 @@ describe("上游请求和响应独立协商", () => {
         accept: req.headers["accept-encoding"]?.toString(),
       });
       const n = seen.length;
-      if (n === 1 || n === 5) res.setHeader("Accept-Encoding", "zstd, gzip");
+      if (n === 1) res.setHeader("Accept-Encoding", "zstd, gzip");
       if (n === 2) res.setHeader("Accept-Encoding", "gzip");
+      if (n === 4) res.setHeader("Accept-Encoding", "identity");
+      if (n === 5) res.setHeader("Accept-Encoding", "zstd, identity;q=0");
       if (n === 2 || n === 4 || n === 5) res.statusCode = 415;
       if (n === 6) res.statusCode = 429;
       const data = JSON.stringify({ n });
       res.setHeader("Content-Type", "application/json");
-      res.setHeader("Content-Encoding", n === 3 ? "gzip" : "zstd");
+      res.setHeader("Content-Encoding", n === 3 ? "gzip, identity" : "zstd");
       res.setHeader("ETag", '"old"');
       res.end(n === 3 ? gzipSync(data) : zstdCompressSync(data));
     });
@@ -110,6 +115,14 @@ describe("上游请求和响应独立协商", () => {
         expect(request.accept).toBe("zstd, gzip");
         expect(request.body).toBe(json);
       }
+      await executeProviderTest({
+        providerUrl: new URL(url).origin,
+        providerType: "codex",
+        apiKey: "placeholder",
+        customHeaders: { "Content-Encoding": "zstd" },
+        customPayload: json,
+      });
+      expect(seen[6]).toMatchObject({ coding: "zstd", body: json });
     } finally {
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
@@ -121,9 +134,26 @@ describe("上游请求和响应独立协商", () => {
     const plan = planUpload(1, "/configured", configured);
     expect(plan.coding).toBe("zstd");
     expect(observeUploadSupport(plan, 415, "zstd")).toBe("zstd");
-    expect(observeUploadSupport(plan, 415, null)).toBeNull();
+    expect(observeUploadSupport(plan, 415, null)).toBe("zstd");
+    expect(observeUploadSupport(plan, 415, "br, identity;q=0")).toBe("zstd");
+    expect(observeUploadSupport(plan, 415, "gzip, zstd;q=0.3")).toBe("zstd");
+    expect(observeUploadSupport(plan, 415, "identity")).toBeNull();
     expect(planUpload(1, "/configured", configured).coding).toBeNull();
     expect(planUpload(1, "/configured", { "content-encoding": "gzip" }).coding).toBe("gzip");
+  });
+
+  it("连续 zstd 帧跨输入块时不丢失后续数据，兼容旧版 Node", async () => {
+    const wire = Buffer.concat([
+      zstdCompressSync(json),
+      zstdCompressSync("second"),
+      zstdCompressSync("end"),
+    ]);
+    const source = () => Readable.from([wire.subarray(0, 5), wire.subarray(5)]);
+    const headers = new Headers({ "content-encoding": "zstd" });
+    expect(await new Response(upstreamBody(source(), headers, 1, "test")).text()).toBe(
+      `${json}secondend`
+    );
+    expect(await text(source().pipe(new MultiFrameDecoder({})))).toBe(`${json}secondend`);
   });
 
   it("损坏的 zstd 帧向读者报告错误，取消解码时关闭上游", async () => {
