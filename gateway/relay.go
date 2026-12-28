@@ -222,6 +222,7 @@ func (g *gateway) serveStream(ctx context.Context, cancel context.CancelFunc, w 
 	buf := streamBuffers.Get()
 	defer streamBuffers.Put(buf)
 	var deadline *time.Timer
+	var expires time.Time
 	var readErr error
 	seenBytes := false
 	readTimeout, onTimeout := timeout, cancel
@@ -245,6 +246,9 @@ func (g *gateway) serveStream(ctx context.Context, cancel context.CancelFunc, w 
 			return nil
 		}
 		if readTimeout > 0 {
+			if wire != nil {
+				expires = time.Now().Add(readTimeout)
+			}
 			if deadline == nil {
 				deadline = time.AfterFunc(readTimeout, onTimeout)
 			} else {
@@ -324,7 +328,12 @@ gate:
 			}()
 		}
 	}
-	fixer := stream.New(options.Fixer, options.Format)
+	config := options.Fixer
+	if wire != nil {
+		// 回放和计费读取原始事件，避免回放的数据与直发内容不同。
+		config = nil
+	}
+	fixer := stream.New(config, options.Format)
 	send := func(p []byte) error {
 		if attached {
 			// 仅压缩客户端分支，首包检查、修复、计费和重放始终使用明文。
@@ -366,9 +375,13 @@ gate:
 				return
 			}
 			// 原始字节由解码器读取时直发。慢客户端写入不计入上游读取超时。
-			if deadline != nil {
-				deadline.Stop()
-				defer deadline.Reset(readTimeout)
+			if deadline != nil && deadline.Stop() {
+				// 一次解码可能多次读取压缩块，保留已消耗的读取时间。
+				remaining := time.Until(expires)
+				defer func() {
+					expires = time.Now().Add(remaining)
+					deadline.Reset(remaining)
+				}()
 			}
 			_ = send(p)
 		}

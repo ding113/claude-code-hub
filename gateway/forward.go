@@ -251,7 +251,8 @@ func (g *gateway) forward(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	coding, decodable := streamCoding(resp.Header)
-	if a.Stream != nil && a.Stream.Owner != "" && resp.StatusCode == http.StatusOK && decodable && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+	mediaType, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
+	if a.Stream != nil && a.Stream.Owner != "" && resp.StatusCode == http.StatusOK && decodable && strings.EqualFold(strings.TrimSpace(mediaType), "text/event-stream") {
 		w.Header().Del("Content-Encoding")
 		if coding != "" {
 			if noTransform(resp.Header) {

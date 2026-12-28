@@ -35,32 +35,41 @@ export class PreservedSse {
   private pending?: () => void;
   private reader?: ReadableStreamDefaultReader<Uint8Array>;
   private canceled = false;
+  private finished = false;
+  private failure?: Error;
+  private pausedAt?: number;
+  private pausedMs = 0;
   private controller!: ReadableStreamDefaultController<Uint8Array>;
   private readonly wire = new ReadableStream<Uint8Array>({
     start: (controller) => {
       this.controller = controller;
     },
     pull: () => {
-      if (this.reader) this.release();
+      if (!this.reader) return;
+      // 队列清空才归还首包额度。close() 本身不会丢弃仍未被读走的块。
+      if (this.finished) this.controller.close();
+      this.release();
     },
     cancel: (reason) => {
       this.canceled = true;
       this.release();
-      return this.reader?.cancel(reason);
+      if (!this.finished) return this.reader?.cancel(reason);
     },
   });
 
   readonly tap = new Transform({
     transform: (chunk: Buffer, _, done) => {
-      if (this.canceled) return done(null, chunk);
+      if (this.canceled || this.finished) return done(null, chunk);
       if (!this.reader) {
         this.buffered += chunk.length + 64;
         if (this.buffered > this.limit || !this.lease?.tryGrow(this.buffered)) {
-          return done(new LocalCapacityError());
+          this.failure = new LocalCapacityError();
+          return done(this.failure);
         }
       }
       this.controller.enqueue(chunk);
       if (this.reader && (this.controller.desiredSize ?? 0) <= 0) {
+        this.pausedAt = performance.now();
         this.pending = () => done(null, chunk);
       } else {
         done(null, chunk);
@@ -74,10 +83,7 @@ export class PreservedSse {
     private readonly limit: number
   ) {
     if (this.lease) attachRequestMemory(this.lease);
-    this.tap.once("error", (err) => {
-      this.controller.error(err);
-      this.release();
-    });
+    this.tap.once("error", (err) => this.detach(err));
   }
 
   bind(response: Response) {
@@ -89,14 +95,30 @@ export class PreservedSse {
     this.lease = null;
     const resume = this.pending;
     this.pending = undefined;
+    if (this.pausedAt !== undefined) {
+      this.pausedMs += performance.now() - this.pausedAt;
+      this.pausedAt = undefined;
+    }
     resume?.();
   }
 
+  private detach(error: unknown) {
+    // 客户端断开后，原始流不再接收字节。先标记再恢复读取，供计费继续引流。
+    this.canceled = true;
+    this.controller.error(error);
+    this.release();
+  }
+
+  readClock() {
+    return (this.pausedAt ?? performance.now()) - this.pausedMs;
+  }
+
   deliver(request: Request, observed: Response): Response {
-    const preferences = encodingPreferences(request.headers.get("accept-encoding"));
+    const accept = request.headers.get("accept-encoding");
     this.reader = observed.body!.getReader();
-    if (!preferences[this.coding]) {
+    if (this.failure || (accept !== null && !encodingPreferences(accept)[this.coding])) {
       void this.wire.cancel().catch(() => {});
+      if (this.failure) throw this.failure;
       return notAcceptableEncoding();
     }
     const headers = new Headers(observed.headers);
@@ -116,12 +138,28 @@ export class PreservedSse {
       while (!(await reader.read()).done) {
         // 计费、回放和协议检查复用原响应处理器，客户端只收到压缩流。
       }
-      if (!this.canceled) this.controller.close();
+      this.finished = true;
+      if (!this.canceled && this.controller.desiredSize === 1) {
+        this.controller.close();
+        this.release();
+      }
     } catch (error) {
-      this.controller.error(error);
+      this.detach(error);
     } finally {
-      this.release();
       reader.releaseLock();
     }
   }
+}
+
+// 沿用原有的空闲超时。只有保留原始流时才需要扣除客户端背压耗时。
+export function watchStreamIdle(onIdle: () => void, ms: number, original?: PreservedSse) {
+  if (!original) return setTimeout(onIdle, ms);
+  const deadline = original.readClock() + ms;
+  let timer = setTimeout(check, ms);
+  function check() {
+    const remaining = deadline - original!.readClock();
+    if (remaining > 0) timer = setTimeout(check, Math.ceil(remaining));
+    else onIdle();
+  }
+  return () => clearTimeout(timer);
 }

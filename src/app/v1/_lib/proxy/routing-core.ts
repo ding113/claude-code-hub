@@ -313,10 +313,11 @@ export async function handoffStream(
     headers.delete("content-length");
     // 计费分支读取明文。禁止转换的已编码 SSE 只能按原编码直发。
     const original = observations.headers[STREAM_CODING_HEADER];
-    const preferences = encodingPreferences(request?.headers.get("accept-encoding") ?? null);
+    const accept = request?.headers.get("accept-encoding") ?? null;
+    const preferences = encodingPreferences(accept);
     const preserved = original === "gzip" || original === "zstd";
     const coding = preserved
-      ? preferences[original] > 0
+      ? accept === null || preferences[original] > 0
         ? original
         : null
       : request && prepareClientEncoding(request, observed, headers, preferences.coding);

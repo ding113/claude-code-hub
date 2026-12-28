@@ -42,7 +42,7 @@ export function createEncoder(coding: ContentCoding, sse = false) {
   });
 }
 
-function isSse(headers: Headers) {
+export function isSse(headers: Headers) {
   return /^text\/event-stream\s*(?:;|$)/i.test(headers.get("content-type") ?? "");
 }
 
@@ -166,7 +166,10 @@ export function withResponseCompression(handle: (req: Request) => Response | Pro
       // 直到收到响应才知道媒体类型与 no-transform。Go 直发的编码已在交接时确定。
       if (
         requiresCoding &&
-        (target || !preferences.gzip || hasNoTransform(headers)) &&
+        (target ||
+          !preferences.gzip ||
+          hasNoTransform(headers) ||
+          !(isSse(headers) || isJsonResponseContentType(headers.get("content-type")))) &&
         response.body &&
         !headers.has(STREAM_CODING_HEADER) &&
         (!headers.has("content-encoding") ||

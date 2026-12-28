@@ -76,7 +76,7 @@ import {
 import { isDiscoveryProtocolErrorPayload } from "./discovery-validity";
 import { isClientAbortError, isTransportError } from "./errors";
 import { nodeStreamToWebStreamSafe } from "./node-stream-to-web";
-import { takeOriginal } from "./preserved-sse";
+import { type PreservedSse, takeOriginal, watchStreamIdle } from "./preserved-sse";
 import {
   abortReplayOwnership,
   createReplaySpoolIfOwner,
@@ -2773,8 +2773,14 @@ export class ProxyResponseHandler {
       snapshotSession.detailSnapshotResponseBeforeSource = response.clone();
     }
 
+    // 直发原始压缩字节时，回放也应基于相同的未改写事件。
+    const original = takeOriginal(response);
     let fixedResponse = response;
-    if (!forceCodexResponsesStream && !session.getEndpointPolicy().bypassResponseRectifier) {
+    if (
+      !original &&
+      !forceCodexResponsesStream &&
+      !session.getEndpointPolicy().bypassResponseRectifier
+    ) {
       try {
         // raw passthrough 端点跳过 ResponseFixer，也跳过其中的 Responses 输出归一化。
         fixedResponse = await ResponseFixer.process(session, response);
@@ -2793,7 +2799,7 @@ export class ProxyResponseHandler {
     }
 
     const contentType = fixedResponse.headers.get("content-type") || "";
-    const isSSE = contentType.includes("text/event-stream");
+    const isSSE = contentType.toLowerCase().includes("text/event-stream");
 
     if (!isSSE && !forceCodexResponsesStream) {
       return await ProxyResponseHandler.handleNonStream(session, fixedResponse);
@@ -2813,8 +2819,12 @@ export class ProxyResponseHandler {
       );
     }
 
-    const observed = await ProxyResponseHandler.handleStream(session, fixedResponse);
-    const original = takeOriginal(response);
+    const observed = await ProxyResponseHandler.handleStream(
+      session,
+      fixedResponse,
+      undefined,
+      original
+    );
     return original ? original.deliver(session.context.req.raw, observed) : observed;
   }
 
@@ -3871,7 +3881,8 @@ export class ProxyResponseHandler {
   private static async handleStream(
     session: ProxySession,
     response: Response,
-    gatewayStream?: IncomingMessage
+    gatewayStream?: IncomingMessage,
+    original?: PreservedSse
   ): Promise<Response> {
     const messageContext = session.messageContext;
     const provider = session.provider;
@@ -3898,6 +3909,7 @@ export class ProxyResponseHandler {
         ? provider.streamingIdleTimeoutMs
         : Number.POSITIVE_INFINITY;
 
+    const armIdleTimer = (onIdle: () => void) => watchStreamIdle(onIdle, idleTimeoutMs, original);
     let processedStream: ReadableStream<Uint8Array> = response.body;
     const interpretsStreamProtocol = session.getEndpointPolicy().kind !== "raw_passthrough";
     const nativeStreamProtocolFamily = interpretsStreamProtocol
@@ -4134,17 +4146,18 @@ export class ProxyResponseHandler {
           };
 
           // 静默期 Watchdog：透传也需要支持中途卡住（无新数据推送）
-          let idleTimeoutId: NodeJS.Timeout | null = null;
+          let idleTimeoutId: ReturnType<typeof watchStreamIdle> | null = null;
           const clearIdleTimer = () => {
             if (idleTimeoutId) {
-              clearTimeout(idleTimeoutId);
+              if (typeof idleTimeoutId === "function") idleTimeoutId();
+              else clearTimeout(idleTimeoutId);
               idleTimeoutId = null;
             }
           };
           const startIdleTimer = () => {
             if (idleTimeoutMs === Infinity || (gatewayStream && !isFirstChunk)) return;
             clearIdleTimer();
-            idleTimeoutId = setTimeout(() => {
+            idleTimeoutId = armIdleTimer(() => {
               abortReason = "STREAM_IDLE_TIMEOUT";
               logger.warn("[ResponseHandler] Gemini passthrough streaming idle timeout triggered", {
                 taskId,
@@ -4162,7 +4175,7 @@ export class ProxyResponseHandler {
               } catch {
                 // ignore
               }
-            }, idleTimeoutMs);
+            });
           };
 
           observePassthroughReadStart = () => {
@@ -4582,7 +4595,7 @@ export class ProxyResponseHandler {
     let releaseDowngradedReplay = () => {};
 
     // 提升 idleTimeoutId 到外部作用域，以便客户端断开时能清除
-    let idleTimeoutId: NodeJS.Timeout | null = null;
+    let idleTimeoutId: ReturnType<typeof watchStreamIdle> | null = null;
     let clientAbortDrainTimeoutId: NodeJS.Timeout | null = null;
     let clientAbortDrainStartedAt: number | null = null;
     const streamTextAccumulator = new BoundedStreamTextAccumulator();
@@ -4639,14 +4652,15 @@ export class ProxyResponseHandler {
     };
     const clearIdleTimer = () => {
       if (idleTimeoutId) {
-        clearTimeout(idleTimeoutId);
+        if (typeof idleTimeoutId === "function") idleTimeoutId();
+        else clearTimeout(idleTimeoutId);
         idleTimeoutId = null;
       }
     };
     const startIdleTimer = () => {
       if (idleTimeoutMs === Infinity || (gatewayStream && !isFirstChunk)) return;
       clearIdleTimer(); // 清除旧的
-      idleTimeoutId = setTimeout(() => {
+      idleTimeoutId = armIdleTimer(() => {
         logger.warn("ResponseHandler: Streaming idle timeout triggered", {
           taskId,
           providerId: provider.id,
@@ -4696,7 +4710,7 @@ export class ProxyResponseHandler {
 
         // 3. 终止后台读取任务
         abortController.abort(new Error("streaming_idle"));
-      }, idleTimeoutMs);
+      });
     };
     let cleanupClientAbortListener = () => {};
     let clientDetachHandled = false;

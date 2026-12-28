@@ -406,6 +406,10 @@ func TestStreamHandoff(t *testing.T) {
 				if !bytes.Equal(original.Bytes(), delivered.Bytes()) || string(client) != first+last || clientErr != nil {
 					t.Fatalf("禁止转换的 SSE 未保留原始字节：%v", clientErr)
 				}
+				if obsErr != nil || string(observed) != first+last || obs.Trailer.Get(auditTrailer) != "" {
+					t.Fatalf("禁止转换的 SSE 回放数据被改写：%v", obsErr)
+				}
+				return
 			} else if mode != "detached" && (string(client) != want || clientErr != nil) {
 				t.Fatalf("client got %d bytes, want %d, error %v", len(client), len(want), clientErr)
 			}

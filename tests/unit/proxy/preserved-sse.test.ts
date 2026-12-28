@@ -2,7 +2,12 @@
 import { PassThrough } from "node:stream";
 import { gzipSync, zstdCompressSync } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
-import { PreservedSse, takeOriginal, transferOriginal } from "@/app/v1/_lib/proxy/preserved-sse";
+import {
+  PreservedSse,
+  takeOriginal,
+  transferOriginal,
+  watchStreamIdle,
+} from "@/app/v1/_lib/proxy/preserved-sse";
 import {
   type ContentCoding,
   withResponseCompression,
@@ -80,5 +85,62 @@ describe("Node 禁止转换的压缩 SSE", () => {
     const { source, response } = incoming("gzip", 32);
     source.end(gzipSync("data: prefix\n\n"));
     await expect(response.text()).rejects.toThrow();
+    expect(() =>
+      takeOriginal(response)!.deliver(new Request("http://local/"), new Response("ok"))
+    ).toThrow();
+  });
+
+  it("明文已结束但客户端尚未读完时仍可取消", async () => {
+    const { source, response } = incoming("gzip");
+    source.end(gzipSync("data: complete\n\n"));
+    await response.text();
+    const observed = new Response("done");
+    const client = takeOriginal(response)!.deliver(new Request("http://local/"), observed);
+    await vi.waitFor(() => expect(observed.body?.locked).toBe(false));
+    await expect(client.body!.cancel()).resolves.toBeUndefined();
+  });
+
+  it("客户端读取分支中止时，继续为后台计费解码剩余帧", async () => {
+    const { source, response } = incoming("gzip");
+    const meter = response.text();
+    let disconnect!: () => void;
+    const observed = new Response(
+      new ReadableStream({
+        start(controller) {
+          disconnect = () => controller.error(new Error("disconnected"));
+        },
+      })
+    );
+    const client = takeOriginal(response)!.deliver(new Request("http://local/"), observed);
+    expect(client.headers.get("content-encoding")).toBe("gzip");
+    source.write(gzipSync("first"));
+    disconnect();
+    await expect(client.text()).rejects.toThrow("disconnected");
+    source.end(gzipSync("last"));
+    expect(await meter).toBe("firstlast");
+  });
+
+  it("从上游静默时间中扣除等待客户端读取的时间", async () => {
+    vi.useFakeTimers();
+    try {
+      const { source, response } = incoming("gzip");
+      const saved = takeOriginal(response)!;
+      const client = saved.deliver(new Request("http://local/"), response);
+      const idle = vi.fn();
+      watchStreamIdle(idle, 100, saved);
+      vi.advanceTimersByTime(30);
+      source.write(gzipSync("data: first\n\n"));
+      vi.advanceTimersByTime(150);
+      expect(idle).not.toHaveBeenCalled();
+      const reader = client.body!.getReader();
+      await reader.read();
+      vi.advanceTimersByTime(69);
+      expect(idle).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(idle).toHaveBeenCalledOnce();
+      await reader.cancel();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

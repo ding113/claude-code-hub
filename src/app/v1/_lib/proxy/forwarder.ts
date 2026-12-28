@@ -9994,7 +9994,14 @@ export class ProxyForwarder {
         : undefined;
     const bodyStream = bodyless
       ? null
-      : upstreamBody(rawBody, responseHeaders, providerId, providerName, capture);
+      : upstreamBody(
+          rawBody,
+          responseHeaders,
+          providerId,
+          providerName,
+          capture,
+          undiciRes.statusCode === 200 && !!session && isCodexResponsesStreamRequest(session)
+        );
 
     const response = new Response(bodyStream, {
       status: undiciRes.statusCode,

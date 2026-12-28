@@ -9,6 +9,7 @@ import {
   clearRepresentationHeaders,
   createEncoder,
   encodingPreferences,
+  isSse,
 } from "./response-compression";
 import { isJsonResponseContentType } from "./response-content-type";
 
@@ -90,7 +91,8 @@ export function upstreamBody(
   headers: Headers,
   providerId: number,
   providerName: string,
-  capture?: (coding: ContentCoding) => Transform
+  capture?: (coding: ContentCoding) => Transform,
+  codexStream = false
 ): ReadableStream<Uint8Array> {
   const coding = parseContentEncoding(headers.get("content-encoding")).join(",");
   if (coding !== "gzip" && coding !== "x-gzip" && coding !== "zstd") {
@@ -101,9 +103,9 @@ export function upstreamBody(
       ? zstdDecoder({ params: { [constants.ZSTD_d_windowLogMax]: 23 } })
       : createGunzip(
           // Codex 供应商的 SSE 可能缺少类型或使用 application/octet-stream。
-          isJsonResponseContentType(headers.get("content-type"))
-            ? {}
-            : { flush: constants.Z_SYNC_FLUSH, finishFlush: constants.Z_SYNC_FLUSH }
+          isSse(headers) || (codexStream && !isJsonResponseContentType(headers.get("content-type")))
+            ? { flush: constants.Z_SYNC_FLUSH, finishFlush: constants.Z_SYNC_FLUSH }
+            : {}
         );
 
   // 双向销毁并向 Web reader 传递错误，不能在 cancel 竞争时调用 end()（#1147）。

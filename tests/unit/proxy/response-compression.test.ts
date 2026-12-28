@@ -38,6 +38,8 @@ describe("下行压缩", () => {
       request("gzip, identity;q=0")
     );
     expect(delegated.status).toBe(200);
+    expect(delegated.headers.has("content-encoding")).toBe(false);
+    expect(await delegated.json()).toEqual({ text: "x".repeat(2048) });
   });
 
   it.each([
