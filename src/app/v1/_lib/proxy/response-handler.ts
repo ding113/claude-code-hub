@@ -2265,7 +2265,7 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
     effectiveStatusCode >= 200 &&
     effectiveStatusCode < 300 &&
     (streamEndedNormally || clientAbortCompleteSuccess);
-  if (isSuccessfulCompletion) session.confirmUploadFallback?.();
+  if (isSuccessfulCompletion) session.confirmUploadEncoding?.();
 
   const shouldClearSessionBindingOnFailure =
     !encodingRejected &&
@@ -2828,16 +2828,21 @@ export class ProxyResponseHandler {
       );
     }
 
+    // JSON 计量分支会立即克隆正文，必须在它建立回放和结算任务之前完成协商。
+    const encodingRejected = original?.rejects(session.context.req.raw);
     const observed =
       isSSE || forceCodexResponsesStream
         ? await ProxyResponseHandler.handleStream(session, fixedResponse, undefined, original)
-        : await ProxyResponseHandler.handleNonStream(session, fixedResponse);
-    return original ? original.deliver(session.context.req.raw, observed) : observed;
+        : await ProxyResponseHandler.handleNonStream(session, fixedResponse, encodingRejected);
+    return original
+      ? original.deliver(session.context.req.raw, observed, encodingRejected)
+      : observed;
   }
 
   private static async handleNonStream(
     session: ProxySession,
-    response: Response
+    response: Response,
+    encodingRejected = false
   ): Promise<Response> {
     const messageContext = session.messageContext;
     const provider = session.provider;
@@ -2851,6 +2856,10 @@ export class ProxyResponseHandler {
     }
 
     const createBufferedReplaySpool = (targetResponse: Response) => {
+      if (encodingRejected) {
+        void abortReplayOwnership(session, ENCODING_REJECTED);
+        return null;
+      }
       if (!messageContext) {
         void abortReplayOwnership(session, "non_stream_missing_message_context");
         return null;
@@ -2863,7 +2872,7 @@ export class ProxyResponseHandler {
     };
 
     const responseForLog = response.clone();
-    const statusCode = response.status;
+    const statusCode = encodingRejected ? 406 : response.status;
 
     let finalResponse = response;
     let finalResponseBodyForSnapshot: string | null = null;
@@ -2911,7 +2920,6 @@ export class ProxyResponseHandler {
         );
 
         const responseForStats = response.clone();
-        const statusCode = response.status;
         const replaySpool = createBufferedReplaySpool(response);
         let replayCompletionScheduled = false;
 
@@ -2925,7 +2933,7 @@ export class ProxyResponseHandler {
         const runStatsTask = async () => {
           try {
             const responseText = await readResponseTextWithTaskActivity(responseForStats, taskId);
-            session.confirmUploadFallback?.();
+            session.confirmUploadEncoding?.();
 
             const sessionWithCleanup = session as typeof session & {
               clearResponseTimeout?: () => void;
@@ -2948,9 +2956,9 @@ export class ProxyResponseHandler {
             }
 
             // 非200状态码处理：解析错误响应并计入熔断器
-            let errorMessageForFinalize: string | undefined;
+            let errorMessageForFinalize = encodingRejected ? ENCODING_REJECTED : undefined;
             let commitProviderFailure: (() => Promise<void>) | undefined;
-            if (statusCode >= 400) {
+            if (!encodingRejected && statusCode >= 400) {
               const detected = detectUpstreamErrorFromSseOrJsonText(responseText);
               errorMessageForFinalize = detected.isError ? detected.code : `HTTP ${statusCode}`;
               const isResourceNotFound = statusCode === 404;
@@ -3383,7 +3391,7 @@ export class ProxyResponseHandler {
 
         // ⭐ 非流式：读取完整响应体（会等待所有数据下载完成）
         const responseText = await readResponseTextWithTaskActivity(responseForLog, taskId);
-        if (!responseTransformFailed) session.confirmUploadFallback?.();
+        if (!responseTransformFailed) session.confirmUploadEncoding?.();
         const clientVisibleResponseText = finalResponseBodyForSnapshot ?? responseText;
 
         // ⭐ 响应体读取完成：清除响应超时定时器
@@ -3618,8 +3626,8 @@ export class ProxyResponseHandler {
         }
 
         // 非200状态码处理：先构造审计链，durable details 后再更新熔断器。
-        let terminalErrorMessage: string | undefined;
-        if (statusCode >= 400) {
+        let terminalErrorMessage = encodingRejected ? ENCODING_REJECTED : undefined;
+        if (!encodingRejected && statusCode >= 400) {
           const detected = detectUpstreamErrorFromSseOrJsonText(responseText);
           const errorMessageForDb = detected.isError ? detected.code : `HTTP ${statusCode}`;
           terminalErrorMessage = errorMessageForDb;

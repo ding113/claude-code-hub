@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveEndpointPolicy } from "@/app/v1/_lib/proxy/endpoint-policy";
+import { PreservedResponse } from "@/app/v1/_lib/proxy/preserved-response";
+import * as replaySpool from "@/app/v1/_lib/proxy/replay/replay-spool";
 import {
   acquireDetachedStreamLease,
   getDetachedStreamBudgetSnapshot,
@@ -2516,6 +2518,39 @@ describe("ProxyResponseHandler stream client abort finalization", () => {
       );
     }
   );
+
+  it("拒收原始 JSON 编码时按 406 结算，不保存回放或触发供应商熔断", async () => {
+    const session = createSession(new AbortController().signal);
+    const raw = { headers: new Headers({ "accept-encoding": "gzip" }) };
+    Object.assign(session.context, { req: { raw } });
+    const decoded = Response.json({ usage: { input_tokens: 463, output_tokens: 11 } });
+    new PreservedResponse("br", new Headers({ "cache-control": "no-transform" }), 65536).bind(
+      decoded
+    );
+    const create = vi.spyOn(replaySpool, "createReplaySpoolIfOwner");
+    const abort = vi.spyOn(replaySpool, "abortReplayOwnership");
+    try {
+      const result = await ProxyResponseHandler.dispatch(session, decoded);
+      expect(result.status).toBe(406);
+      await drainAsyncTasks();
+      expect(create).not.toHaveBeenCalled();
+      expect(abort).toHaveBeenCalledWith(session, "NOT_ACCEPTABLE_ENCODING");
+      expect(updateMessageRequestDetailsDurably).toHaveBeenCalledWith(
+        123,
+        expect.objectContaining({
+          statusCode: 406,
+          errorMessage: "NOT_ACCEPTABLE_ENCODING",
+          inputTokens: 463,
+          outputTokens: 11,
+        }),
+        expect.objectContaining({ onCommitted: expect.any(Function) })
+      );
+      expect(recordFailure).not.toHaveBeenCalled();
+    } finally {
+      create.mockRestore();
+      abort.mockRestore();
+    }
+  });
 
   it("拒收编码的流按 406 结算，保留已读用量和会话绑定", async () => {
     const session = createSession(new AbortController().signal);

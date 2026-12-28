@@ -77,6 +77,7 @@ export class PreservedResponse {
       else this.controller.enqueue(chunk);
       if (this.reader && (this.prefix.length || (this.controller.desiredSize ?? 0) <= 0)) {
         this.pausedAt = performance.now();
+        this.timeout?.pauseResponseTimeout?.();
         this.pending = () => done(null, chunk);
         if (!this.prefix.length) this.watchClient();
       } else {
@@ -88,7 +89,11 @@ export class PreservedResponse {
   constructor(
     private readonly coding: ContentCoding,
     private readonly originalHeaders: Headers,
-    private readonly limit: number
+    private readonly limit: number,
+    private readonly timeout?: {
+      pauseResponseTimeout?: () => void;
+      resumeResponseTimeout?: () => void;
+    }
   ) {
     if (this.lease) attachRequestMemory(this.lease);
     this.tap.once("error", (err) => this.detach(err));
@@ -134,6 +139,7 @@ export class PreservedResponse {
     if (this.pausedAt !== undefined) {
       this.pausedMs += performance.now() - this.pausedAt;
       this.pausedAt = undefined;
+      this.timeout?.resumeResponseTimeout?.();
     }
     resume?.();
   }
@@ -149,9 +155,13 @@ export class PreservedResponse {
     return (this.pausedAt ?? performance.now()) - this.pausedMs;
   }
 
-  deliver(request: Request, observed: Response): Response {
+  rejects(request: Request): boolean {
     const accept = request.headers.get("accept-encoding");
-    if (this.failure || (accept !== null && !encodingPreferences(accept)[this.coding])) {
+    return accept !== null && !encodingPreferences(accept)[this.coding];
+  }
+
+  deliver(request: Request, observed: Response, rejected = this.rejects(request)): Response {
+    if (this.failure || rejected) {
       // wire 可能已因额度不足进入错误态，不能依赖其 cancel 回调释放计费分支。
       void observed.body?.cancel(this.failure ?? ENCODING_REJECTED).catch(() => {});
       void this.wire.cancel().catch(() => {});

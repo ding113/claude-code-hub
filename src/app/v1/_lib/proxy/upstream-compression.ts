@@ -22,7 +22,8 @@ export interface UploadPlan {
   providerId?: number;
   mode: "probe" | "negotiate" | "identity";
   coding: ContentCoding | null;
-  confirmFallback?: () => void;
+  preferred?: ContentCoding;
+  confirmEncoding?: () => void;
 }
 
 // 按资源记忆上游声明或成功回退的格式。进程内按访问过期，不定时扫描或续期。
@@ -106,11 +107,12 @@ export function planUpload(
   const configured = typeof value === "string" ? value.trim().toLowerCase() : "";
   if (configured === "identity") return { mode: "identity", coding: null };
   const mode = probe ? "probe" : "negotiate";
-  const initial = isContentCoding(configured) ? configured : probe ? "zstd" : null;
+  const preferred = isContentCoding(configured) ? configured : undefined;
+  const initial = preferred ?? (probe ? "zstd" : null);
   if (providerId === null) return { mode, coding: initial };
   const key = `${providerId}:${mode}:${initial ?? ""}:${url}`;
   const cached = uploadSupport.get(key);
-  return { key, providerId, mode, coding: cached === undefined ? initial : cached };
+  return { key, providerId, mode, preferred, coding: cached === undefined ? initial : cached };
 }
 
 function isEncodingError(text: unknown) {
@@ -130,7 +132,17 @@ function isEncodingError(text: unknown) {
 // 只检查诊断字段。错误响应可能原样包含模型名、用户输入或无关参数。
 function hasEncodingError(error: unknown): boolean {
   if (!error || typeof error !== "object") return isEncodingError(error);
-  const { message, type, code, detail } = error as Record<string, unknown>;
+  const { message, type, code, detail, loc } = error as Record<string, unknown>;
+  // FastAPI 的 json_invalid 也用于字段校验。只有整个请求体或解析偏移量能指向正文解码失败。
+  if (
+    loc !== undefined &&
+    !(
+      Array.isArray(loc) &&
+      loc[0] === "body" &&
+      (loc.length === 1 || (loc.length === 2 && Number.isSafeInteger(loc[1]) && loc[1] >= 0))
+    )
+  )
+    return false;
   return [message, type, code, detail].some(isEncodingError);
 }
 
@@ -157,14 +169,14 @@ async function rejectedUpload(response: Response) {
 const UPLOAD_FALLBACKS = ["gzip", "br"] as const;
 
 // 只保留缓存所需的小字段，不能让长流持有请求体或重试响应。
-function fallbackConfirmation(
+function encodingConfirmation(
   key: string,
   providerId: number | undefined,
   coding: ContentCoding | null
 ) {
   return () => {
     uploadSupport.set(key, coding);
-    logger.info("ProxyForwarder: remembered upload fallback", {
+    logger.info("ProxyForwarder: remembered upstream upload encoding", {
       providerId,
       coding: coding ?? "identity",
     });
@@ -187,8 +199,9 @@ export async function sendWithUploadFallback(
       const hint = response.headers.get("accept-encoding");
       if (hint !== null) {
         const choices = encodingPreferences(hint);
-        if (choices.coding !== coding && (choices.coding || choices.identity)) {
-          uploadSupport.set(plan.key, choices.coding);
+        const next = plan.preferred && choices[plan.preferred] ? plan.preferred : choices.coding;
+        if (next !== coding && (next || choices.identity)) {
+          plan.confirmEncoding = encodingConfirmation(plan.key, plan.providerId, next);
         }
       }
     }
@@ -228,7 +241,7 @@ export async function sendWithUploadFallback(
   }
   if (response.ok && plan.key) {
     // HTTP 200 仍可能是错误 JSON、损坏的压缩帧或未完成的 SSE。
-    plan.confirmFallback = fallbackConfirmation(plan.key, plan.providerId, coding);
+    plan.confirmEncoding = encodingConfirmation(plan.key, plan.providerId, coding);
   }
   return response;
 }

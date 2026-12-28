@@ -4970,7 +4970,7 @@ export class ProxyForwarder {
       cleanupCombinedSignal();
     };
 
-    session.confirmUploadFallback = uploadPlan?.confirmFallback;
+    session.confirmUploadEncoding = uploadPlan?.confirmEncoding;
     return response;
   }
 
@@ -9236,7 +9236,7 @@ export class ProxyForwarder {
     );
     target.requestUrl = new URL(source.requestUrl.toString());
     target.forwardedRequestBody = source.forwardedRequestBody;
-    target.confirmUploadFallback = source.confirmUploadFallback;
+    target.confirmUploadEncoding = source.confirmUploadEncoding;
     target.codexAttempt = source.codexAttempt;
     target.setCacheTtlResolved(source.getCacheTtlResolved());
     target.setContext1mApplied(source.getContext1mApplied());
@@ -9945,7 +9945,10 @@ export class ProxyForwarder {
     // 串行、同协议的 SSE 和 JSON 可以原样直发。格式转换、并发候选和 WebSocket 有各自的输出协议。
     let original: PreservedResponse | undefined;
     const capture =
-      undiciRes.statusCode === 200 &&
+      undiciRes.statusCode >= 200 &&
+      undiciRes.statusCode < 300 &&
+      undiciRes.statusCode !== 206 &&
+      !responseHeaders.has("content-range") &&
       !bodyless &&
       needsOriginalStream(responseHeaders) &&
       !deferDetailSnapshotPersistence &&
@@ -9954,10 +9957,22 @@ export class ProxyForwarder {
       mapProviderTypeToFamily(session.provider.providerType) ===
         mapClientFormatToProtocolFamily(session.originalFormat)
         ? (coding: ContentCoding) => {
+            let limit = resolveStreamGateCaps().prebufferByteCap;
+            const json = isJsonResponseContentType(responseHeaders.get("content-type"));
+            if (json) {
+              // JSON 回放可在交付前读取整个正文。额外容纳解码器预读和每 KiB 一个块的记账开销。
+              const inspected =
+                session.replayState?.role === "owner"
+                  ? getEnvConfig().REPLAY_MAX_PAYLOAD_BYTES
+                  : NON_STREAM_BODY_INSPECTION_MAX_BYTES;
+              limit = Math.max(limit, inspected + 256 * 1024 + Math.ceil(inspected / 1024) * 64);
+            }
+            // 非流式响应在读完计量副本前仍有总超时，客户端停读时暂停这段计时。
             original = new PreservedResponse(
               coding,
               new Headers(responseHeaders),
-              resolveStreamGateCaps().prebufferByteCap
+              limit,
+              json ? (session as ProxySessionWithAttemptRuntime) : undefined
             );
             return original.tap;
           }

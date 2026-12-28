@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { createServer } from "node:http";
+import { randomBytes } from "node:crypto";
 import { Readable } from "node:stream";
 import { text } from "node:stream/consumers";
 import {
@@ -20,6 +21,7 @@ import {
   withResponseCompression,
 } from "@/app/v1/_lib/proxy/response-compression";
 import type { ProxySession } from "@/app/v1/_lib/proxy/session";
+import * as streamGate from "@/app/v1/_lib/proxy/stream-gate/stream-content-gate";
 import { ProxyResponseHandler } from "@/app/v1/_lib/proxy/response-handler";
 import {
   observeStreamEncoding,
@@ -155,71 +157,81 @@ describe("上游请求和响应独立协商", () => {
     }
   );
 
-  it("只接受 br 的客户端收到禁止转换的原始 JSON，内部仍能读取明文", async () => {
-    const wire = brotliCompressSync(json);
-    const server = createServer((req, res) => {
-      req.resume();
-      res
-        .writeHead(200, {
-          "content-type": "application/json",
-          "content-encoding": "br",
-          "cache-control": "no-transform",
-        })
-        .end(wire);
-    });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const handler = vi
-      .spyOn(
-        ProxyResponseHandler as unknown as {
-          handleNonStream(session: ProxySession, response: Response): Promise<Response>;
-        },
-        "handleNonStream"
-      )
-      .mockImplementation(async (_, response) => {
-        expect(await response.clone().text()).toBe(json);
-        return response;
+  it.each([200, 201, 202])(
+    "只接受 br 的客户端收到禁止转换的原始 JSON（%i），内部仍能读取明文",
+    async (status) => {
+      const payload = JSON.stringify({ input: randomBytes(4096).toString("base64") });
+      const wire = brotliCompressSync(payload);
+      const server = createServer((req, res) => {
+        req.resume();
+        res
+          .writeHead(status, {
+            "content-type": "application/json",
+            "content-encoding": "br",
+            "cache-control": "no-transform",
+          })
+          .end(wire);
       });
-    try {
-      const { port } = server.address() as import("node:net").AddressInfo;
-      const url = `http://127.0.0.1:${port}/v1/responses`;
-      const request = new Request(url, {
-        method: "POST",
-        headers: { "accept-encoding": "br, identity;q=0" },
-      });
-      const session = {
-        provider: { providerType: "codex" },
-        originalFormat: "response",
-        headers: request.headers,
-        context: { req: { raw: request } },
-        request: { message: { stream: false } },
-        shouldPersistSessionDebugArtifacts: () => false,
-      } as unknown as ProxySession;
-      const route = withResponseCompression(async () => {
-        const response = await forward(
-          url,
-          {
-            method: "POST",
-            body: "{}",
-            headers: request.headers,
-            uploadPlan: planUpload(4, url),
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      // 回放校验会在交付前读取完整 JSON，正文可以大于流式首包限制。
+      const caps = vi
+        .spyOn(streamGate, "resolveStreamGateCaps")
+        .mockReturnValue({ prebufferByteCap: 1024, prebufferEventCap: 64 });
+      const handler = vi
+        .spyOn(
+          ProxyResponseHandler as unknown as {
+            handleNonStream(session: ProxySession, response: Response): Promise<Response>;
           },
-          4,
-          "test",
-          session
-        );
-        return ProxyResponseHandler.dispatch(session, response);
-      });
-      const target = { req: { headers: {} }, setHeader: vi.fn() };
-      const result: Response = await withEncodingTarget(target, () => route(request));
-      expect(result.status).toBe(200);
-      expect(result.headers.get("content-encoding")).toBe("br");
-      expect(Buffer.from(await result.bytes())).toEqual(wire);
-    } finally {
-      handler.mockRestore();
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+          "handleNonStream"
+        )
+        .mockImplementation(async (_, response) => {
+          expect(await response.clone().text()).toBe(payload);
+          return response;
+        });
+      try {
+        const { port } = server.address() as import("node:net").AddressInfo;
+        const url = `http://127.0.0.1:${port}/v1/responses`;
+        const request = new Request(url, {
+          method: "POST",
+          headers: { "accept-encoding": "br, identity;q=0" },
+        });
+        const session = {
+          provider: { providerType: "codex" },
+          originalFormat: "response",
+          headers: request.headers,
+          context: { req: { raw: request } },
+          request: { message: { stream: true } },
+          replayState: { role: "owner" },
+          shouldPersistSessionDebugArtifacts: () => false,
+        } as unknown as ProxySession;
+        const route = withResponseCompression(async () => {
+          const response = await forward(
+            url,
+            {
+              method: "POST",
+              body: "{}",
+              headers: request.headers,
+              uploadPlan: planUpload(4, url),
+            },
+            4,
+            "test",
+            session
+          );
+          return ProxyResponseHandler.dispatch(session, response);
+        });
+        const target = { req: { headers: {} }, setHeader: vi.fn() };
+        const result: Response = await withEncodingTarget(target, () => route(request));
+        expect(result.status).toBe(status);
+        expect(result.headers.get("content-encoding")).toBe("br");
+        expect(Buffer.from(await result.bytes())).toEqual(wire);
+      } finally {
+        caps.mockRestore();
+        handler.mockRestore();
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
     }
-  });
+  );
 
   it("上游忽略权重时在后续请求优先使用 zstd，失去支持后恢复 gzip，不重放 POST", async () => {
     const seen: string[] = [];
@@ -313,11 +325,14 @@ describe("上游请求和响应独立协商", () => {
     vi.useFakeTimers();
     const path = "/negotiate";
     const plan = () => planUpload(1, path);
-    expect(plan().coding).toBeNull();
+    const initial = plan();
+    expect(initial.coding).toBeNull();
     await sendWithUploadFallback(
-      plan(),
+      initial,
       async () => new Response(null, { headers: { "accept-encoding": "gzip, br, zstd" } })
     );
+    expect(plan().coding).toBeNull();
+    initial.confirmEncoding!();
     expect(plan().coding).toBe("zstd");
     expect(planUpload(2, path).coding).toBeNull();
     expect(planUpload(1, `${path}?other`).coding).toBeNull();
@@ -330,7 +345,7 @@ describe("上游请求和响应独立协商", () => {
     await sendWithUploadFallback(retry, send);
     expect(send.mock.calls).toEqual([["zstd"], ["gzip"]]);
     expect(plan().coding).toBe("zstd");
-    retry.confirmFallback!();
+    retry.confirmEncoding!();
     expect(plan().coding).toBe("gzip");
     expect(probeUpload(1, path).coding).toBe("zstd");
     expect(planUpload(null, path).coding).toBeNull();
@@ -351,6 +366,23 @@ describe("上游请求和响应独立协商", () => {
     );
     await sendWithUploadFallback(plan, reject);
     expect(reject).toHaveBeenCalledOnce();
+  });
+
+  it("标准协商保留被上游接受的静态首选编码，明确排除时才改用其他编码", async () => {
+    const plan = () => planUpload(1, "/prefer-gzip", { "Content-Encoding": "gzip" });
+    for (const [hint, expected] of [
+      ["zstd, gzip", "gzip"],
+      ["zstd, gzip;q=0", "zstd"],
+      ["zstd, gzip", "gzip"],
+    ]) {
+      const upload = plan();
+      await sendWithUploadFallback(
+        upload,
+        async () => new Response("ok", { headers: { "accept-encoding": hint } })
+      );
+      upload.confirmEncoding?.();
+      expect(plan().coding).toBe(expected);
+    }
   });
 
   it("标准协商仅在明确拒绝明文时重试一次，管理员指定 identity 时不重试", async () => {
@@ -381,7 +413,7 @@ describe("上游请求和响应独立协商", () => {
     });
     expect(seen).toEqual(["zstd", "gzip"]);
     expect(probeUpload(1, "/test").coding).toBe("zstd");
-    plan.confirmFallback!();
+    plan.confirmEncoding!();
     expect(planUpload(1, "/test").coding).toBeNull();
     expect(probeUpload(1, "/test?x=1").coding).toBe("zstd");
     expect(probeUpload(2, "/test").coding).toBe("zstd");
@@ -404,7 +436,7 @@ describe("上游请求和响应独立协商", () => {
     });
     expect(await response.text()).toBe("ok");
     expect(seen).toEqual(["zstd", "gzip", "br", null]);
-    plan.confirmFallback!();
+    plan.confirmEncoding!();
     expect(probeUpload(1, "/plain").coding).toBeNull();
     const requireCompression = vi.fn(async (coding: string | null) =>
       coding
@@ -413,7 +445,7 @@ describe("上游请求和响应独立协商", () => {
     );
     const plain = probeUpload(1, "/plain");
     await sendWithUploadFallback(plain, requireCompression);
-    plain.confirmFallback!();
+    plain.confirmEncoding!();
     expect(requireCompression.mock.calls).toEqual([[null], ["zstd"]]);
     expect(probeUpload(1, "/plain").coding).toBe("zstd");
   });
@@ -422,6 +454,8 @@ describe("上游请求和响应独立协商", () => {
     [400, "invalid model"],
     [400, '{"error":{"message":"Unknown model","model":"invalid_json"}}'],
     [422, '{"detail":[{"type":"string_type","input":"invalid_json"}]}'],
+    [422, '{"detail":[{"type":"json_invalid","loc":["body","tool_config"]}]}'],
+    [422, '{"detail":[{"type":"json_invalid","loc":["body",0,"args"]}]}'],
     [422, "invalid field length"],
     [429, "rate limited"],
     [502, "upstream unavailable"],
@@ -537,7 +571,7 @@ describe("上游请求和响应独立协商", () => {
         expect(response.headers.has("content-length")).toBe(false);
         expect(response.headers.has("etag")).toBe(false);
         expect(await response.json()).toEqual({ n });
-        uploadPlan.confirmFallback?.();
+        uploadPlan.confirmEncoding?.();
       }
       expect(seen.map((request) => request.coding)).toEqual([
         "zstd",
@@ -589,7 +623,7 @@ describe("上游请求和响应独立协商", () => {
     );
     const upload = probeUpload(1, "/length");
     await sendWithUploadFallback(upload, send);
-    upload.confirmFallback!();
+    upload.confirmEncoding!();
     expect(send.mock.calls).toEqual([["zstd"], [null]]);
     expect(probeUpload(1, "/length").coding).toBeNull();
     const preferred = (value: string) =>

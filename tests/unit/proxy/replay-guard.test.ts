@@ -466,6 +466,27 @@ describe("ProxyReplayGuard：completed 全量重放", () => {
     }
   });
 
+  it("已解码 JSON 回放按本次请求协商，不复用原始压缩帧的校验信息", async () => {
+    const identity = expectedIdentity();
+    storeControl.getMeta.mockResolvedValueOnce(
+      makeMeta(identity, {
+        status: "completed",
+        statusCode: 200,
+        delivery: "buffered",
+        headers: {
+          "content-type": "application/json",
+          "cache-control": "no-transform, private",
+          etag: '"original"',
+        },
+      })
+    );
+    storeControl.readChunks.mockResolvedValueOnce(['{"ok":true}']);
+    const response = await ProxyReplayGuard.ensure(makeSession());
+    expect(response?.headers.get("cache-control")).toBe("private, no-store");
+    expect(response?.headers.has("etag")).toBe(false);
+    expect(await response?.json()).toEqual({ ok: true });
+  });
+
   it("completed JSON 恢复语义 headers 和原始 body，不注入 SSE headers", async () => {
     const identity = expectedIdentity();
     storeControl.getMeta.mockResolvedValueOnce(

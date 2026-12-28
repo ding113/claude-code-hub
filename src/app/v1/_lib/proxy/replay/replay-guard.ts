@@ -5,6 +5,8 @@ import { getEnvConfig } from "@/lib/config/env.schema";
 import { logger } from "@/lib/logger";
 import { getProxyRuntimeSettings } from "@/lib/system-settings/proxy-runtime";
 import { materializeReplayAuditFromSource } from "@/repository/message";
+import { clearRepresentationHeaders, hasNoTransform } from "../response-compression";
+import { isJsonResponseContentType } from "../response-content-type";
 import { bodyReference, routingResult } from "../routing-core";
 import type { ProxySession } from "../session";
 import { restoreReplayResponseHeaders } from "./replay-headers";
@@ -630,6 +632,10 @@ export class ProxyReplayGuard {
     }
     if (mode === "live" || contentType.includes("text/event-stream")) {
       headers.set("cache-control", "no-cache");
+    } else if (isJsonResponseContentType(contentType) && hasNoTransform(headers)) {
+      // 回放从已解码文本生成新响应。原始压缩帧及其校验信息未入库，按本次请求重新协商。
+      clearRepresentationHeaders(headers);
+      headers.set("cache-control", "private, no-store");
     }
     headers.set("x-cch-replay", mode);
     return headers;

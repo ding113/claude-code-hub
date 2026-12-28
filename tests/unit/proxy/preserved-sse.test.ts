@@ -15,15 +15,19 @@ import {
 import { upstreamBody } from "@/app/v1/_lib/proxy/upstream-compression";
 import { withEncodingTarget } from "../../../server-lib/response-encoding";
 
-function incoming(coding: ContentCoding, limit = 65536) {
+function incoming(
+  coding: ContentCoding,
+  limit = 65536,
+  timeout?: ConstructorParameters<typeof PreservedResponse>[3]
+) {
   const source = new PassThrough();
   const headers = new Headers({
-    "content-type": "text/event-stream",
+    "content-type": timeout ? "application/json" : "text/event-stream",
     "cache-control": "no-transform",
     "content-encoding": coding,
     etag: '"abc"',
   });
-  const saved = new PreservedResponse(coding, new Headers(headers), limit);
+  const saved = new PreservedResponse(coding, new Headers(headers), limit, timeout);
   const plain = upstreamBody(source, headers, 1, "test", () => saved.tap);
   const response = new Response(plain, { headers });
   saved.bind(response);
@@ -118,6 +122,22 @@ describe("Node 禁止转换的压缩 SSE", () => {
     await expect(client.text()).rejects.toThrow("disconnected");
     source.end(gzipSync("last"));
     expect(await meter).toBe("firstlast");
+  });
+
+  it("原始 JSON 停读时暂停上游总超时，恢复读取或取消时归还计时权", async () => {
+    const timeout = { pauseResponseTimeout: vi.fn(), resumeResponseTimeout: vi.fn() };
+    const { source, response } = incoming("gzip", 65536, timeout);
+    const client = takeOriginal(response)!.deliver(new Request("http://local/"), response);
+    source.write(gzipSync('{"value":'));
+    expect(timeout.pauseResponseTimeout).toHaveBeenCalledOnce();
+    expect(timeout.resumeResponseTimeout).not.toHaveBeenCalled();
+    const reader = client.body!.getReader();
+    await reader.read();
+    expect(timeout.resumeResponseTimeout).toHaveBeenCalledOnce();
+    source.end(gzipSync("1}"));
+    expect(timeout.pauseResponseTimeout).toHaveBeenCalledTimes(2);
+    await reader.cancel();
+    expect(timeout.resumeResponseTimeout).toHaveBeenCalledTimes(2);
   });
 
   it("从上游静默时间中扣除等待客户端读取的时间", async () => {

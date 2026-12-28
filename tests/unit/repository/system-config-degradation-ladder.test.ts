@@ -159,6 +159,42 @@ function createResolvingSelectQuery(rows: unknown[]) {
 }
 
 describe("SystemSettings：列降级阶梯的尝试序列锁定", () => {
+  test.each([true, false])("旧库只缺其他列时压缩探测仍可读取并保存为 %s", async (next) => {
+    vi.resetModules();
+    const row = {
+      id: 1,
+      enableCompressionProbe: !next,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const select = vi.fn((selection: Record<string, unknown>) => {
+      if ("enableMemoryAdmission" in selection)
+        return createRejectingSelectQuery({ code: "42703" });
+      expect(selection).toHaveProperty("enableCompressionProbe");
+      return createResolvingSelectQuery([row]);
+    });
+    const update = vi.fn(() => ({
+      set: (updates: Record<string, unknown>) => ({
+        where: () => ({
+          returning: async (selection: Record<string, unknown>) => {
+            if ("enableMemoryAdmission" in selection) throw { code: "42703" };
+            expect(selection).toHaveProperty("enableCompressionProbe");
+            expect(updates.enableCompressionProbe).toBe(next);
+            return [{ ...row, ...updates }];
+          },
+        }),
+      }),
+    }));
+    vi.doMock("@/drizzle/db", () => ({
+      db: { select, update, execute: vi.fn(async () => [{ "?column?": 1 }]) },
+    }));
+    const { getSystemSettings, updateSystemSettings } = await import("@/repository/system-config");
+    expect((await getSystemSettings()).enableCompressionProbe).toBe(!next);
+    expect(
+      (await updateSystemSettings({ enableCompressionProbe: next })).enableCompressionProbe
+    ).toBe(next);
+  });
+
   test("getSystemSettings 全部列缺失时按既定顺序尝试全部字段集", async () => {
     vi.resetModules();
 

@@ -120,6 +120,12 @@ vi.mock("@/lib/config", async (importOriginal) => {
       discoverySlaMs: 100,
       enableBillingHeaderRectifier: false,
       enableClaudeMetadataUserIdInjection: false,
+      enableCompressionProbe: false,
+      // 仅在转发准备阶段读取传输设置时触发，路由阶段仍可正常读取其他设置。
+      get enableHttp2() {
+        if (state.http2Error) throw state.http2Error;
+        return true;
+      },
       enableThinkingBudgetRectifier: false,
       enableThinkingSignatureRectifier: false,
       maxDiscoveryRounds: 1,
@@ -127,10 +133,6 @@ vi.mock("@/lib/config", async (importOriginal) => {
       stickySlaMs: 100,
       stickyTimeoutCooldownMs: 300_000,
     }),
-    isHttp2Enabled: async () => {
-      if (state.http2Error) throw state.http2Error;
-      return true;
-    },
   };
 });
 vi.mock("@/lib/config/system-settings-cache", () => ({
