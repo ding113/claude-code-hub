@@ -1,6 +1,7 @@
 import { Transform } from "node:stream";
 import { getMemoryGovernor, LocalCapacityError } from "@/lib/memory/governor";
 import { attachRequestMemory } from "@/lib/memory/request-lifetime";
+import { PENDING_CHUNK_DEADLINE_MS } from "./demand-driven-response-pump";
 import {
   type ContentCoding,
   encodingPreferences,
@@ -33,6 +34,7 @@ export class PreservedSse {
   private lease = getMemoryGovernor().tryLease(0, "gate");
   private buffered = 0;
   private pending?: () => void;
+  private clientDeadline?: NodeJS.Timeout;
   private reader?: ReadableStreamDefaultReader<Uint8Array>;
   private canceled = false;
   private finished = false;
@@ -71,6 +73,7 @@ export class PreservedSse {
       if (this.reader && (this.controller.desiredSize ?? 0) <= 0) {
         this.pausedAt = performance.now();
         this.pending = () => done(null, chunk);
+        this.watchClient();
       } else {
         done(null, chunk);
       }
@@ -90,7 +93,26 @@ export class PreservedSse {
     originals.set(response, this);
   }
 
+  // 与普通响应共用停读期限。仅在有等待消费的字节时计时。
+  private watchClient() {
+    if (this.clientDeadline) return;
+    const before = this.controller.desiredSize;
+    this.clientDeadline = setTimeout(() => {
+      this.clientDeadline = undefined;
+      const after = this.controller.desiredSize;
+      if (after !== null && before !== null && after > before) return this.watchClient();
+      const error = new DOMException("Client stopped reading the encoded response", "AbortError");
+      this.detach(error);
+      if (!this.finished) void this.reader?.cancel(error).catch(() => {});
+    }, PENDING_CHUNK_DEADLINE_MS);
+    this.clientDeadline.unref();
+  }
+
   private release() {
+    if (this.clientDeadline) {
+      clearTimeout(this.clientDeadline);
+      this.clientDeadline = undefined;
+    }
     this.lease?.release();
     this.lease = null;
     const resume = this.pending;
@@ -115,8 +137,9 @@ export class PreservedSse {
 
   deliver(request: Request, observed: Response): Response {
     const accept = request.headers.get("accept-encoding");
-    this.reader = observed.body!.getReader();
     if (this.failure || (accept !== null && !encodingPreferences(accept)[this.coding])) {
+      // wire 可能已因额度不足进入错误态，不能依赖其 cancel 回调释放计费分支。
+      void observed.body?.cancel(this.failure).catch(() => {});
       void this.wire.cancel().catch(() => {});
       if (this.failure) throw this.failure;
       return notAcceptableEncoding();
@@ -129,6 +152,8 @@ export class PreservedSse {
       if (value !== null) headers.set(name, value);
     }
     varyOnAcceptEncoding(headers);
+    this.reader = observed.body!.getReader();
+    if ((this.controller.desiredSize ?? 1) <= 0) this.watchClient();
     void this.drain(this.reader);
     return new Response(this.wire, { status: observed.status, headers });
   }

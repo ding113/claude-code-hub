@@ -117,7 +117,8 @@ export function prepareClientEncoding(
     request.headers.has("range") ||
     response.status === 206 ||
     headers.has("content-range") ||
-    headers.has("content-encoding") ||
+    (headers.has("content-encoding") &&
+      headers.get("content-encoding")?.toLowerCase() !== "identity") ||
     hasNoTransform(headers) ||
     hasNoTransform(request.headers) ||
     !(isSse(headers) || isJsonResponseContentType(headers.get("content-type")))

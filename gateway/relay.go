@@ -38,6 +38,7 @@ type streamRelay struct {
 	coding  string // 仅 attach 写入，通过 ready 同步给直发协程。
 	level   int
 	done    chan struct{}
+	encoded http.Header // 只属于原始压缩字节的校验头。
 }
 type readResult struct {
 	data []byte
@@ -188,6 +189,9 @@ func (rs *relays) attach(resp *http.Response) error {
 	resp.Header.Del("Content-Encoding")
 	if relay.coding != "" {
 		resp.Header.Set("Content-Encoding", coding)
+		for name, values := range relay.encoded {
+			resp.Header[name] = values
+		}
 	}
 	return nil
 }
@@ -207,6 +211,18 @@ func (g *gateway) serveStream(ctx context.Context, cancel context.CancelFunc, w 
 	// cancels /forward before commitment and starts metering afterwards.
 	id := rand.Text()
 	relay := &streamRelay{owner: options.Owner, control: owner, next: make(chan chan readResult), ready: make(chan *io.PipeWriter), done: make(chan struct{})}
+	// 控制连接和回放使用解压后的正文，不能沿用压缩实体的摘要和 ETag。
+	if coding != "" {
+		if w.Header().Get(streamCodingHeader) != "" {
+			relay.encoded = make(http.Header)
+		}
+		for _, name := range []string{"Content-MD5", "Content-Digest", "Repr-Digest", "Digest", "ETag"} {
+			if values := w.Header().Values(name); relay.encoded != nil && len(values) > 0 {
+				relay.encoded[http.CanonicalHeaderKey(name)] = values
+			}
+			w.Header().Del(name)
+		}
+	}
 	rs.pending.Store(id, relay)
 	defer rs.pending.Delete(id)
 	defer close(relay.done)
@@ -228,7 +244,7 @@ func (g *gateway) serveStream(ctx context.Context, cancel context.CancelFunc, w 
 	readTimeout, onTimeout := timeout, cancel
 	var source io.Reader = resp.Body
 	var wire *encodedStream
-	if w.Header().Get(streamCodingHeader) != "" {
+	if relay.encoded != nil {
 		wire = &encodedStream{Reader: source, pending: g.storage.NewPrefix(), chunkSize: len(buf)}
 		defer wire.pending.Close()
 		source = wire

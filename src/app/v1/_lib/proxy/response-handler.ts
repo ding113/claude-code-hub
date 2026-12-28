@@ -2768,7 +2768,7 @@ export class ProxyResponseHandler {
     const forceCodexResponsesStream = shouldForceCodexResponsesStreamHandling(session, response);
     const isStreamingResponse =
       forceCodexResponsesStream ||
-      response.headers.get("content-type")?.includes("text/event-stream");
+      response.headers.get("content-type")?.toLowerCase().includes("text/event-stream");
     if (!isStreamingResponse && session.sessionId && session.shouldPersistSessionDebugArtifacts()) {
       snapshotSession.detailSnapshotResponseBeforeSource = response.clone();
     }

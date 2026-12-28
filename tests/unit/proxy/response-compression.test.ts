@@ -108,6 +108,15 @@ describe("下行压缩", () => {
     expect(JSON.parse(decode(await response.bytes()).toString())).toEqual({ text: "测试" });
   });
 
+  it("上游显式标注 identity 时仍能为要求压缩的客户端编码", async () => {
+    const response = await withResponseCompression(() =>
+      Response.json({ ok: true }, { headers: { "content-encoding": "Identity" } })
+    )(request("zstd, identity;q=0"));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-encoding")).toBe("zstd");
+    expect(JSON.parse(zstdDecompressSync(await response.bytes()).toString())).toEqual({ ok: true });
+  });
+
   it("未声明解码能力时不按客户端名称强制编码", async () => {
     const response = await withResponseCompression(() => Response.json({ ok: true }))(
       new Request("https://proxy.example", { headers: { "user-agent": "codex_cli_rs/0.180.0" } })

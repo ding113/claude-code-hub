@@ -143,4 +143,18 @@ describe("Node 禁止转换的压缩 SSE", () => {
       vi.useRealTimers();
     }
   });
+
+  it("客户端长期停读时释放压缩管道", async () => {
+    vi.useFakeTimers();
+    try {
+      const { source, response } = incoming("gzip");
+      const client = takeOriginal(response)!.deliver(new Request("http://local/"), response);
+      source.write(gzipSync("data: first\n\n"));
+      await vi.advanceTimersByTimeAsync(60_000);
+      await expect(client.text()).rejects.toMatchObject({ name: "AbortError" });
+      expect(source.destroyed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

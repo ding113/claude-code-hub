@@ -184,6 +184,7 @@ func TestStreamHandoff(t *testing.T) {
 					dst = encoder
 					w.Header().Set("Content-Encoding", upCoding)
 					w.Header().Set("ETag", "old")
+					w.Header().Set("Content-Digest", "encoded")
 					w.Header().Set(streamCodingHeader, "fake")
 				}
 				if mode == "slow first byte" {
@@ -231,11 +232,7 @@ func TestStreamHandoff(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer obs.Body.Close()
-			wantETag := ""
-			if preserved != "" {
-				wantETag = "old"
-			}
-			if obs.Header.Get("Content-Encoding") != "" || obs.Header.Get("ETag") != wantETag || obs.Header.Get(streamCodingHeader) != preserved {
+			if obs.Header.Get("Content-Encoding") != "" || obs.Header.Get("ETag") != "" || obs.Header.Get("Content-Digest") != "" || obs.Header.Get(streamCodingHeader) != preserved {
 				t.Fatal(obs.Header)
 			}
 			id := obs.Header.Get(streamHeader)
@@ -322,6 +319,9 @@ func TestStreamHandoff(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer res.Body.Close()
+			if preserved != "" && (res.Header.Get("ETag") != "old" || res.Header.Get("Content-Digest") != "encoded") {
+				t.Fatal(res.Header)
+			}
 			if g.attach(response(entry.id)) == nil || res.Header.Get(streamHeader) != "" || res.Header.Get(streamCodingHeader) != "" || res.Header.Get("Content-Length") != "" || res.Header.Get("Content-Encoding") != downCoding || res.ContentLength != -1 || g.bodies.acquire(entry.id) != nil {
 				t.Fatal("handoff did not consume references")
 			}
