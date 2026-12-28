@@ -3,7 +3,11 @@ import {
   isThinkingEnabled,
   resolveAnthropicStreamActualResponseModel,
 } from "@/app/v1/_lib/proxy/anthropic-actual-response-model";
-import { ResponseFixer, recordStreamFixerAudit } from "@/app/v1/_lib/proxy/response-fixer";
+import {
+  getStreamFixerConfig,
+  ResponseFixer,
+  recordStreamFixerAudit,
+} from "@/app/v1/_lib/proxy/response-fixer";
 import { findSafeDatabaseError } from "@/drizzle/admitted-client";
 import { AsyncTaskManager } from "@/lib/async-task-manager";
 import { computeCacheScoreFields } from "@/lib/cache-effectiveness/gate";
@@ -83,6 +87,7 @@ import {
   type ReplaySpool,
   releaseReplayOwnership,
 } from "./replay/replay-spool";
+import { ENCODING_REJECTED, STREAM_CODING_HEADER } from "./response-compression";
 import { isJsonResponseContentType, isMalformedJsonResponseBody } from "./response-content-type";
 import { checkCoreStreamEnd, handoffStream, isCoreStream } from "./routing-core";
 import type { ProxySession } from "./session";
@@ -2113,6 +2118,7 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
         } as const)
       : bodyDetected;
   let clientAbortGateUsage: FinalizeDeferredStreamingResult["clientAbortGateUsage"];
+  const encodingRejected = abortReason === ENCODING_REJECTED;
   const clientAbortCompleteSuccess = (() => {
     if (!clientAborted || upstreamStatusCode < 200 || upstreamStatusCode >= 300) {
       return false;
@@ -2154,6 +2160,7 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
             (meta.healthPausedDurationMs ?? 0)
         );
   const clientAbortNoFirstByte =
+    !encodingRejected &&
     !clientAbortCompleteSuccess &&
     clientAborted &&
     meta?.healthAttemptId != null &&
@@ -2198,7 +2205,11 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
     !detected.isError &&
     upstreamStatusCode >= 200 &&
     upstreamStatusCode < 300;
-  if (detected.isError) {
+  if (encodingRejected) {
+    // 代理拒绝了交付编码。保留用量，但不能按断连或供应商故障结算。
+    effectiveStatusCode = 406;
+    errorMessage = ENCODING_REJECTED;
+  } else if (detected.isError) {
     const inferred = parseResponseDiagnostics
       ? inferUpstreamErrorStatusCodeFromText(allContent)
       : null;
@@ -2256,6 +2267,7 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
     (streamEndedNormally || clientAbortCompleteSuccess);
 
   const shouldClearSessionBindingOnFailure =
+    !encodingRejected &&
     !isIncompleteCompletion &&
     (((clientAborted || !streamEndedNormally) && !clientAbortCompleteSuccess) ||
       detected.isError ||
@@ -2322,12 +2334,12 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
     };
   }
 
-  if (isIncompleteCompletion) {
+  if (isIncompleteCompletion || encodingRejected) {
     meta.hedgeBindingHeartbeat?.stop();
     session.addProviderToChain(providerForChain, {
       endpointId: meta.endpointId,
       endpointUrl: meta.endpointUrl,
-      reason: "response_incomplete",
+      reason: encodingRejected ? "system_error" : "response_incomplete",
       attemptNumber: meta.attemptNumber,
       statusCode: effectiveStatusCode,
       errorMessage: errorMessage ?? undefined,
@@ -3912,6 +3924,12 @@ export class ProxyResponseHandler {
     const armIdleTimer = (onIdle: () => void) => watchStreamIdle(onIdle, idleTimeoutMs, original);
     let processedStream: ReadableStream<Uint8Array> = response.body;
     const interpretsStreamProtocol = session.getEndpointPolicy().kind !== "raw_passthrough";
+    const repairDataFields = !!(
+      (original || gatewayStream?.headers[STREAM_CODING_HEADER]) &&
+      interpretsStreamProtocol &&
+      !session.getEndpointPolicy().bypassResponseRectifier &&
+      (await getStreamFixerConfig())?.fixSseFormat
+    );
     const nativeStreamProtocolFamily = interpretsStreamProtocol
       ? mapProviderTypeToFamily(provider.providerType)
       : null;
@@ -3930,6 +3948,7 @@ export class ProxyResponseHandler {
     // 客户端断线后再把单帧额度收紧到 64 KiB。
     const clientAbortMeter: ClientAbortMeteringObserver | null = interpretsStreamProtocol
       ? createClientAbortMeteringObserver(session.originalFormat, {
+          repairDataFields,
           attachedMaxFrameBytes: clientMeterObservesNativeProtocol
             ? STREAM_PROTOCOL_OBSERVER_MAX_BUFFER_CHARACTERS
             : undefined,
@@ -4799,8 +4818,13 @@ export class ProxyResponseHandler {
         (clientAbortDrainMode === "replay"
           ? metering.replayDrainComplete
           : metering.drainComplete));
+    let encodingRejected = false;
     const handleClientAbort = (reason?: unknown) => {
       if (responsePump?.getState() === "closed") return;
+      if (reason === ENCODING_REJECTED) {
+        encodingRejected = true;
+        void replaySpool?.abort(ENCODING_REJECTED);
+      }
       if (clientDetachHandled) {
         responsePump?.startDrain(reason ?? "client_detached");
         return;
@@ -4996,7 +5020,7 @@ export class ProxyResponseHandler {
           clientAborted,
           discoveryLeaseLifecycle,
           streamProtocolObserver?.finish() ?? compactProtocolObservation,
-          abortReason,
+          encodingRejected ? ENCODING_REJECTED : abortReason,
           clientAborted && upstreamFirstByteSeenAtAbort !== null
             ? upstreamFirstByteSeenAtAbort
             : upstreamFirstByteSeen
@@ -5048,7 +5072,7 @@ export class ProxyResponseHandler {
         const usageResult =
           finalized.clientAbortGateUsage?.providerType === provider.providerType
             ? { usageMetrics: finalized.clientAbortGateUsage.usageMetrics }
-            : parseUsageFromResponseText(allContent, provider.providerType);
+            : parseUsageFromResponseText(allContent, provider.providerType, repairDataFields);
         usageForCost = usageResult.usageMetrics;
 
         const actualServiceTier = parseServiceTierFromResponseText(allContent);
@@ -6188,7 +6212,8 @@ export function extractUsageMetrics(value: unknown): UsageMetrics | null {
 
 export function parseUsageFromResponseText(
   responseText: string,
-  providerType: string | null | undefined
+  providerType: string | null | undefined,
+  repairDataFields = false
 ): {
   usageRecord: Record<string, unknown> | null;
   usageMetrics: UsageMetrics | null;
@@ -6305,8 +6330,8 @@ export function parseUsageFromResponseText(
   // SSE 解析：支持两种格式
   // 1. 标准 SSE (event: + data:) - Claude/OpenAI
   // 2. 纯 data: 格式 - Gemini
-  if (!usageMetrics && isSSEText(responseText)) {
-    const events = parseSSEData(responseText);
+  if (!usageMetrics && isSSEText(responseText, repairDataFields)) {
+    const events = parseSSEData(responseText, repairDataFields);
 
     // Claude SSE 特殊处理：
     // - message_delta 通常包含更完整的 usage（应优先使用）

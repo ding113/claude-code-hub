@@ -145,6 +145,31 @@ describe("上游请求和响应独立协商", () => {
     expect(planUpload(1, "/configured", { "content-encoding": "gzip" }).coding).toBe("gzip");
   });
 
+  it("压缩上传探测显示重定向状态且不自动重发请求体", async () => {
+    let attempts = 0;
+    const server = createServer((req, res) => {
+      ++attempts;
+      req.resume();
+      res.writeHead(307, { location: "/other" }).end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const { port } = server.address() as import("node:net").AddressInfo;
+      const probe = await executeProviderTest({
+        providerUrl: `http://127.0.0.1:${port}`,
+        providerType: "codex",
+        apiKey: "placeholder",
+        customHeaders: { "Content-Encoding": "gzip" },
+        customPayload: json,
+      });
+      expect(probe).toMatchObject({ success: false, httpStatusCode: 307 });
+      expect(attempts).toBe(1);
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
   it("连续 zstd 帧跨输入块时不丢失后续数据，兼容旧版 Node", async () => {
     const wire = Buffer.concat([
       zstdCompressSync(json),

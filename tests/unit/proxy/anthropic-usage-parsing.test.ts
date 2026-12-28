@@ -8,6 +8,12 @@ function buildSse(events: Array<{ event: string; data: unknown }>): string {
 }
 
 describe("parseUsageFromResponseText (Anthropic/Claude SSE usage)", () => {
+  test("只在修复开启时接受原始 SSE 的非标准 data 字段", () => {
+    const sse = 'event: message_delta\ndata : {"usage":{"output_tokens":42}}\n\n';
+    expect(parseUsageFromResponseText(sse, "anthropic").usageMetrics).toBeNull();
+    expect(parseUsageFromResponseText(sse, "anthropic", true).usageMetrics?.output_tokens).toBe(42);
+  });
+
   test.each(["\r", "\r\n", "\n"])("原样直发的 SSE 可按 %j 换行提取用量", (eol) => {
     const sse = [
       "\uFEFF: keepalive",

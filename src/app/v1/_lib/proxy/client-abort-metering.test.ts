@@ -7,6 +7,16 @@ import {
 const encoder = new TextEncoder();
 
 describe("createClientAbortMeteringObserver", () => {
+  it("计量分支在断连前后保持相同的 SSE 字段修复设置", () => {
+    const observer = createClientAbortMeteringObserver("claude", { repairDataFields: true });
+    observer.observe(encoder.encode("event: message_delta\r\nData "));
+    observer.switchToDetachedMode();
+    observer.observe(
+      encoder.encode(': {"type":"message_delta","usage":{"output_tokens":7}}\r\n\r\n')
+    );
+    expect(observer.finish().text).toContain('"output_tokens":7');
+  });
+
   it("keeps only compact Responses accounting evidence", () => {
     const observer = createClientAbortMeteringObserver("response");
     observer.observe(

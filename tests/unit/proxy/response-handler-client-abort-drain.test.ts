@@ -2517,6 +2517,39 @@ describe("ProxyResponseHandler stream client abort finalization", () => {
     }
   );
 
+  it("拒收编码的流按 406 结算，保留已读用量和会话绑定", async () => {
+    const session = createSession(new AbortController().signal);
+    setDeferredStreamingFinalization(session, {
+      providerId: 1,
+      providerName: "avemujica-responses",
+      providerPriority: 1,
+      attemptNumber: 1,
+      totalProvidersAttempted: 1,
+      isFirstAttempt: true,
+      isFailoverSuccess: false,
+      endpointId: 42,
+      endpointUrl: "https://api.test.invalid/v1",
+      upstreamStatusCode: 200,
+    });
+    const response = await ProxyResponseHandler.dispatch(
+      session,
+      createCompletedThenErroredResponsesSse()
+    );
+    await response.body?.cancel("NOT_ACCEPTABLE_ENCODING");
+    await drainAsyncTasks();
+    expect(updateMessageRequestDetailsDurably).toHaveBeenCalledWith(
+      123,
+      expect.objectContaining({
+        statusCode: 406,
+        errorMessage: "NOT_ACCEPTABLE_ENCODING",
+        inputTokens: 463,
+        outputTokens: 11,
+      }),
+      expect.objectContaining({ onCommitted: expect.any(Function) })
+    );
+    expect(SessionManager.clearSessionProvider).not.toHaveBeenCalled();
+  });
+
   it("keeps a genuinely aborted upstream responses stream as 499", async () => {
     const controller = new AbortController();
     controller.abort();

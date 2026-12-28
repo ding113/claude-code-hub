@@ -262,6 +262,8 @@ async function runSingleAttempt(
           headers: coding ? { ...plan.headers, "content-encoding": coding } : plan.headers,
           body: coding ? (Readable.toWeb(encodedUpload(json, coding)) as ReadableStream) : json,
           duplex: "half",
+          // 流式请求无法自动重发。和生产转发一样返回原始重定向状态。
+          redirect: coding ? "manual" : "follow",
           signal: controller.signal,
         };
         if (dispatcher) fetchOptions.dispatcher = dispatcher;
@@ -319,7 +321,10 @@ async function runSingleAttempt(
         }
 
         const validationInput = parsed.content ?? responseBody;
-        const httpResult = classifyHttpStatus(response.status, latencyMs, slowThresholdMs);
+        const httpResult =
+          response.status >= 300 && response.status < 400
+            ? ({ status: "red", subStatus: "invalid_request" } as const)
+            : classifyHttpStatus(response.status, latencyMs, slowThresholdMs);
         const contentResult = evaluateContentValidation(
           httpResult.status,
           httpResult.subStatus,

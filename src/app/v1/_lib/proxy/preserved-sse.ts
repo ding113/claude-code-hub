@@ -4,6 +4,7 @@ import { attachRequestMemory } from "@/lib/memory/request-lifetime";
 import { PENDING_CHUNK_DEADLINE_MS } from "./demand-driven-response-pump";
 import {
   type ContentCoding,
+  ENCODING_REJECTED,
   encodingPreferences,
   notAcceptableEncoding,
   REPRESENTATION_HEADERS,
@@ -139,7 +140,7 @@ export class PreservedSse {
     const accept = request.headers.get("accept-encoding");
     if (this.failure || (accept !== null && !encodingPreferences(accept)[this.coding])) {
       // wire 可能已因额度不足进入错误态，不能依赖其 cancel 回调释放计费分支。
-      void observed.body?.cancel(this.failure).catch(() => {});
+      void observed.body?.cancel(this.failure ?? ENCODING_REJECTED).catch(() => {});
       void this.wire.cancel().catch(() => {});
       if (this.failure) throw this.failure;
       return notAcceptableEncoding();

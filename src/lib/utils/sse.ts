@@ -1,9 +1,17 @@
 import type { ParsedSSEEvent } from "@/types/message";
 
+// 仅对开启 SSE 格式修复的计量副本识别非标准 data 字段，保留原始传输和回放字节。
+export function readSSEDataField(line: string, repair = false): string | null {
+  if (line.startsWith("data:")) return line.slice(5);
+  if (!repair) return null;
+  const field = /^data[ \t]*:/i.exec(line);
+  return field ? line.slice(field[0].length) : null;
+}
+
 /**
  * 解析 SSE 流数据为结构化事件数组
  */
-export function parseSSEData(sseText: string): ParsedSSEEvent[] {
+export function parseSSEData(sseText: string, repairDataFields = false): ParsedSSEEvent[] {
   const events: ParsedSSEEvent[] = [];
 
   let eventName = "";
@@ -52,8 +60,8 @@ export function parseSSEData(sseText: string): ParsedSSEEvent[] {
       continue;
     }
 
-    if (line.startsWith("data:")) {
-      let value = line.substring(5);
+    let value = readSSEDataField(line, repairDataFields);
+    if (value !== null) {
       if (value.startsWith(" ")) {
         value = value.slice(1);
       }
@@ -71,7 +79,7 @@ export function parseSSEData(sseText: string): ParsedSSEEvent[] {
  *
  * 只认行首的 `event:` / `data:`（或前置注释行 `:`），避免 JSON 里包含 "data:" 误判。
  */
-export function isSSEText(text: string): boolean {
+export function isSSEText(text: string, repairDataFields = false): boolean {
   let start = 0;
 
   for (let i = 0; i <= text.length; i += 1) {
@@ -83,7 +91,7 @@ export function isSSEText(text: string): boolean {
     if (!line) continue;
     if (line.startsWith(":")) continue;
 
-    return line.startsWith("event:") || line.startsWith("data:");
+    return line.startsWith("event:") || readSSEDataField(line, repairDataFields) !== null;
   }
 
   return false;

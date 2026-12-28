@@ -279,7 +279,7 @@ export class ResponseFixer {
     const config: ResponseFixerConfig = settings.responseFixerConfig ?? DEFAULT_CONFIG;
 
     const contentType = response.headers.get("content-type") || "";
-    const isSse = contentType.includes("text/event-stream");
+    const isSse = contentType.toLowerCase().includes("text/event-stream");
 
     if (isSse && response.body) {
       return ResponseFixer.processStream(session, response, config);

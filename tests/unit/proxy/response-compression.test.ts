@@ -40,6 +40,11 @@ describe("下行压缩", () => {
     expect(delegated.status).toBe(200);
     expect(delegated.headers.has("content-encoding")).toBe(false);
     expect(await delegated.json()).toEqual({ text: "x".repeat(2048) });
+    const transcript = await wrap(() => new Response("x".repeat(2048)))(
+      request("gzip, identity;q=0")
+    );
+    expect(transcript.status).toBe(200);
+    expect(await transcript.text()).toBe("x".repeat(2048));
   });
 
   it.each([

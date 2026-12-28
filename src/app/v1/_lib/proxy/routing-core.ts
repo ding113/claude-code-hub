@@ -5,6 +5,7 @@ import type { FingerprintChain } from "./affinity/fingerprint";
 import { bindClientAbortListener } from "./client-abort-listener";
 import {
   type ContentCoding,
+  ENCODING_REJECTED,
   encodingPreferences,
   gatewayEncoding,
   hasNoTransform,
@@ -331,7 +332,7 @@ export async function handoffStream(
     };
     if (!coding && (preserved || !preferences.identity)) {
       detach();
-      void observed.body?.cancel().catch(() => {});
+      void observed.body?.cancel(ENCODING_REJECTED).catch(() => {});
       return notAcceptableEncoding();
     }
     if (preserved) varyOnAcceptEncoding(headers);

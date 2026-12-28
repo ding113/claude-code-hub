@@ -8,6 +8,7 @@ import { zstdLevel } from "./zstd-level";
 export type ContentCoding = "zstd" | "gzip";
 export const ACCEPT_ENCODINGS = "zstd, gzip";
 export const STREAM_CODING_HEADER = "x-cch-routing-encoding";
+export const ENCODING_REJECTED = "NOT_ACCEPTABLE_ENCODING";
 const DIGEST_HEADERS = ["content-md5", "content-digest", "repr-digest", "digest"];
 export const REPRESENTATION_HEADERS = [...DIGEST_HEADERS, "etag"];
 
@@ -170,13 +171,16 @@ export function withResponseCompression(handle: (req: Request) => Response | Pro
         (target ||
           !preferences.gzip ||
           hasNoTransform(headers) ||
-          !(isSse(headers) || isJsonResponseContentType(headers.get("content-type")))) &&
+          !(
+            headers.get("content-type")?.toLowerCase().startsWith("text/") ||
+            isJsonResponseContentType(headers.get("content-type"))
+          )) &&
         response.body &&
         !headers.has(STREAM_CODING_HEADER) &&
         (!headers.has("content-encoding") ||
           headers.get("content-encoding")?.toLowerCase() === "identity")
       ) {
-        void response.body.cancel().catch(() => {});
+        void response.body.cancel(ENCODING_REJECTED).catch(() => {});
         return notAcceptableEncoding();
       }
       if (
