@@ -35,7 +35,8 @@ function cpuReader(): () => CpuSample {
         "/sys/fs/cgroup/cpuacct.usage",
       ]) {
         const read = () => {
-          const value = readFileSync(file, "utf8");
+          // cgroup 是运行时挂载点，避免构建器为动态路径把整个项目打进镜像。
+          const value = readFileSync(/*turbopackIgnore: true*/ file, "utf8");
           const used = file.endsWith(".stat")
             ? Number(/^usage_usec\s+(\d+)/m.exec(value)?.[1])
             : Number(value) / 1000;

@@ -5,9 +5,13 @@ import type { FingerprintChain } from "./affinity/fingerprint";
 import { bindClientAbortListener } from "./client-abort-listener";
 import {
   type ContentCoding,
+  encodingPreferences,
   gatewayEncoding,
   hasNoTransform,
+  notAcceptableEncoding,
   prepareClientEncoding,
+  STREAM_CODING_HEADER,
+  varyOnAcceptEncoding,
 } from "./response-compression";
 import type { ProxyRequestPayload } from "./session";
 
@@ -202,7 +206,6 @@ export function checkCoreStreamEnd(source: IncomingMessage): void {
 }
 
 const STREAM_HEADER = "x-cch-routing-stream";
-const STREAM_CODING_HEADER = "x-cch-routing-encoding";
 const AUDIT_TRAILER = "x-cch-routing-audit";
 
 interface CoreStream {
@@ -306,6 +309,24 @@ export async function handoffStream(
   });
   try {
     const observed = await observe(observations);
+    const headers = new Headers(observed.headers);
+    headers.delete("content-length");
+    // 计费分支读取明文。禁止转换的已编码 SSE 只能按原编码直发。
+    const original = observations.headers[STREAM_CODING_HEADER];
+    const preferences = encodingPreferences(request?.headers.get("accept-encoding") ?? null);
+    const preserved = original === "gzip" || original === "zstd";
+    const coding = preserved
+      ? preferences[original] > 0
+        ? original
+        : null
+      : request && prepareClientEncoding(request, observed, headers, preferences.coding);
+    if (!coding && (preserved || !preferences.identity)) {
+      observations.destroy();
+      void observed.body?.cancel().catch(() => {});
+      return notAcceptableEncoding();
+    }
+    if (preserved) varyOnAcceptEncoding(headers);
+    if (coding) headers.set(STREAM_CODING_HEADER, preserved ? coding : gatewayEncoding(coding));
     const reader = observed.body!.getReader();
     // An abort after gate acceptance can prevent Next's headers from ever
     // reaching Go. Claim the parked stream for the meter in that case.
@@ -332,11 +353,6 @@ export async function handoffStream(
         return reader.cancel(reason);
       },
     });
-    const headers = new Headers(observed.headers);
-    headers.delete("content-length");
-    // 在添加控制响应专用的 no-transform 前协商，只有 Go 替换成真正的正文后才能编码。
-    const coding = request && prepareClientEncoding(request, observed, headers);
-    if (coding) headers.set(STREAM_CODING_HEADER, gatewayEncoding(coding));
     if (!hasNoTransform(headers)) {
       headers.append("cache-control", "no-transform");
     }

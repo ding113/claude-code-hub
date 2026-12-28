@@ -147,7 +147,12 @@ import {
 } from "./openai-image-compat";
 import { ProxyProviderResolver } from "./provider-selector";
 import { abortReplayOwnership, releaseReplayOwnership } from "./replay/replay-spool";
-import { type ContentCoding, hasNoTransform, upstreamAcceptEncoding } from "./response-compression";
+import {
+  type ContentCoding,
+  canEncodeUpload,
+  hasNoTransform,
+  upstreamAcceptEncoding,
+} from "./response-compression";
 import { isJsonResponseContentType, isMalformedJsonResponseBody } from "./response-content-type";
 import { getStreamFixerConfig } from "./response-fixer";
 import {
@@ -4142,6 +4147,7 @@ export class ProxyForwarder {
       requestBody !== undefined &&
       !ProxyForwarder.getEndpointPolicy(session).bypassForwarderPreprocessing &&
       !hasNoTransform(session.headers) &&
+      canEncodeUpload(processedHeaders) &&
       isJsonResponseContentType(processedHeaders.get("content-type"))
         ? planUpload(provider.id, proxyUrl, provider.customHeaders)
         : undefined;

@@ -9,6 +9,7 @@ import {
   clearRepresentationHeaders,
   createEncoder,
   encodingPreferences,
+  isSse,
 } from "./response-compression";
 
 export interface UploadPlan {
@@ -43,23 +44,31 @@ export function planUpload(
   return { key, coding: cached && cached.until > Date.now() ? cached.coding : initial };
 }
 
+// undefined 表示没有可采纳的声明，null 表示改用明文。
+export function negotiatedUploadCoding(
+  current: ContentCoding | null,
+  status: number,
+  acceptEncoding: string | null
+): ContentCoding | null | undefined {
+  if (acceptEncoding === null || (status !== 415 && (status < 200 || status >= 300))) {
+    return undefined;
+  }
+  const choices = encodingPreferences(acceptEncoding);
+  const { coding } = choices;
+  // 只在上游拒绝原编码且存在可接受的替代项时重试。不能把媒体类型错误当作编码错误。
+  if (status === 415 && (choices[current ?? "identity"] > 0 || (!coding && !choices.identity))) {
+    return undefined;
+  }
+  return coding;
+}
+
 export function observeUploadSupport(
   plan: UploadPlan,
   status: number,
   acceptEncoding: string | null
 ): ContentCoding | null {
-  if (acceptEncoding === null || (status !== 415 && (status < 200 || status >= 300))) {
-    return plan.coding;
-  }
-  const choices = encodingPreferences(acceptEncoding);
-  const { coding } = choices;
-  // 只在上游拒绝原编码且存在可接受的替代项时重试。不能把媒体类型错误当作编码错误。
-  if (
-    status === 415 &&
-    (choices[plan.coding ?? "identity"] > 0 || (!coding && !choices.identity))
-  ) {
-    return plan.coding;
-  }
+  const coding = negotiatedUploadCoding(plan.coding, status, acceptEncoding);
+  if (coding === undefined) return plan.coding;
   uploadSupport.delete(plan.key);
   if (uploadSupport.size >= MAX_RESOURCES) {
     const oldest = uploadSupport.keys().next().value;
@@ -89,10 +98,11 @@ export function upstreamBody(
   const decoder =
     coding === "zstd"
       ? zstdDecoder({ params: { [constants.ZSTD_d_windowLogMax]: 23 } })
-      : createGunzip({
-          flush: constants.Z_SYNC_FLUSH,
-          finishFlush: constants.Z_SYNC_FLUSH,
-        });
+      : createGunzip(
+          isSse(headers)
+            ? { flush: constants.Z_SYNC_FLUSH, finishFlush: constants.Z_SYNC_FLUSH }
+            : {}
+        );
 
   // 双向销毁并向 Web reader 传递错误，不能在 cancel 竞争时调用 end()（#1147）。
   pipeline(source, decoder, (err) => {

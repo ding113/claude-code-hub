@@ -3,6 +3,7 @@ import { Readable } from "node:stream";
 import { createGunzip, createZstdDecompress, gunzipSync, zstdDecompressSync } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
 import {
+  canEncodeUpload,
   encodingPreferences,
   withResponseCompression as wrap,
 } from "@/app/v1/_lib/proxy/response-compression";
@@ -54,6 +55,25 @@ describe("下行压缩", () => {
     expect((await wrap(handle)(request(value))).status).toBe(406);
     expect(handle).not.toHaveBeenCalled();
   });
+
+  it("响应禁止转换且客户端排除明文时释放原始流并返回 406", async () => {
+    const cancel = vi.fn();
+    const response = await withResponseCompression(
+      () =>
+        new Response(new ReadableStream({ cancel }), {
+          headers: { "content-type": "application/json", "cache-control": "no-transform" },
+        })
+    )(request("gzip, identity;q=0"));
+    expect(response.status).toBe(406);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it.each(["Content-Digest", "Repr-Digest", "Digest", "Content-MD5"])(
+    "保留 %s 对应的上传字节",
+    (name) => {
+      expect(canEncodeUpload(new Headers({ [name]: "digest" }))).toBe(false);
+    }
+  );
 
   it.each(["zstd", "gzip"])("为 JSON 协商 %s 并清理失效的实体头", async (coding) => {
     const handle = withResponseCompression(() =>

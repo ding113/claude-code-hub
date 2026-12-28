@@ -226,6 +226,12 @@ func (g *gateway) serveStream(ctx context.Context, cancel context.CancelFunc, w 
 	seenBytes := false
 	readTimeout, onTimeout := timeout, cancel
 	var source io.Reader = resp.Body
+	var wire *encodedStream
+	if w.Header().Get(streamCodingHeader) != "" {
+		wire = &encodedStream{Reader: source, pending: g.storage.NewPrefix(), chunkSize: len(buf)}
+		defer wire.pending.Close()
+		source = wire
+	}
 	var decoder io.ReadCloser
 	defer func() {
 		if decoder != nil {
@@ -303,7 +309,7 @@ gate:
 		// A policy cancellation must also wake a pipe blocked on a client write.
 		stop := context.AfterFunc(ctx, func() { _ = client.CloseWithError(ctx.Err()) })
 		defer stop()
-		if relay.coding != "" {
+		if wire == nil && relay.coding != "" {
 			var err error
 			encoder, err = newEncoder(client, relay.coding, relay.level)
 			if err != nil {
@@ -319,7 +325,7 @@ gate:
 		}
 	}
 	fixer := stream.New(options.Fixer, options.Format)
-	emit := func(p []byte) error {
+	send := func(p []byte) error {
 		if attached {
 			// 仅压缩客户端分支，首包检查、修复、计费和重放始终使用明文。
 			var err error
@@ -337,15 +343,32 @@ gate:
 				attached = false
 			}
 		}
+		return nil
+	}
+	emit := func(p []byte) error {
+		if wire == nil {
+			_ = send(p)
+		}
 		_, err := w.Write(p)
 		return err
+	}
+	flush := func() error {
+		if wire != nil && wire.pending != nil {
+			if err := wire.pending.Replay(buf, send); err != nil {
+				return err
+			}
+			if !attached {
+				wire.pending = nil
+			}
+		}
+		return rc.Flush()
 	}
 	if err := prefix.Replay(buf, func(chunk []byte) error {
 		return fixer.Push(chunk, false, emit)
 	}); err != nil {
 		return err
 	}
-	if err := rc.Flush(); err != nil {
+	if err := flush(); err != nil {
 		return err
 	}
 	// Node owns the gate and first-byte timeout. After the first byte,
@@ -366,7 +389,7 @@ gate:
 		if err := fixer.Push(chunk, false, emit); err != nil {
 			return err
 		}
-		if err := rc.Flush(); err != nil {
+		if err := flush(); err != nil {
 			return err
 		}
 	}

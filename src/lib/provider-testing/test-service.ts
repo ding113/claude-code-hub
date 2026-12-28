@@ -6,7 +6,12 @@
 
 import { arrayBuffer } from "node:stream/consumers";
 import { applyOpencodeSessionHeader } from "@/app/v1/_lib/headers";
-import { configuredUpload, encodedUpload } from "@/app/v1/_lib/proxy/upstream-compression";
+import { canEncodeUpload } from "@/app/v1/_lib/proxy/response-compression";
+import {
+  configuredUpload,
+  encodedUpload,
+  negotiatedUploadCoding,
+} from "@/app/v1/_lib/proxy/upstream-compression";
 import { mergeResolvedCustomHeaders } from "@/lib/custom-headers";
 import {
   createProxyAgentForProvider,
@@ -247,24 +252,37 @@ async function runSingleAttempt(
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
-      const coding = configuredUpload(config.customHeaders);
+      const compressible = canEncodeUpload(new Headers(plan.headers));
+      const initial = compressible ? configuredUpload(config.customHeaders) : null;
       const json = JSON.stringify(plan.body);
-      // 探测可能重试无版本号 URL，保留可重用的字节。
-      const fetchOptions: RequestInit & { dispatcher?: unknown } = {
-        method: "POST",
-        headers: coding ? { ...plan.headers, "content-encoding": coding } : plan.headers,
-        body: coding ? await arrayBuffer(encodedUpload(json, coding)) : json,
-        signal: controller.signal,
+      const send = async (coding: typeof initial) => {
+        const fetchOptions: RequestInit & { dispatcher?: unknown } = {
+          method: "POST",
+          headers: coding ? { ...plan.headers, "content-encoding": coding } : plan.headers,
+          body: coding ? await arrayBuffer(encodedUpload(json, coding)) : json,
+          signal: controller.signal,
+        };
+        if (dispatcher) fetchOptions.dispatcher = dispatcher;
+        return fetchWithDispatcher(requestUrl, fetchOptions);
       };
-      if (dispatcher) {
-        fetchOptions.dispatcher = dispatcher;
-      }
 
       // provider testing 只在这条受控链路里做一次 versionless fallback，避免影响 runtime proxy 行为。
       while (true) {
         attemptStartTime = Date.now();
         firstByteMs = undefined;
-        const response = await fetchWithDispatcher(requestUrl, fetchOptions);
+        let response = await send(initial);
+        // 每个探测 URL 独立协商一次，不污染实际转发的供应商缓存。
+        if (compressible && response.status === 415 && !controller.signal.aborted) {
+          const alternative = negotiatedUploadCoding(
+            initial,
+            response.status,
+            response.headers.get("accept-encoding")
+          );
+          if (alternative !== undefined) {
+            await response.body?.cancel();
+            response = await send(alternative);
+          }
+        }
         firstByteMs = Date.now() - attemptStartTime;
 
         const responseBody = await response.text();

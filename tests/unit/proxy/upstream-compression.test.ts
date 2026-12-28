@@ -63,9 +63,9 @@ describe("上游请求和响应独立协商", () => {
       const n = seen.length;
       if (n === 1) res.setHeader("Accept-Encoding", "zstd, gzip");
       if (n === 2) res.setHeader("Accept-Encoding", "gzip");
-      if (n === 4) res.setHeader("Accept-Encoding", "identity");
+      if (n === 4 || n === 7) res.setHeader("Accept-Encoding", "identity");
       if (n === 5) res.setHeader("Accept-Encoding", "zstd, identity;q=0");
-      if (n === 2 || n === 4 || n === 5) res.statusCode = 415;
+      if (n === 2 || n === 4 || n === 5 || n === 7) res.statusCode = 415;
       if (n === 6) res.statusCode = 429;
       const data = JSON.stringify({ n });
       res.setHeader("Content-Type", "application/json");
@@ -115,7 +115,7 @@ describe("上游请求和响应独立协商", () => {
         expect(request.accept).toBe("zstd, gzip");
         expect(request.body).toBe(json);
       }
-      await executeProviderTest({
+      const probe = await executeProviderTest({
         providerUrl: new URL(url).origin,
         providerType: "codex",
         apiKey: "placeholder",
@@ -123,6 +123,8 @@ describe("上游请求和响应独立协商", () => {
         customPayload: json,
       });
       expect(seen[6]).toMatchObject({ coding: "zstd", body: json });
+      expect(seen[7]).toMatchObject({ coding: undefined, body: json });
+      expect(probe.httpStatusCode).toBe(200);
     } finally {
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
@@ -165,5 +167,11 @@ describe("上游请求和响应独立协商", () => {
     const pending = new Readable({ read() {} });
     await decode(pending).cancel();
     await vi.waitFor(() => expect(pending.destroyed).toBe(true));
+  });
+
+  it("非流式 gzip 响应缺失尾部时报告错误", async () => {
+    const source = Readable.from([gzipSync(json).subarray(0, -4)]);
+    const headers = new Headers({ "content-type": "application/json", "content-encoding": "gzip" });
+    await expect(new Response(upstreamBody(source, headers, 1, "test")).text()).rejects.toThrow();
   });
 });

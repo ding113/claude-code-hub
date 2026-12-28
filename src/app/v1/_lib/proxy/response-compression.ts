@@ -6,6 +6,8 @@ import { zstdLevel } from "./zstd-level";
 
 export type ContentCoding = "zstd" | "gzip";
 export const ACCEPT_ENCODINGS = "zstd, gzip";
+export const STREAM_CODING_HEADER = "x-cch-routing-encoding";
+const DIGEST_HEADERS = ["content-md5", "content-digest", "repr-digest", "digest"];
 
 export function upstreamAcceptEncoding(method: string, headers: Headers) {
   return method === "HEAD" || headers.has("range") || hasNoTransform(headers)
@@ -38,7 +40,7 @@ export function createEncoder(coding: ContentCoding, sse = false) {
   });
 }
 
-function isSse(headers: Headers) {
+export function isSse(headers: Headers) {
   return /^text\/event-stream\s*(?:;|$)/i.test(headers.get("content-type") ?? "");
 }
 
@@ -61,16 +63,18 @@ export function encodingPreferences(value: string | null) {
 }
 
 export function clearRepresentationHeaders(headers: Headers) {
-  for (const name of [
-    "content-length",
-    "content-md5",
-    "content-digest",
-    "repr-digest",
-    "digest",
-    "etag",
-  ]) {
-    headers.delete(name);
-  }
+  headers.delete("content-length");
+  headers.delete("etag");
+  for (const name of DIGEST_HEADERS) headers.delete(name);
+}
+
+// 已绑定摘要的正文不能在最后一步改变字节，否则上游无法验证。
+export function canEncodeUpload(headers: Headers) {
+  return !hasNoTransform(headers) && !DIGEST_HEADERS.some((name) => headers.has(name));
+}
+
+export function notAcceptableEncoding() {
+  return new Response(null, { status: 406, headers: { vary: "Accept-Encoding" } });
 }
 
 export function hasNoTransform(headers: Headers): boolean {
@@ -78,6 +82,16 @@ export function hasNoTransform(headers: Headers): boolean {
     .get("cache-control")
     ?.split(",")
     .some((directive) => directive.trim().toLowerCase() === "no-transform");
+}
+
+export function varyOnAcceptEncoding(headers: Headers) {
+  const vary = headers
+    .get("vary")
+    ?.toLowerCase()
+    .split(/\s*,\s*/);
+  if (!vary?.includes("*") && !vary?.includes("accept-encoding")) {
+    headers.append("vary", "Accept-Encoding");
+  }
 }
 
 // 普通响应和 Go 直发的 SSE 必须使用同一协商结果。只改客户端副本的头。
@@ -100,13 +114,7 @@ export function prepareClientEncoding(
   )
     return null;
 
-  const vary = headers
-    .get("vary")
-    ?.toLowerCase()
-    .split(/\s*,\s*/);
-  if (!vary?.includes("*") && !vary?.includes("accept-encoding")) {
-    headers.append("vary", "Accept-Encoding");
-  }
+  varyOnAcceptEncoding(headers);
   if (coding) clearRepresentationHeaders(headers);
   return coding;
 }
@@ -115,13 +123,13 @@ export function withResponseCompression(handle: (req: Request) => Response | Pro
   return async (request: Request): Promise<Response> => {
     // 在创建上游请求和认领 Go 直发流之前拒绝不可满足的协商。
     const preferences = encodingPreferences(request.headers.get("accept-encoding"));
+    const requiresCoding =
+      request.method !== "OPTIONS" && request.method !== "HEAD" && !preferences.identity;
     if (
-      request.method !== "OPTIONS" &&
-      request.method !== "HEAD" &&
-      !preferences.identity &&
+      requiresCoding &&
       (!preferences.coding || request.headers.has("range") || hasNoTransform(request.headers))
     ) {
-      return new Response(null, { status: 406, headers: { vary: "Accept-Encoding" } });
+      return notAcceptableEncoding();
     }
     const response = await handle(request);
     const headers = new Headers(response.headers);
@@ -142,6 +150,17 @@ export function withResponseCompression(handle: (req: Request) => Response | Pro
       target.req.headers["accept-encoding"] = "identity";
     }
     if (!coding || !response.body) {
+      // 直到收到响应才知道媒体类型与 no-transform。Go 直发的编码已在交接时确定。
+      if (
+        requiresCoding &&
+        response.body &&
+        !headers.has(STREAM_CODING_HEADER) &&
+        (!headers.has("content-encoding") ||
+          headers.get("content-encoding")?.toLowerCase() === "identity")
+      ) {
+        void response.body.cancel().catch(() => {});
+        return notAcceptableEncoding();
+      }
       if (
         headers.get("vary") === response.headers.get("vary") &&
         headers.get("accept-encoding") === response.headers.get("accept-encoding")

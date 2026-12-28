@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -116,7 +117,7 @@ func TestStreamHandoff(t *testing.T) {
 		"direct", "gate", "spill", "no space", "eof", "detached", "detach first", "upstream error",
 		"rejected", "policy canceled", "slow policy", "abort reading", "slow client",
 		"provider idle", "detached idle", "transport timeout", "slow first byte",
-		"gzip", "zstd",
+		"gzip", "zstd", "preserve gzip", "preserve zstd",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			storage := &ingress.Storage{Limits: ingress.Limits{Directory: t.TempDir(), Spill: 8192, Prebuffer: 8192}}
@@ -128,11 +129,19 @@ func TestStreamHandoff(t *testing.T) {
 			}
 			g := &gateway{upstream: newTransportPool(), storage: storage}
 			upCoding, downCoding := "", ""
+			preserved := strings.TrimPrefix(mode, "preserve ")
+			if preserved == mode {
+				preserved = ""
+			}
+			var original, delivered bytes.Buffer
 			switch mode {
 			case "gzip":
 				upCoding, downCoding = "gzip", "zstd"
 			case "zstd":
 				upCoding, downCoding = "zstd", "gzip"
+			case "preserve gzip", "preserve zstd":
+				upCoding, downCoding = preserved, preserved
+				storage.Prebuffer = 1
 			}
 			var idleMS int
 			switch mode {
@@ -162,7 +171,11 @@ func TestStreamHandoff(t *testing.T) {
 				var encoder streamEncoder
 				if upCoding != "" {
 					var err error
-					encoder, err = newEncoder(w, upCoding, 2)
+					if preserved != "" {
+						w.Header().Set("Cache-Control", "private, No-Transform")
+						dst = io.MultiWriter(&original, w)
+					}
+					encoder, err = newEncoder(dst, upCoding, 2)
 					if err != nil {
 						t.Error(err)
 						return
@@ -218,7 +231,7 @@ func TestStreamHandoff(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer obs.Body.Close()
-			if obs.Header.Get("Content-Encoding") != "" || obs.Header.Get("ETag") != "" || obs.Header.Get(streamCodingHeader) != "" {
+			if obs.Header.Get("Content-Encoding") != "" || obs.Header.Get("ETag") != "" || obs.Header.Get(streamCodingHeader) != preserved {
 				t.Fatal(obs.Header)
 			}
 			id := obs.Header.Get(streamHeader)
@@ -328,7 +341,7 @@ func TestStreamHandoff(t *testing.T) {
 			var public io.Reader = res.Body
 			if downCoding != "" {
 				// 上游仍在等待 sendTail，客户端应已能解出修复后的第一条事件。
-				decoded, err := decodeStream(res.Body, downCoding)
+				decoded, err := decodeStream(io.TeeReader(res.Body, &delivered), downCoding)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -384,7 +397,12 @@ func TestStreamHandoff(t *testing.T) {
 			default:
 				want += last
 			}
-			if mode != "detached" && (string(client) != want || clientErr != nil) {
+			if preserved != "" {
+				upstream.Close()
+				if !bytes.Equal(original.Bytes(), delivered.Bytes()) || string(client) != first+last || clientErr != nil {
+					t.Fatalf("禁止转换的 SSE 未保留原始字节：%v", clientErr)
+				}
+			} else if mode != "detached" && (string(client) != want || clientErr != nil) {
 				t.Fatalf("client got %d bytes, want %d, error %v", len(client), len(want), clientErr)
 			}
 			if obsErr != nil || string(observed) != want || !json.Valid([]byte(obs.Trailer.Get(auditTrailer))) {

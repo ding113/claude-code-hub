@@ -30,7 +30,7 @@ func TestCompressedStreamFraming(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, end := range []error{io.EOF, io.ErrUnexpectedEOF} {
-		src := io.MultiReader(bytes.NewReader(wire.Bytes()), iotest.ErrReader(end))
+		src := io.MultiReader(iotest.OneByteReader(bytes.NewReader(wire.Bytes())), iotest.ErrReader(end))
 		decoder, err := decodeStream(src, coding)
 		if err != nil {
 			t.Fatal(err)
@@ -41,7 +41,19 @@ func TestCompressedStreamFraming(t *testing.T) {
 			t.Fatal(string(data), err)
 		}
 	}
+	cut := bytes.Clone(wire.Bytes()[:wire.Len()-1])
 	_ = gz.Close()
+	for _, truncated := range [][]byte{cut, append(bytes.Clone(wire.Bytes()), cut...)} {
+		decoder, err := decodeStream(bytes.NewReader(truncated), coding)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = io.ReadAll(decoder)
+		decoder.Close()
+		if err != io.ErrUnexpectedEOF {
+			t.Fatalf("截断的 gzip 数据未报告错误：%v", err)
+		}
+	}
 }
 
 func TestCompressedUpload(t *testing.T) {

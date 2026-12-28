@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ding113/claude-code-hub/gateway/internal/ingress"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -72,11 +73,16 @@ func encodeUpload(req *http.Request, encoding string) error {
 // finishFlush 行为一致，只容忍这种缺少尾部的 gzip 流，保留传输失败和校验错误。
 type gzipSource struct {
 	io.Reader
-	eof bool
+	eof  bool
+	tail uint32
 }
 
 func (s *gzipSource) Read(p []byte) (int, error) {
 	n, err := s.Reader.Read(p)
+	// 只保留最后四字节，兼容刷新标记跨 HTTP 分块。
+	for _, b := range p[max(0, n-4):n] {
+		s.tail = s.tail<<8 | uint32(b)
+	}
 	s.eof = err == io.EOF
 	return n, err
 }
@@ -88,7 +94,8 @@ type gzipStream struct {
 
 func (s *gzipStream) Read(p []byte) (int, error) {
 	n, err := s.Reader.Read(p)
-	if err == io.ErrUnexpectedEOF && s.source.eof {
+	// SYNC_FLUSH 的空 DEFLATE 块以 LEN=0、NLEN=0xffff 结尾。
+	if err == io.ErrUnexpectedEOF && s.source.eof && s.source.tail == 0x0000ffff {
 		err = io.EOF
 	}
 	return n, err
@@ -130,4 +137,36 @@ func streamCoding(headers http.Header) (string, bool) {
 		coding = name
 	}
 	return coding, true
+}
+
+func noTransform(headers http.Header) bool {
+	for _, value := range headers.Values("Cache-Control") {
+		for directive := range strings.SplitSeq(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(directive), "no-transform") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// 禁止转换的压缩 SSE 保留原始字节。与明文首包共享内存及落盘预算，
+// 每次解码读取结束后再发送，避免客户端背压计入供应商读取超时。
+type encodedStream struct {
+	io.Reader
+	pending   *ingress.Prefix
+	chunkSize int
+}
+
+func (s *encodedStream) Read(p []byte) (int, error) {
+	if s.pending == nil {
+		return s.Reader.Read(p)
+	}
+	n, err := s.Reader.Read(p[:min(len(p), s.chunkSize)])
+	if n > 0 {
+		if _, saveErr := s.pending.Append(p[:n]); saveErr != nil {
+			return 0, saveErr
+		}
+	}
+	return n, err
 }

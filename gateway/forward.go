@@ -254,6 +254,10 @@ func (g *gateway) forward(w http.ResponseWriter, r *http.Request) {
 	if a.Stream != nil && a.Stream.Owner != "" && resp.StatusCode == http.StatusOK && decodable && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
 		w.Header().Del("Content-Encoding")
 		if coding != "" {
+			if noTransform(resp.Header) {
+				// 控制连接读取明文，原始编码仅用于客户端直发。
+				w.Header().Set(streamCodingHeader, strings.TrimPrefix(coding, "x-"))
+			}
 			for _, field := range []string{"Content-MD5", "Content-Digest", "Repr-Digest", "Digest", "ETag"} {
 				w.Header().Del(field)
 			}

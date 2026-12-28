@@ -375,6 +375,31 @@ describe("routing control socket", () => {
     expect(marker.headers.get("cache-control")).toBe("no-cache, no-transform");
     await marker.arrayBuffer();
   });
+  it.each(["zstd, identity;q=0", "gzip"])(
+    "禁止转换的 zstd 直发流按客户端能力处理 %s",
+    async (accept) => {
+      const raw = await callRoutingCore("/stream", { id: "original" });
+      raw.headers["x-cch-routing-encoding"] = "zstd";
+      const response = gateResponse(raw, { status: 200 });
+      if (!response) throw new Error("not parked");
+      const marker = await handoffStream(
+        response,
+        async (source) =>
+          new Response(Readable.toWeb(source) as ReadableStream<Uint8Array>, {
+            headers: { "content-type": "text/event-stream", "cache-control": "no-transform" },
+          }),
+        vi.fn(),
+        new Request("http://local/", { headers: { "accept-encoding": accept } })
+      );
+      if (accept === "gzip") {
+        expect(marker.status).toBe(406);
+        expect(raw.destroyed).toBe(true);
+      } else {
+        expect(marker.headers.get("x-cch-routing-encoding")).toBe("zstd");
+        await marker.arrayBuffer();
+      }
+    }
+  );
   it.each(["no-cache, x-no-transform", 'no-cache, ext="no-transform"'])(
     "still appends no-transform when cache-control only contains %s",
     async (cacheControl) => {
