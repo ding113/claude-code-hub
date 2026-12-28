@@ -41,20 +41,34 @@ describe("上游请求和响应独立协商", () => {
     vi.useRealTimers();
   });
 
-  it.each(["identity", "gzip", "gzip, deflate, br", "zstd", "zstd, gzip;q=0.5, identity;q=0"])(
-    "禁止转换的 SSE 不因上游超额声明编码而拒收：%s",
-    async (accept) => {
+  const cases = [
+    ["identity", "both", null],
+    ["gzip", "both", "gzip"],
+    ["gzip, deflate, br", "both", "gzip"],
+    ["zstd", "both", "zstd"],
+    ["zstd, gzip;q=0.5, identity;q=0", "both", "zstd"],
+    ["zstd,gzip", "both", "zstd"],
+    ["zstd,gzip", "gzip", "gzip"],
+    ["zstd,gzip", "identity", null],
+  ] as const;
+  it.each(cases)(
+    "禁止转换的 SSE 按客户端 %s 和上游 %s 协商，按 %s 原样传递并保留计量",
+    async (accept, support, coding) => {
       const payload = 'event: response.completed\ndata: {"usage":{"total_tokens":3}}\n\n';
       const server = createServer((req, res) => {
         req.resume();
-        const coding = encodingPreferences(req.headers["accept-encoding"] ?? null).coding;
+        // 模拟上游在两者等权时选 gzip，只有明确表达偏好才选 zstd。
+        const { gzip, zstd } = encodingPreferences(req.headers["accept-encoding"] ?? null);
+        const preferZstd = support === "both" && zstd > gzip;
+        const allowGzip = support !== "identity" && gzip > 0;
+        const selected = preferZstd ? "zstd" : allowGzip ? "gzip" : null;
         res.setHeader("Content-Type", "text/event-stream");
         res.setHeader("Cache-Control", "no-cache, no-transform");
-        if (coding) res.setHeader("Content-Encoding", coding);
+        if (selected) res.setHeader("Content-Encoding", selected);
         res.end(
-          coding === "zstd"
+          selected === "zstd"
             ? zstdCompressSync(payload)
-            : coding === "gzip"
+            : selected === "gzip"
               ? gzipSync(payload)
               : payload
         );
@@ -108,7 +122,6 @@ describe("上游请求和响应独立协商", () => {
         });
         expect(result.status).toBe(200);
         expect(result.headers.get("cache-control")).toBe("no-cache, no-transform");
-        const coding = encodingPreferences(accept).coding;
         expect(result.headers.get("content-encoding")).toBe(coding);
         const wire = await result.bytes();
         const plain =

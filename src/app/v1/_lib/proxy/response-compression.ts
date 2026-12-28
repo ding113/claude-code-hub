@@ -14,21 +14,23 @@ export const REPRESENTATION_HEADERS = [...DIGEST_HEADERS, "etag"];
 
 export function upstreamAcceptEncoding(method: string, headers: Headers) {
   if (method === "HEAD" || headers.has("range") || hasNoTransform(headers)) return "identity";
-  const accept = headers.get("accept-encoding");
-  if (accept === null) return ACCEPT_ENCODINGS;
+  const accept = headers.get("accept-encoding") ?? ACCEPT_ENCODINGS;
 
   // 上游 SSE 可能禁止转换，不能代客户端接受其无法解码的原始帧。
-  // 保留可用编码和权重，让只支持其中一种编码的上游仍可正常协商。
   const preferences = encodingPreferences(accept);
+  const explicitIdentity = /(?:^|,)\s*identity\s*(?:;|,|$)/i.test(accept);
+  if (preferences.gzip && preferences.gzip === preferences.zstd) {
+    // 只调整等权的 gzip。HTTP q 值最多三位小数，保留 gzip 回退和明文的相对顺序。
+    const floor =
+      explicitIdentity && preferences.identity < preferences.gzip ? preferences.identity : 0;
+    const quality = Math.floor(Math.round(preferences.gzip * 1000) * 0.8);
+    preferences.gzip = Math.max(Math.round(floor * 1000) + 1, quality) / 1000;
+  }
   const codings: [string, number][] = [];
   for (const name of ["zstd", "gzip"] as const) {
     if (preferences[name]) codings.push([name, preferences[name]]);
   }
-  if (
-    !preferences.coding ||
-    !preferences.identity ||
-    /(?:^|,)\s*identity\s*(?:;|,|$)/i.test(accept)
-  ) {
+  if (!preferences.coding || !preferences.identity || explicitIdentity) {
     codings.push(["identity", preferences.identity]);
   }
   return codings

@@ -32,7 +32,12 @@ function request(accept: string, extra?: Record<string, string>) {
 
 describe("上游响应编码协商", () => {
   it.each([
-    [null, "zstd, gzip"],
+    [null, "zstd, gzip;q=0.8"],
+    ["zstd,gzip", "zstd, gzip;q=0.8"],
+    ["gzip, zstd, identity;q=0", "zstd, gzip;q=0.8, identity;q=0"],
+    ["*;q=0.5", "zstd;q=0.5, gzip;q=0.4"],
+    ["zstd, gzip, identity;q=0.9", "zstd, gzip;q=0.901, identity;q=0.9"],
+    ["gzip;q=0.001, zstd;q=0.001", "zstd;q=0.001, gzip;q=0.001"],
     ["", "identity"],
     ["identity", "identity"],
     ["gzip, deflate, br", "gzip"],
@@ -44,7 +49,7 @@ describe("上游响应编码协商", () => {
     ["zstd, gzip;q=0.5, identity;q=0", "zstd, gzip;q=0.5, identity;q=0"],
     ["br", "identity"],
     ["*;q=0", "identity;q=0"],
-  ])("只声明客户端接受的编码并保留权重 %s", (accept, expected) => {
+  ])("只声明客户端接受的编码，遵守偏好并在等权时优先 zstd %s", (accept, expected) => {
     const headers = new Headers();
     if (accept !== null) headers.set("accept-encoding", accept);
     expect(upstreamAcceptEncoding("POST", headers)).toBe(expected);
