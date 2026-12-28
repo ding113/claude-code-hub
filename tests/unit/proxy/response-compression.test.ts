@@ -1,6 +1,13 @@
 // @vitest-environment node
 import { Readable } from "node:stream";
-import { createGunzip, createZstdDecompress, gunzipSync, zstdDecompressSync } from "node:zlib";
+import {
+  brotliDecompressSync,
+  createBrotliDecompress,
+  createGunzip,
+  createZstdDecompress,
+  gunzipSync,
+  zstdDecompressSync,
+} from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
 import {
   canEncodeUpload,
@@ -16,7 +23,7 @@ function withResponseCompression(handle: () => Response) {
     const target = { req: { headers: {} }, setHeader: vi.fn() };
     const result: Response = await withEncodingTarget(target, () => route(req));
     const coding = result.headers.get("content-encoding");
-    if (coding === "gzip" || coding === "zstd") {
+    if (coding === "gzip" || coding === "zstd" || coding === "br") {
       expect(target.setHeader).toHaveBeenCalledWith("Content-Encoding", coding);
     }
     return result;
@@ -32,22 +39,26 @@ function request(accept: string, extra?: Record<string, string>) {
 
 describe("上游响应编码协商", () => {
   it.each([
-    [null, "zstd, gzip;q=0.8"],
+    [null, "zstd, br;q=0.9, gzip;q=0.8"],
+    ["gzip, br, zstd", "zstd, br;q=0.9, gzip;q=0.8"],
+    ["zstd, br, gzip;q=0.99", "zstd, br;q=0.991, gzip;q=0.99"],
+    ["br;q=0, gzip, zstd", "zstd, gzip;q=0.8"],
     ["zstd,gzip", "zstd, gzip;q=0.8"],
     ["gzip, zstd, identity;q=0", "zstd, gzip;q=0.8, identity;q=0"],
-    ["*;q=0.5", "zstd;q=0.5, gzip;q=0.4"],
+    ["*;q=0.5", "zstd;q=0.5, br;q=0.45, gzip;q=0.4"],
     ["zstd, gzip, identity;q=0.9", "zstd, gzip;q=0.901, identity;q=0.9"],
     ["gzip;q=0.001, zstd;q=0.001", "zstd;q=0.001, gzip;q=0.001"],
     ["", "identity"],
     ["identity", "identity"],
-    ["gzip, deflate, br", "gzip"],
+    ["gzip, deflate, br", "br, gzip;q=0.8"],
     ["zstd", "zstd"],
     ["x-gzip", "gzip"],
     ["gzip, zstd;q=0.8", "zstd;q=0.8, gzip"],
-    ["zstd;q=0, *;q=0.4", "gzip;q=0.4"],
+    ["zstd;q=0, *;q=0.4", "br;q=0.4, gzip;q=0.32"],
     ["gzip;q=0.4, identity;q=1", "gzip;q=0.4, identity"],
     ["zstd, gzip;q=0.5, identity;q=0", "zstd, gzip;q=0.5, identity;q=0"],
-    ["br", "identity"],
+    ["br", "br"],
+    ["deflate", "identity"],
     ["*;q=0", "identity;q=0"],
   ])("只声明客户端接受的编码，遵守偏好并在等权时优先 zstd %s", (accept, expected) => {
     const headers = new Headers();
@@ -89,16 +100,19 @@ describe("下行压缩", () => {
     ["gzip, ZSTD", "zstd"],
     ["x-gzip", "gzip"],
     ["gzip, zstd;q=0.8", "gzip"],
-    ["zstd;q=0, *;q=0.4", "gzip"],
+    ["zstd;q=0, *;q=0.4", "br"],
+    ["br, gzip, zstd", "zstd"],
+    ["gzip, BR, zstd;q=0.8", "br"],
+    ["gzip, br;q=0.2", "gzip"],
     ["gzip;q=0, *;q=0", null],
     ["gzip;q=0.4, identity;q=1", null],
-    ["zstd;q=bad, br", null],
+    ["zstd;q=bad, br", "br"],
     ["zstd;q=0, gzip;q=0", null],
   ])("遵守权重和通配符 %s", (value, expected) => {
     expect(encodingPreferences(value).coding).toBe(expected);
   });
 
-  it.each(["br, identity;q=0", "*;q=0"])("无共同编码时提前返回 406 %s", async (value) => {
+  it.each(["deflate, identity;q=0", "*;q=0"])("无共同编码时提前返回 406 %s", async (value) => {
     const handle = vi.fn();
     expect((await wrap(handle)(request(value))).status).toBe(406);
     expect(handle).not.toHaveBeenCalled();
@@ -124,7 +138,11 @@ describe("下行压缩", () => {
     }
   );
 
-  it.each(["zstd", "gzip"])("为 JSON 协商 %s 并清理失效的实体头", async (coding) => {
+  it.each([
+    ["zstd", zstdDecompressSync],
+    ["br", brotliDecompressSync],
+    ["gzip", gunzipSync],
+  ] as const)("为 JSON 协商 %s 并清理失效的实体头", async (coding, decode) => {
     const handle = withResponseCompression(() =>
       Response.json(
         { text: "测试" },
@@ -141,11 +159,10 @@ describe("下行压缩", () => {
     const response = await handle(request(coding));
     expect(response.headers.get("content-encoding")).toBe(coding);
     expect(response.headers.get("vary")).toBe("Origin, Accept-Encoding");
-    expect(response.headers.get("accept-encoding")).toBe("zstd, gzip");
+    expect(response.headers.get("accept-encoding")).toBe("zstd, br, gzip");
     for (const key of ["content-length", "etag", "content-digest"]) {
       expect(response.headers.has(key)).toBe(false);
     }
-    const decode = coding === "gzip" ? gunzipSync : zstdDecompressSync;
     expect(JSON.parse(decode(await response.bytes()).toString())).toEqual({ text: "测试" });
   });
 
@@ -187,7 +204,11 @@ describe("下行压缩", () => {
     expect(await response.text()).toBe("ok");
   });
 
-  it.each(["zstd", "gzip"])("%s 逐条刷新 SSE，读到首条时上游仍然打开", async (coding) => {
+  it.each([
+    ["zstd", createZstdDecompress],
+    ["br", createBrotliDecompress],
+    ["gzip", createGunzip],
+  ] as const)("%s 逐条刷新 SSE，读到首条时上游仍然打开", async (coding, createDecoder) => {
     const encoder = new TextEncoder();
     const source = new TransformStream<Uint8Array, Uint8Array>();
     const writer = source.writable.getWriter();
@@ -197,7 +218,7 @@ describe("下行压缩", () => {
           headers: { "content-type": "text/event-stream; charset=utf-8" },
         })
     )(request(coding));
-    const decoder = coding === "gzip" ? createGunzip() : createZstdDecompress();
+    const decoder = createDecoder();
     const decoded = Readable.fromWeb(
       response.body! as import("node:stream/web").ReadableStream
     ).pipe(decoder);

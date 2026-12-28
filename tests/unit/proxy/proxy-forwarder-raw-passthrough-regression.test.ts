@@ -258,7 +258,7 @@ describe("ProxyForwarder raw passthrough regression", () => {
     expect(readBodyText(capturedInit?.body)).toBe(originalBody);
   });
 
-  it("非 raw 请求重新序列化后移除失真的 content-encoding 与 content-length", async () => {
+  it("非 raw 请求重新序列化后使用新的上传编码并清除旧长度", async () => {
     const originalBody = '{\n  "model": "gpt-5.5",\n  "input": [1, 2, 3]\n}\n';
     const session = createRawPassthroughSession(originalBody, {
       "content-encoding": "snappy",
@@ -290,7 +290,7 @@ describe("ProxyForwarder raw passthrough regression", () => {
     await doForward(session, provider, provider.url);
 
     expect(readBodyText(capturedBody)).toBe(JSON.stringify(JSON.parse(originalBody)));
-    expect(capturedHeaders?.get("content-encoding")).toBeNull();
+    expect(capturedHeaders?.get("content-encoding")).toBe("zstd");
     expect(capturedHeaders?.get("content-length")).toBeNull();
   });
 

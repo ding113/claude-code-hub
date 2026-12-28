@@ -60,7 +60,7 @@ func TestCompressedUpload(t *testing.T) {
 	g := &gateway{upstream: newTransportPool()}
 	const plain = `{"model":"old","messages":[1]}`
 	entry := storeFixture(t, g, plain)
-	for _, encoding := range []string{"gzip", "zstd;level=-1", "zstd;level=1", "zstd;level=2", "zstd;level=3"} {
+	for _, encoding := range []string{"br", "gzip", "zstd;level=-1", "zstd;level=1", "zstd;level=2", "zstd;level=3"} {
 		t.Run(encoding, func(t *testing.T) {
 			for _, mapped := range []bool{false, true} {
 				a := attempt{URL: "https://example.invalid/", Method: "POST", UploadEncoding: encoding}

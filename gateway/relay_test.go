@@ -117,7 +117,7 @@ func TestStreamHandoff(t *testing.T) {
 		"direct", "gate", "spill", "no space", "eof", "detached", "detach first", "upstream error",
 		"rejected", "policy canceled", "slow policy", "abort reading", "slow client",
 		"provider idle", "detached idle", "transport timeout", "slow first byte",
-		"gzip", "zstd", "preserve gzip", "preserve zstd",
+		"gzip", "zstd", "br", "to br", "preserve gzip", "preserve zstd", "preserve br",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			storage := &ingress.Storage{Limits: ingress.Limits{Directory: t.TempDir(), Spill: 8192, Prebuffer: 8192}}
@@ -139,7 +139,11 @@ func TestStreamHandoff(t *testing.T) {
 				upCoding, downCoding = "gzip", "zstd"
 			case "zstd":
 				upCoding, downCoding = "zstd", "gzip"
-			case "preserve gzip", "preserve zstd":
+			case "br":
+				upCoding, downCoding = "br", "zstd"
+			case "to br":
+				upCoding, downCoding = "zstd", "br"
+			case "preserve gzip", "preserve zstd", "preserve br":
 				upCoding, downCoding = preserved, preserved
 				storage.Prebuffer = 1
 			}
@@ -218,7 +222,7 @@ func TestStreamHandoff(t *testing.T) {
 			defer controller.Close()
 			r := wireRequest(t, attempt{
 				URL: upstream.URL, Method: "POST", Body: &bodyReference{ID: entry.id},
-				Headers: map[string]string{"Accept-Encoding": "zstd, gzip"},
+				Headers: map[string]string{"Accept-Encoding": "zstd, br, gzip"},
 				Stream: &streamOptions{
 					Owner: entry.id, IdleTimeoutMS: idleMS, Format: "claude",
 					Fixer: &stream.Config{FixEncoding: true, MaxFixSize: 1024},

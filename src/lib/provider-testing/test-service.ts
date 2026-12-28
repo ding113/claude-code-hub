@@ -10,7 +10,7 @@ import { canEncodeUpload } from "@/app/v1/_lib/proxy/response-compression";
 import {
   configuredUpload,
   encodedUpload,
-  negotiatedUploadCoding,
+  sendWithUploadFallback,
 } from "@/app/v1/_lib/proxy/upstream-compression";
 import { mergeResolvedCustomHeaders } from "@/lib/custom-headers";
 import {
@@ -274,19 +274,9 @@ async function runSingleAttempt(
       while (true) {
         attemptStartTime = Date.now();
         firstByteMs = undefined;
-        let response = await send(initial);
-        // 每个探测 URL 独立协商一次，不污染实际转发的供应商缓存。
-        if (compressible && response.status === 415 && !controller.signal.aborted) {
-          const alternative = negotiatedUploadCoding(
-            initial,
-            response.status,
-            response.headers.get("accept-encoding")
-          );
-          if (alternative !== undefined) {
-            await response.body?.cancel();
-            response = await send(alternative);
-          }
-        }
+        const response = compressible
+          ? await sendWithUploadFallback({ coding: initial }, send, controller.signal)
+          : await send(null);
         firstByteMs = Date.now() - attemptStartTime;
 
         const responseBody = await response.text();

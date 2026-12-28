@@ -1,5 +1,5 @@
 import { pipeline, type Readable, type Transform } from "node:stream";
-import { constants, createGunzip } from "node:zlib";
+import { constants, createBrotliDecompress, createGunzip } from "node:zlib";
 import { TTLMap } from "@/lib/cache/ttl-map";
 import { logger } from "@/lib/logger";
 import { zstdDecoder } from "@/lib/zstd-stream";
@@ -11,43 +11,66 @@ import {
   createEncoder,
   encodingPreferences,
   hasNoTransform,
+  isContentCoding,
   isSse,
 } from "./response-compression";
 import { isJsonResponseContentType } from "./response-content-type";
+import { readResponseTextUpTo } from "./response-text";
 
 export interface UploadPlan {
-  key: string;
+  key?: string;
+  providerId?: number;
   coding: ContentCoding | null;
 }
 
-// RFC 9110 §12.5.3：响应中的 Accept-Encoding 只适用于该资源的后续请求。
-// 进程内短期记忆，重启或过期后再次从明文开始协商。
-const uploadSupport = new Map<string, { coding: ContentCoding | null; until: number }>();
+// 仅记忆同一供应商、同一 URL 实测成功的回退编码。过期后重新尝试首选编码。
 const MAX_RESOURCES = 1024;
-
-// 部分供应商忽略 q 值，只要看到 gzip 就会返回禁止转换的 gzip 流。
-// 下一次正常请求只协商 zstd 和明文。不重发 POST，也不改变客户端的解码能力。
-const streamOffers = new TTLMap<string, "try" | "zstd" | "both">({
-  ttlMs: 300_000,
+const ENCODING_TTL_MS = 12 * 60 * 60 * 1000;
+const uploadSupport = new TTLMap<string, ContentCoding | null>({
+  ttlMs: ENCODING_TTL_MS,
   maxSize: MAX_RESOURCES,
 });
 
-export function planStreamEncoding(providerId: number, url: string, headers: Headers) {
+// 部分供应商忽略 q 值，优先返回禁止转换的 gzip 或 br 流。
+// 下一次正常请求只协商 zstd 和明文。不重发 POST，也不改变客户端的解码能力。
+const streamOffers = new TTLMap<string, "try" | "zstd" | "normal">({
+  ttlMs: ENCODING_TTL_MS,
+  maxSize: MAX_RESOURCES,
+});
+
+export function planStreamEncoding(
+  providerId: number,
+  url: string,
+  headers: Headers,
+  clientAccept = headers.get("accept-encoding")
+) {
   const accept = headers.get("accept-encoding");
-  if (!accept) return;
-  const { coding, zstd, gzip, identity } = encodingPreferences(accept);
-  if (coding !== "zstd" || !identity || !gzip || gzip >= zstd) return;
+  if (!accept || !clientAccept) return;
+  const { coding, zstd, br, gzip, identity } = encodingPreferences(accept);
+  const fallback = Math.max(br, gzip);
+  if (coding !== "zstd" || !identity || !fallback || fallback >= zstd) return;
+  // 供应商自定义头或过滤器可能覆盖协商结果，不能据此去掉客户端必需的回退。
+  if (clientAccept !== accept) {
+    const client = encodingPreferences(clientAccept);
+    if (client.coding !== "zstd" || !client.identity) return;
+  }
 
   const key = `${providerId}:${url}`;
   const offer = streamOffers.get(key);
-  if (offer === "both") return;
+  if (offer === "normal") return;
   if (offer) {
-    // 同一资源只让一个并发请求尝试，失败、取消或超时后保留双编码。
-    if (offer === "try") streamOffers.set(key, "both");
-    const preferred = accept.split(",").filter((item) => !/^\s*(?:x-)?gzip\s*(?:;|$)/i.test(item));
-    headers.set("accept-encoding", preferred.join(","));
+    // 同一资源只让一个并发请求尝试，失败、取消或超时后保留常规协商。
+    if (offer === "try") streamOffers.set(key, "normal");
+    const preferred = zstd === 1 ? "zstd" : `zstd;q=${zstd}`;
+    const plain = identity === 1 ? "" : `, identity;q=${identity}`;
+    headers.set("accept-encoding", preferred + plain);
   }
-  return { key, zstdOnly: !!offer };
+  return { key, zstdOnly: !!offer, probing: offer === "try", br, gzip };
+}
+
+function responseCoding(value: string | null) {
+  const coding = parseContentEncoding(value).join(",");
+  return coding === "x-gzip" ? "gzip" : coding;
 }
 
 export function observeStreamEncoding(
@@ -56,12 +79,13 @@ export function observeStreamEncoding(
   headers: Headers,
   original?: string
 ) {
-  if (plan.zstdOnly && status === 406) streamOffers.set(plan.key, "both");
+  if (plan.zstdOnly && status === 406) streamOffers.set(plan.key, "normal");
   if (status !== 200 || !isSse(headers)) return;
-  const coding = original ?? headers.get("content-encoding")?.toLowerCase();
+  const coding = responseCoding(original ?? headers.get("content-encoding"));
   if (plan.zstdOnly) {
-    streamOffers.set(plan.key, coding === "zstd" ? "zstd" : "both");
-  } else if ((coding === "gzip" || coding === "x-gzip") && hasNoTransform(headers)) {
+    if (coding !== "zstd") streamOffers.set(plan.key, "normal");
+    else if (plan.probing) streamOffers.set(plan.key, "zstd");
+  } else if ((coding === "br" || coding === "gzip") && plan[coding] && hasNoTransform(headers)) {
     if (!streamOffers.has(plan.key)) streamOffers.set(plan.key, "try");
   }
 }
@@ -69,12 +93,13 @@ export function observeStreamEncoding(
 export function configuredUpload(
   customHeaders?: Record<string, string> | null
 ): ContentCoding | null {
-  // 只有管理员静态配置才能预先声明上传能力，绝不信任客户端传入或模板复制的编码头。
+  // 仅管理员的静态配置可覆盖首选编码，客户端请求头和模板不能指定上游编码。
   const value = Object.entries(customHeaders ?? {}).find(
     ([name]) => name.toLowerCase() === "content-encoding"
   )?.[1];
   const configured = typeof value === "string" ? value.trim().toLowerCase() : "";
-  return configured === "zstd" || configured === "gzip" ? configured : null;
+  if (configured === "identity") return null;
+  return isContentCoding(configured) ? configured : "zstd";
 }
 
 export function planUpload(
@@ -82,44 +107,81 @@ export function planUpload(
   url: string,
   customHeaders?: Record<string, string> | null
 ): UploadPlan {
-  const initial = configuredUpload(customHeaders);
-  const key = `${providerId}:${initial ?? ""}:${url}`;
+  const configured = configuredUpload(customHeaders);
+  if (!configured) return { providerId, coding: null };
+  const key = `${providerId}:${configured}:${url}`;
   const cached = uploadSupport.get(key);
-  return { key, coding: cached && cached.until > Date.now() ? cached.coding : initial };
+  return { key, providerId, coding: cached === undefined ? configured : cached };
 }
 
-// undefined 表示没有可采纳的声明，null 表示改用明文。
-export function negotiatedUploadCoding(
-  current: ContentCoding | null,
-  status: number,
-  acceptEncoding: string | null
-): ContentCoding | null | undefined {
-  if (acceptEncoding === null || (status !== 415 && (status < 200 || status >= 300))) {
-    return undefined;
-  }
-  const choices = encodingPreferences(acceptEncoding);
-  const { coding } = choices;
-  // 只在上游拒绝原编码且存在可接受的替代项时重试。不能把媒体类型错误当作编码错误。
-  if (status === 415 && (choices[current ?? "identity"] > 0 || (!coding && !choices.identity))) {
-    return undefined;
-  }
-  return coding;
+// 只对明确拒收的请求更换编码。网络错误、限流、模型参数错误和已经开始的生成不能重放。
+async function rejectedUpload(response: Response) {
+  if (response.status === 415 || response.status === 411) return true;
+  if (response.status !== 400 && response.status !== 422) return false;
+  const { text } = await readResponseTextUpTo(response.clone(), 4096);
+  return (
+    /(?:unsupported|invalid|unknown|unrecognized)[ _-]+(?:request[ _-]+)?(?:content[ _-]?encoding|compression)|content[ _-]?encoding.{0,64}(?:unsupported|not supported|invalid)/i.test(
+      text
+    ) ||
+    /failed to decompress|decompression failed|解压失败|不支持的压缩/i.test(text) ||
+    // 不识别 Content-Encoding 的网关可能把压缩后的请求体当成 UTF-8 JSON。
+    /(?:request body|payload).{0,24}(?:invalid json|not valid json|not valid utf-?8)|invalid character .{1,12} looking for beginning of value|invalid[_ ]json(?:[_ ](?:body|payload)|["'.]|$)|could not parse (?:the )?json body/i.test(
+      text
+    )
+  );
 }
 
-export function observeUploadSupport(
+// 未声明能力时先尝试兼容面较广的 gzip。显式声明时只选对方接受的编码。
+const UPLOAD_FALLBACKS = ["gzip", "br"] as const;
+
+// 生产转发与连接测试共用此逻辑，测试不传 key，不会影响线上缓存。
+export async function sendWithUploadFallback(
   plan: UploadPlan,
-  status: number,
-  acceptEncoding: string | null
-): ContentCoding | null {
-  const coding = negotiatedUploadCoding(plan.coding, status, acceptEncoding);
-  if (coding === undefined) return plan.coding;
-  uploadSupport.delete(plan.key);
-  if (uploadSupport.size >= MAX_RESOURCES) {
-    const oldest = uploadSupport.keys().next().value;
-    if (oldest !== undefined) uploadSupport.delete(oldest);
+  send: (coding: ContentCoding | null) => Promise<Response>,
+  signal?: AbortSignal | null
+): Promise<Response> {
+  let coding = plan.coding;
+  let response = await send(coding);
+  if (response.ok) return response;
+  // 曾回退到明文的资源可能后来要求压缩。仅在明确拒绝明文时重试，管理员禁用时不探测。
+  if (!coding && (!plan.key || response.status !== 415)) return response;
+  const rejected = new Set<ContentCoding>();
+  let accept: string | null = null;
+  while (!signal?.aborted && (await rejectedUpload(response))) {
+    if (coding) rejected.add(coding);
+    const hint = response.headers.get("accept-encoding");
+    accept = hint ?? accept;
+    const choices = accept === null ? null : encodingPreferences(accept, rejected);
+    // 415 仍声明支持本次编码，可能拒绝的是媒体类型。
+    if (!coding && !choices) break;
+    if (response.status === 415 && hint !== null && choices?.[coding ?? "identity"]) break;
+    // 流式压缩没有固定长度。411 要求 Content-Length，直接改用原始 JSON。
+    const next: ContentCoding | null =
+      response.status === 411
+        ? null
+        : choices
+          ? choices.coding
+          : (UPLOAD_FALLBACKS.find((item) => !rejected.has(item)) ?? null);
+    if ((!next && (!plan.coding || (choices && !choices.identity))) || signal?.aborted) break;
+    logger.warn("ProxyForwarder: upstream rejected upload compression", {
+      providerId: plan.providerId,
+      status: response.status,
+      rejected: coding ?? "identity",
+      retry: next ?? "identity",
+    });
+    void response.body?.cancel().catch(() => {});
+    coding = next;
+    response = await send(coding);
+    if (!coding) break;
   }
-  uploadSupport.set(plan.key, { coding, until: Date.now() + 300_000 });
-  return coding;
+  if (response.ok && plan.key) {
+    uploadSupport.set(plan.key, coding);
+    logger.info("ProxyForwarder: remembered upload fallback", {
+      providerId: plan.providerId,
+      coding: coding ?? "identity",
+    });
+  }
+  return response;
 }
 
 export function encodedUpload(body: string | Uint8Array, coding: ContentCoding) {
@@ -137,22 +199,25 @@ export function upstreamBody(
   capture?: (coding: ContentCoding) => Transform,
   codexStream = false
 ): ReadableStream<Uint8Array> {
-  const coding = parseContentEncoding(headers.get("content-encoding")).join(",");
-  if (coding !== "gzip" && coding !== "x-gzip" && coding !== "zstd") {
+  const coding = responseCoding(headers.get("content-encoding"));
+  if (!isContentCoding(coding)) {
     return nodeStreamToWebStreamSafe(source, providerId, providerName);
   }
   const decoder =
     coding === "zstd"
       ? zstdDecoder({ params: { [constants.ZSTD_d_windowLogMax]: 23 } })
-      : createGunzip(
-          // Codex 供应商的 SSE 可能缺少类型或使用 application/octet-stream。
-          isSse(headers) || (codexStream && !isJsonResponseContentType(headers.get("content-type")))
-            ? { flush: constants.Z_SYNC_FLUSH, finishFlush: constants.Z_SYNC_FLUSH }
-            : {}
-        );
+      : coding === "br"
+        ? createBrotliDecompress()
+        : createGunzip(
+            // Codex 供应商的 SSE 可能缺少类型或使用 application/octet-stream。
+            isSse(headers) ||
+              (codexStream && !isJsonResponseContentType(headers.get("content-type")))
+              ? { flush: constants.Z_SYNC_FLUSH, finishFlush: constants.Z_SYNC_FLUSH }
+              : {}
+          );
 
   // 双向销毁并向 Web reader 传递错误，不能在 cancel 竞争时调用 end()（#1147）。
-  const tap = capture?.(coding === "x-gzip" ? "gzip" : coding);
+  const tap = capture?.(coding);
   pipeline(tap ? [source, tap, decoder] : [source, decoder], (err) => {
     if (!err) return;
     const expected = [

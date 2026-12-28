@@ -164,6 +164,7 @@ import {
   isCodexResponsesStreamRequest,
   shouldForceCodexResponsesStreamHandling,
 } from "./response-handler";
+import { readResponseTextUpTo } from "./response-text";
 import {
   expandBody,
   forwardWithCore,
@@ -217,9 +218,9 @@ import {
 import {
   encodedUpload,
   observeStreamEncoding,
-  observeUploadSupport,
   planStreamEncoding,
   planUpload,
+  sendWithUploadFallback,
   type UploadPlan,
   upstreamBody,
 } from "./upstream-compression";
@@ -781,85 +782,6 @@ type ProxySessionWithDetailSnapshotRuntime = ProxySession & {
 // - 该检查仅用于“空响应/假 200”启发式判定，不用于业务逻辑解析；
 // - 超过上限时，仍认为“非空”，但会跳过 JSON 内容结构检查（避免截断导致误判）。
 const NON_STREAM_BODY_INSPECTION_MAX_BYTES = 32 * 1024; // 32 KiB
-
-/**
- * 读取响应体文本，但最多读取 `maxBytes` 字节（用于非流式 2xx 的“空响应/假 200”嗅探）。
- *
- * 注意：
- * - 该函数只用于启发式检测，不用于业务逻辑解析；
- * - 超过上限时会 fire-and-forget `cancel()` reader，避免继续占用资源；
- * - cancel() 不使用 await，因为对 tee 分支的 cancel 在推模式大流下可能长时间阻塞；
- * - 调用方应使用 `response.clone()`，避免消费掉原始响应体，影响后续透传/解析。
- */
-async function readResponseTextUpTo(
-  response: Response,
-  maxBytes: number,
-  onChunk?: (value: Uint8Array) => void
-): Promise<{ text: string; truncated: boolean }> {
-  const reader = response.body?.getReader();
-  if (!reader) {
-    return { text: "", truncated: false };
-  }
-
-  const decoder = new TextDecoder();
-  const chunks: string[] = [];
-  let bytesRead = 0;
-  let truncated = false;
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value || value.byteLength === 0) continue;
-      onChunk?.(value);
-
-      const remaining = maxBytes - bytesRead;
-      // 注意：remaining<=0 发生在“已经读到下一块 chunk”之后。
-      // 对启发式嗅探而言，直接标记 truncated 并退出即可（等价于丢弃超出上限的后续字节），
-      // 避免对超出部分做无谓的解码开销。
-      if (remaining <= 0) {
-        truncated = true;
-        break;
-      }
-
-      if (value.byteLength > remaining) {
-        chunks.push(decoder.decode(value.subarray(0, remaining), { stream: true }));
-        bytesRead += remaining;
-        truncated = true;
-        break;
-      }
-
-      chunks.push(decoder.decode(value, { stream: true }));
-      bytesRead += value.byteLength;
-    }
-
-    const flushed = decoder.decode();
-    if (flushed) chunks.push(flushed);
-  } finally {
-    if (truncated) {
-      // Fire-and-forget: do NOT await reader.cancel() here.
-      // On tee'd ReadableStreams backed by push-mode Node streams (e.g. large chunked
-      // responses via nodeStreamToWebStreamSafe), await cancel() can block indefinitely
-      // because the tee controller waits for internal queue drainage while the other
-      // branch has not started consuming yet. This deadlocks the main request path.
-      reader.cancel().catch((cancelErr) => {
-        logger.debug("readResponseTextUpTo: failed to cancel reader", {
-          error: cancelErr,
-        });
-      });
-    }
-
-    try {
-      reader.releaseLock();
-    } catch (releaseErr) {
-      logger.debug("readResponseTextUpTo: failed to release reader lock", {
-        error: releaseErr,
-      });
-    }
-  }
-
-  return { text: chunks.join(""), truncated };
-}
 
 function resolveCacheTtlPreference(
   keyPref: CacheTtlOption,
@@ -4162,10 +4084,14 @@ export class ProxyForwarder {
       processedHeaders.delete("content-length");
       if (uploadPlan.coding) processedHeaders.set("content-encoding", uploadPlan.coding);
     }
-    const streamEncoding =
-      isStreaming && session.headers.has("accept-encoding")
-        ? planStreamEncoding(provider.id, proxyUrl, processedHeaders)
-        : undefined;
+    const streamEncoding = isStreaming
+      ? planStreamEncoding(
+          provider.id,
+          proxyUrl,
+          processedHeaders,
+          session.headers.get("accept-encoding")
+        )
+      : undefined;
 
     if (session.shouldPersistSessionDebugArtifacts()) {
       const detailSnapshotSession = session as ProxySessionWithDetailSnapshotRuntime;
@@ -4350,7 +4276,7 @@ export class ProxyForwarder {
     // ⭐ 始终使用容错流处理以减少 "TypeError: terminated" 错误
     // 背景：undici fetch 的自动解压在流被提前终止时会抛出 "TypeError: terminated"
     // 这个问题不仅影响 Gemini，也影响 Codex 和其他所有供应商
-    // 使用 fetchWithoutAutoDecode 统一处理 gzip 和 zstd。
+    // 使用 fetchWithoutAutoDecode 统一处理 zstd、br 和 gzip。
     // 并通过 nodeStreamToWebStreamSafe 实现容错流转换（捕获错误并优雅关闭）
     const useErrorTolerantFetch = true;
 
@@ -9769,7 +9695,7 @@ export class ProxyForwarder {
    * 当上游服务器忽略 accept-encoding: identity 仍返回 gzip 时，如果 gzip 流被提前终止
    * （如连接关闭），undici 的 Gunzip 会抛出 "TypeError: terminated" 错误。
    *
-   * 解决方案：使用原始响应流，按 Content-Encoding 解压 gzip 或 zstd。
+   * 解决方案：使用原始响应流，按 Content-Encoding 解压 zstd、br 或 gzip。
    */
   private static async fetchWithoutAutoDecode(
     url: string,
@@ -9779,6 +9705,31 @@ export class ProxyForwarder {
     session?: ProxySession,
     deferDetailSnapshotPersistence: boolean = false,
     onUpstreamDispatch?: () => void
+  ): Promise<Response> {
+    onUpstreamDispatch?.();
+    const send = (coding: ContentCoding | null) =>
+      ProxyForwarder.sendWithoutAutoDecode(
+        url,
+        init,
+        providerId,
+        providerName,
+        coding,
+        session,
+        deferDetailSnapshotPersistence
+      );
+    return init.uploadPlan
+      ? sendWithUploadFallback(init.uploadPlan, send, init.signal)
+      : send(null);
+  }
+
+  private static async sendWithoutAutoDecode(
+    url: string,
+    init: UndiciFetchOptions,
+    providerId: number,
+    providerName: string,
+    coding: ContentCoding | null,
+    session: ProxySession | undefined,
+    deferDetailSnapshotPersistence: boolean
   ): Promise<Response> {
     const { FETCH_HEADERS_TIMEOUT: headersTimeout, FETCH_BODY_TIMEOUT: bodyTimeout } =
       getEnvConfig();
@@ -9816,7 +9767,6 @@ export class ProxyForwarder {
       return undefined;
     };
 
-    onUpstreamDispatch?.();
     const viaCore = routingSocket() && !init.dispatcher;
     const owner =
       viaCore &&
@@ -9843,11 +9793,19 @@ export class ProxyForwarder {
               : await getStreamFixerConfig(),
           }
         : undefined;
-    const send = async (coding: ContentCoding | null) => {
-      if (init.uploadPlan) {
-        if (coding) headersObj["content-encoding"] = coding;
-        else delete headersObj["content-encoding"];
+    if (init.uploadPlan) {
+      if (coding) headersObj["content-encoding"] = coding;
+      else delete headersObj["content-encoding"];
+      if (session && coding !== init.uploadPlan.coding) {
+        const snapshot = (session as ProxySessionWithDetailSnapshotRuntime)
+          .detailSnapshotRequestAfter;
+        if (snapshot) {
+          snapshot.headers = new Headers(headersObj);
+          if (!deferDetailSnapshotPersistence) void persistRequestAfterSnapshot(session, snapshot);
+        }
       }
+    }
+    const dispatch = () => {
       if (viaCore) {
         return forwardWithCore(
           url,
@@ -9871,24 +9829,7 @@ export class ProxyForwarder {
         headersTimeout,
       });
     };
-
-    const upload = init.uploadPlan;
-    let undiciRes = await send(upload?.coding ?? null);
-    if (upload) {
-      const observe = (plan: UploadPlan) =>
-        observeUploadSupport(
-          plan,
-          undiciRes.statusCode,
-          undiciRes.headers["accept-encoding"]?.toString() ?? null
-        );
-      const alternative = observe(upload);
-      // 仅在对方明确拒绝请求格式时重新编码一次。成功、断流、超时都不能重放 POST。
-      if (undiciRes.statusCode === 415 && alternative !== upload.coding && !init.signal?.aborted) {
-        undiciRes.body.once("error", () => {}).destroy();
-        undiciRes = await send(alternative);
-        observe({ ...upload, coding: alternative });
-      }
-    }
+    const undiciRes = await dispatch();
 
     // ⭐ 立即为 undici body 添加错误处理，防止 uncaughtException
     // 必须在任何其他操作之前设置，否则 ECONNRESET 等错误会导致 uncaughtException

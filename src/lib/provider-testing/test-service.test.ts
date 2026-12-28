@@ -1,3 +1,4 @@
+import { zstdDecompressSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 const { fetchMock } = vi.hoisted(() => ({
@@ -22,25 +23,23 @@ function createMockResponse(
 ): Response {
   const ok = options?.ok ?? true;
 
-  return {
-    ok,
+  return new Response(responseBody, {
     status: options?.status ?? (ok ? 200 : 400),
     statusText: options?.statusText ?? (ok ? "OK" : "Bad Request"),
     headers: new Headers({
       "content-type": options?.contentType ?? "application/json",
     }),
-    text: async () => responseBody,
-  } as Response;
+  });
 }
 
 function mockJsonResponse(body: unknown): string {
   const responseBody = JSON.stringify(body);
-  fetchMock.mockResolvedValue(createMockResponse(responseBody));
+  fetchMock.mockImplementation(async () => createMockResponse(responseBody));
   return responseBody;
 }
 
 function mockSseResponse(responseBody: string): void {
-  fetchMock.mockResolvedValue(
+  fetchMock.mockImplementation(async () =>
     createMockResponse(responseBody, {
       contentType: "text/event-stream",
     })
@@ -426,7 +425,10 @@ describe("executeProviderTest", () => {
     expect(result.success).toBe(true);
     expect(result.content).toBe("pong");
 
-    const secondBody = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body)) as {
+    const init = fetchMock.mock.calls[1]?.[1];
+    expect(new Headers(init?.headers).get("content-encoding")).toBe("zstd");
+    const wire = new Uint8Array(await new Response(init?.body).arrayBuffer());
+    const secondBody = JSON.parse(zstdDecompressSync(wire).toString()) as {
       stream?: boolean;
     };
     expect(secondBody.stream).toBe(true);

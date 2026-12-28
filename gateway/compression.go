@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/andybalholm/brotli"
 	"github.com/ding113/claude-code-hub/gateway/internal/ingress"
 	"github.com/klauspost/compress/zstd"
 )
@@ -31,6 +32,8 @@ func parseEncoding(value string) (string, int) {
 
 func newEncoder(dst io.Writer, coding string, level int) (streamEncoder, error) {
 	switch coding {
+	case "br":
+		return brotli.NewWriterOptions(dst, brotli.WriterOptions{Quality: 2, LGWin: 17}), nil
 	case "gzip":
 		return gzip.NewWriterLevel(dst, gzip.BestSpeed)
 	case "zstd":
@@ -105,6 +108,8 @@ func (s *gzipStream) Read(p []byte) (int, error) {
 // 不应阻塞 /forward 的响应头或绕过首字节和空闲超时。
 func decodeStream(src io.Reader, coding string) (io.ReadCloser, error) {
 	switch coding {
+	case "br":
+		return io.NopCloser(brotli.NewReader(src)), nil
 	case "gzip", "x-gzip":
 		source := &gzipSource{Reader: src}
 		reader, err := gzip.NewReader(source)
@@ -124,6 +129,10 @@ func decodeStream(src io.Reader, coding string) (io.ReadCloser, error) {
 	}
 }
 
+func supportedCoding(coding string) bool {
+	return coding == "zstd" || coding == "br" || coding == "gzip"
+}
+
 func streamCoding(headers http.Header) (string, bool) {
 	var coding string
 	for token := range strings.SplitSeq(strings.ToLower(strings.Join(headers.Values("Content-Encoding"), ",")), ",") {
@@ -131,7 +140,7 @@ func streamCoding(headers http.Header) (string, bool) {
 		if name == "" || name == "identity" {
 			continue
 		}
-		if coding != "" || (name != "gzip" && name != "x-gzip" && name != "zstd") {
+		if coding != "" || (name != "x-gzip" && !supportedCoding(name)) {
 			return "", false
 		}
 		coding = name

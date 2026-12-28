@@ -172,7 +172,7 @@ func (rs *relays) attach(resp *http.Response) error {
 	}
 	relay := raw.(*streamRelay)
 	reader, writer := io.Pipe()
-	if coding == "gzip" || coding == "zstd" {
+	if supportedCoding(coding) {
 		relay.coding, relay.level = coding, level
 	}
 	// Once claimed, even a canceled response must deliver the writer.

@@ -9,6 +9,7 @@ import {
   encodingPreferences,
   gatewayEncoding,
   hasNoTransform,
+  isContentCoding,
   notAcceptableEncoding,
   prepareClientEncoding,
   STREAM_CODING_HEADER,
@@ -316,7 +317,7 @@ export async function handoffStream(
     const original = observations.headers[STREAM_CODING_HEADER];
     const accept = request?.headers.get("accept-encoding") ?? null;
     const preferences = encodingPreferences(accept);
-    const preserved = original === "gzip" || original === "zstd";
+    const preserved = isContentCoding(original);
     const coding = preserved
       ? accept === null || preferences[original] > 0
         ? original

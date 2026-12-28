@@ -399,32 +399,34 @@ describe("routing control socket", () => {
     await pump.completion;
     expect(metered.join("")).toBe("prefix and final usage");
   });
-  it.each(["zstd, identity;q=0", "gzip"])(
-    "禁止转换的 zstd 直发流按客户端能力处理 %s",
-    async (accept) => {
-      const raw = await callRoutingCore("/stream", { id: "original" });
-      raw.headers["x-cch-routing-encoding"] = "zstd";
-      const response = gateResponse(raw, { status: 200 });
-      if (!response) throw new Error("not parked");
-      const marker = await handoffStream(
-        response,
-        async (source) =>
-          new Response(Readable.toWeb(source) as ReadableStream<Uint8Array>, {
-            headers: { "content-type": "text/event-stream", "cache-control": "no-transform" },
-          }),
-        vi.fn(),
-        new Request("http://local/", { headers: { "accept-encoding": accept } })
-      );
-      if (accept === "gzip") {
-        expect(marker.status).toBe(406);
-        // 先归还直发流给计量分支，待取消传播后再关闭控制连接。
-        await vi.waitFor(() => expect(raw.destroyed).toBe(true));
-      } else {
-        expect(marker.headers.get("x-cch-routing-encoding")).toBe("zstd");
-        await marker.arrayBuffer();
-      }
+  it.each([
+    ["zstd", "zstd, identity;q=0"],
+    ["zstd", "gzip"],
+    ["br", "br, identity;q=0"],
+    ["br", "gzip"],
+  ])("禁止转换的 %s 直发流按客户端能力处理 %s", async (coding, accept) => {
+    const raw = await callRoutingCore("/stream", { id: "original" });
+    raw.headers["x-cch-routing-encoding"] = coding;
+    const response = gateResponse(raw, { status: 200 });
+    if (!response) throw new Error("not parked");
+    const marker = await handoffStream(
+      response,
+      async (source) =>
+        new Response(Readable.toWeb(source) as ReadableStream<Uint8Array>, {
+          headers: { "content-type": "text/event-stream", "cache-control": "no-transform" },
+        }),
+      vi.fn(),
+      new Request("http://local/", { headers: { "accept-encoding": accept } })
+    );
+    if (accept === "gzip") {
+      expect(marker.status).toBe(406);
+      // 先归还直发流给计量分支，待取消传播后再关闭控制连接。
+      await vi.waitFor(() => expect(raw.destroyed).toBe(true));
+    } else {
+      expect(marker.headers.get("x-cch-routing-encoding")).toBe(coding);
+      await marker.arrayBuffer();
     }
-  );
+  });
   it.each(["no-cache, x-no-transform", 'no-cache, ext="no-transform"'])(
     "still appends no-transform when cache-control only contains %s",
     async (cacheControl) => {

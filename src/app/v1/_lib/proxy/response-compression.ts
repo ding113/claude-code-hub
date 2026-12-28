@@ -1,16 +1,37 @@
 import { pipeline, Readable } from "node:stream";
-import { constants, createGzip, createZstdCompress } from "node:zlib";
+import { constants, createBrotliCompress, createGzip, createZstdCompress } from "node:zlib";
 import { encodingTarget } from "../../../../../server-lib/response-encoding";
 import { CORS_HEADERS } from "../cors";
 import { isJsonResponseContentType } from "./response-content-type";
 import { zstdLevel } from "./zstd-level";
 
-export type ContentCoding = "zstd" | "gzip";
-export const ACCEPT_ENCODINGS = "zstd, gzip";
+const CONTENT_CODINGS = ["zstd", "br", "gzip"] as const;
+export type ContentCoding = (typeof CONTENT_CODINGS)[number];
+export const ACCEPT_ENCODINGS = CONTENT_CODINGS.join(", ");
 export const STREAM_CODING_HEADER = "x-cch-routing-encoding";
 export const ENCODING_REJECTED = "NOT_ACCEPTABLE_ENCODING";
 const DIGEST_HEADERS = ["content-md5", "content-digest", "repr-digest", "digest"];
 export const REPRESENTATION_HEADERS = [...DIGEST_HEADERS, "etag"];
+
+export function isContentCoding(value: unknown): value is ContentCoding {
+  return CONTENT_CODINGS.some((coding) => coding === value);
+}
+
+// 仅在等权时拉开偏好，后备编码通常取原权重的 80%，三者等权时中间档取 90%。
+// q 值精度为千分之一，下调后仍要高于客户端指定的所有较低权重。
+function upstreamWeight(name: ContentCoding, prefs: ReturnType<typeof encodingPreferences>) {
+  const weight = prefs[name];
+  const tied = CONTENT_CODINGS.filter((other) => prefs[other] === weight);
+  if (tied[0] === name) return weight;
+  const hasFallback = tied.at(-1) !== name;
+  let floor = 0;
+  for (const q of [prefs.zstd, prefs.br, prefs.gzip, prefs.identity]) {
+    if (q < weight) floor = Math.max(floor, q);
+  }
+  const min = Math.round(floor * 1000) + (hasFallback ? 2 : 1);
+  const preferred = Math.floor((Math.round(weight * 1000) * (hasFallback ? 9 : 8)) / 10);
+  return Math.min(weight, Math.max(min, preferred) / 1000);
+}
 
 export function upstreamAcceptEncoding(method: string, headers: Headers) {
   if (method === "HEAD" || headers.has("range") || hasNoTransform(headers)) return "identity";
@@ -19,16 +40,9 @@ export function upstreamAcceptEncoding(method: string, headers: Headers) {
   // 上游 SSE 可能禁止转换，不能代客户端接受其无法解码的原始帧。
   const preferences = encodingPreferences(accept);
   const explicitIdentity = /(?:^|,)\s*identity\s*(?:;|,|$)/i.test(accept);
-  if (preferences.gzip && preferences.gzip === preferences.zstd) {
-    // 只调整等权的 gzip。HTTP q 值最多三位小数，保留 gzip 回退和明文的相对顺序。
-    const floor =
-      explicitIdentity && preferences.identity < preferences.gzip ? preferences.identity : 0;
-    const quality = Math.floor(Math.round(preferences.gzip * 1000) * 0.8);
-    preferences.gzip = Math.max(Math.round(floor * 1000) + 1, quality) / 1000;
-  }
   const codings: [string, number][] = [];
-  for (const name of ["zstd", "gzip"] as const) {
-    if (preferences[name]) codings.push([name, preferences[name]]);
+  for (const name of CONTENT_CODINGS) {
+    if (preferences[name]) codings.push([name, upstreamWeight(name, preferences)]);
   }
   if (!preferences.coding || !preferences.identity || explicitIdentity) {
     codings.push(["identity", preferences.identity]);
@@ -44,6 +58,12 @@ export function gatewayEncoding(coding: ContentCoding) {
 }
 
 export function createEncoder(coding: ContentCoding, sse = false) {
+  if (coding === "br") {
+    return createBrotliCompress({
+      params: { [constants.BROTLI_PARAM_QUALITY]: 2, [constants.BROTLI_PARAM_LGWIN]: 17 },
+      flush: sse ? constants.BROTLI_OPERATION_FLUSH : constants.BROTLI_OPERATION_PROCESS,
+    });
+  }
   if (coding === "gzip") {
     return createGzip({
       level: constants.Z_BEST_SPEED,
@@ -77,7 +97,7 @@ export function needsOriginalStream(headers: Headers) {
 }
 
 // 不从 UA 推断能力。显式权重优先于通配符，等权时优先 zstd。
-export function encodingPreferences(value: string | null) {
+export function encodingPreferences(value: string | null, excluded?: ReadonlySet<ContentCoding>) {
   const weights = new Map<string, number>();
   for (const entry of value?.toLowerCase().split(",") ?? []) {
     const [name, ...params] = entry.trim().split(/\s*;\s*/);
@@ -86,12 +106,17 @@ export function encodingPreferences(value: string | null) {
   }
   const wildcard = weights.get("*");
   const zstd = weights.get("zstd") ?? wildcard ?? 0;
+  const br = weights.get("br") ?? wildcard ?? 0;
   const gzip = weights.get("gzip") ?? weights.get("x-gzip") ?? wildcard ?? 0;
   const identity = weights.get("identity") ?? (wildcard === 0 ? 0 : 1);
-  const best = Math.max(zstd, gzip);
-  const coding: ContentCoding | null =
-    !best || best < (weights.get("identity") ?? 0) ? null : zstd >= gzip ? "zstd" : "gzip";
-  return { coding, zstd, gzip, identity };
+  const accepted = { zstd, br, gzip, identity };
+  let coding: ContentCoding | null = null;
+  for (const name of CONTENT_CODINGS) {
+    if (!accepted[name] || excluded?.has(name)) continue;
+    if (!coding || accepted[name] > accepted[coding]) coding = name;
+  }
+  if (coding && accepted[coding] < (weights.get("identity") ?? 0)) coding = null;
+  return { coding, ...accepted };
 }
 
 export function clearRepresentationHeaders(headers: Headers) {
@@ -181,8 +206,7 @@ export function withResponseCompression(handle: (req: Request) => Response | Pro
       // Next 在写响应头时才协商内置 gzip，不能对已协商的数据再次编码。
       target.req.headers["accept-encoding"] = "identity";
       const original = headers.get("content-encoding");
-      if (original === "gzip" || original === "zstd")
-        target.setHeader("Content-Encoding", original);
+      if (isContentCoding(original)) target.setHeader("Content-Encoding", original);
     }
     if (!coding || !response.body) {
       // 直到收到响应才知道媒体类型与 no-transform。Go 直发的编码已在交接时确定。
