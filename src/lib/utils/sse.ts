@@ -31,7 +31,9 @@ export function parseSSEData(sseText: string): ParsedSSEEvent[] {
     dataLines = [];
   };
 
-  const lines = sseText.split("\n");
+  // 禁止转换的压缩流未经修复器，SSE 本身允许 CR、LF、CRLF 和开头的 BOM。
+  const text = sseText.charCodeAt(0) === 0xfeff ? sseText.slice(1) : sseText;
+  const lines = text.includes("\r") ? text.split(/\r\n?|\n/) : text.split("\n");
 
   for (const rawLine of lines) {
     const line = rawLine.trimEnd();
@@ -73,7 +75,7 @@ export function isSSEText(text: string): boolean {
   let start = 0;
 
   for (let i = 0; i <= text.length; i += 1) {
-    if (i !== text.length && text.charCodeAt(i) !== 10) continue; // '\n'
+    if (i !== text.length && text.charCodeAt(i) !== 10 && text.charCodeAt(i) !== 13) continue;
 
     const line = text.slice(start, i).trim();
     start = i + 1;

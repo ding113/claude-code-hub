@@ -4,7 +4,7 @@
  * 统一执行模板探测，并在协议不匹配时自动切换到同套件里的下一个模板。
  */
 
-import { arrayBuffer } from "node:stream/consumers";
+import { Readable } from "node:stream";
 import { applyOpencodeSessionHeader } from "@/app/v1/_lib/headers";
 import { canEncodeUpload } from "@/app/v1/_lib/proxy/response-compression";
 import {
@@ -255,11 +255,13 @@ async function runSingleAttempt(
       const compressible = canEncodeUpload(new Headers(plan.headers));
       const initial = compressible ? configuredUpload(config.customHeaders) : null;
       const json = JSON.stringify(plan.body);
-      const send = async (coding: typeof initial) => {
-        const fetchOptions: RequestInit & { dispatcher?: unknown } = {
+      const send = (coding: typeof initial) => {
+        // 与生产转发一样流式上传，探测只接受固定 Content-Length 的服务器。
+        const fetchOptions: RequestInit & { dispatcher?: unknown; duplex?: "half" } = {
           method: "POST",
           headers: coding ? { ...plan.headers, "content-encoding": coding } : plan.headers,
-          body: coding ? await arrayBuffer(encodedUpload(json, coding)) : json,
+          body: coding ? (Readable.toWeb(encodedUpload(json, coding)) as ReadableStream) : json,
+          duplex: "half",
           signal: controller.signal,
         };
         if (dispatcher) fetchOptions.dispatcher = dispatcher;

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { createDemandDrivenResponsePump } from "@/app/v1/_lib/proxy/demand-driven-response-pump";
 import {
   bodyReference,
   callRoutingCore,
@@ -375,6 +376,29 @@ describe("routing control socket", () => {
     expect(marker.headers.get("cache-control")).toBe("no-cache, no-transform");
     await marker.arrayBuffer();
   });
+  it("客户端拒绝直发编码时，首包和尾部用量仍交给计量分支", async () => {
+    const raw = await callRoutingCore("/park", { id: "rejected-encoding" });
+    raw.headers["x-cch-routing-encoding"] = "zstd";
+    const response = gateResponse(raw, { status: 200 });
+    if (!response?.body) throw new Error("not parked");
+    const gate = response.body.getReader();
+    expect((await gate.read()).done).toBe(false);
+    gate.releaseLock();
+    const metered: string[] = [];
+    const pump = createDemandDrivenResponsePump({
+      source: Readable.toWeb(raw) as ReadableStream<Uint8Array>,
+      onChunk: (chunk) => metered.push(new TextDecoder().decode(chunk)),
+    });
+    const result = await handoffStream(
+      response,
+      async () => new Response(pump.stream),
+      vi.fn(),
+      new Request("http://local/", { headers: { "accept-encoding": "gzip" } })
+    );
+    expect(result.status).toBe(406);
+    await pump.completion;
+    expect(metered.join("")).toBe("prefix and final usage");
+  });
   it.each(["zstd, identity;q=0", "gzip"])(
     "禁止转换的 zstd 直发流按客户端能力处理 %s",
     async (accept) => {
@@ -393,7 +417,8 @@ describe("routing control socket", () => {
       );
       if (accept === "gzip") {
         expect(marker.status).toBe(406);
-        expect(raw.destroyed).toBe(true);
+        // 先归还直发流给计量分支，待取消传播后再关闭控制连接。
+        await vi.waitFor(() => expect(raw.destroyed).toBe(true));
       } else {
         expect(marker.headers.get("x-cch-routing-encoding")).toBe("zstd");
         await marker.arrayBuffer();

@@ -8,6 +8,24 @@ function buildSse(events: Array<{ event: string; data: unknown }>): string {
 }
 
 describe("parseUsageFromResponseText (Anthropic/Claude SSE usage)", () => {
+  test.each(["\r", "\r\n", "\n"])("原样直发的 SSE 可按 %j 换行提取用量", (eol) => {
+    const sse = [
+      "\uFEFF: keepalive",
+      "",
+      "event: message_start",
+      'data: {"message":{"usage":{"input_tokens":12}}}',
+      "",
+      "event: message_delta",
+      'data: {"usage":',
+      'data: {"output_tokens":42}}',
+      "",
+    ].join(eol);
+    expect(parseUsageFromResponseText(sse, "anthropic").usageMetrics).toMatchObject({
+      input_tokens: 12,
+      output_tokens: 42,
+    });
+  });
+
   test("prefers message_delta and falls back to message_start for missing fields", () => {
     const sse = buildSse([
       {

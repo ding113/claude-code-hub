@@ -321,24 +321,23 @@ export async function handoffStream(
         ? original
         : null
       : request && prepareClientEncoding(request, observed, headers, preferences.coding);
+    // 首包检查可能已经读取用量。客户端退出或拒收编码时，沿用有时限的后台计量。
+    const detach = () => {
+      if (observations.destroyed || observations.readableDidRead) return;
+      void callRoutingCore("/detach", { id }).then(
+        (reply) => reply.resume(),
+        () => observations.destroy()
+      );
+    };
     if (!coding && (preserved || !preferences.identity)) {
-      observations.destroy();
+      detach();
       void observed.body?.cancel().catch(() => {});
       return notAcceptableEncoding();
     }
     if (preserved) varyOnAcceptEncoding(headers);
     if (coding) headers.set(STREAM_CODING_HEADER, preserved ? coding : gatewayEncoding(coding));
     const reader = observed.body!.getReader();
-    // An abort after gate acceptance can prevent Next's headers from ever
-    // reaching Go. Claim the parked stream for the meter in that case.
-    // The first observation proves it was already claimed by one path.
-    const unbind = bindClientAbortListener(client, () => {
-      if (observations.destroyed || observations.readableDidRead) return;
-      void callRoutingCore("/detach", { id }).then(
-        (reply) => reply.resume(),
-        () => observations.destroy()
-      );
-    });
+    const unbind = bindClientAbortListener(client, detach);
     observations.once("close", unbind);
     const control = new ReadableStream<Uint8Array>({
       start(controller) {

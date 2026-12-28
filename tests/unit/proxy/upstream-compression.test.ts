@@ -47,7 +47,7 @@ describe("上游请求和响应独立协商", () => {
   });
 
   it("按上游响应启用上传压缩，415 仅重新编码一次，错误正文也先解压", async () => {
-    const seen: { coding?: string; body: string; accept?: string }[] = [];
+    const seen: { coding?: string; body: string; accept?: string; transfer?: string }[] = [];
     const server = createServer(async (req, res) => {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(chunk);
@@ -59,6 +59,7 @@ describe("上游请求和响应独立协商", () => {
         coding,
         body: plain.toString(),
         accept: req.headers["accept-encoding"]?.toString(),
+        transfer: req.headers["transfer-encoding"],
       });
       const n = seen.length;
       if (n === 1) res.setHeader("Accept-Encoding", "zstd, gzip");
@@ -122,7 +123,7 @@ describe("上游请求和响应独立协商", () => {
         customHeaders: { "Content-Encoding": "zstd" },
         customPayload: json,
       });
-      expect(seen[6]).toMatchObject({ coding: "zstd", body: json });
+      expect(seen[6]).toMatchObject({ coding: "zstd", body: json, transfer: "chunked" });
       expect(seen[7]).toMatchObject({ coding: undefined, body: json });
       expect(probe.httpStatusCode).toBe(200);
     } finally {
