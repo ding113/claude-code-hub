@@ -14,7 +14,9 @@ import {
 } from "@/app/v1/_lib/proxy/response-compression";
 import type { ProxySession } from "@/app/v1/_lib/proxy/session";
 import {
+  observeStreamEncoding,
   observeUploadSupport,
+  planStreamEncoding,
   planUpload,
   upstreamBody,
   type UploadPlan,
@@ -27,7 +29,10 @@ const forward = (
   ProxyForwarder as unknown as {
     fetchWithoutAutoDecode(
       url: string,
-      init: RequestInit & { uploadPlan: UploadPlan },
+      init: RequestInit & {
+        uploadPlan: UploadPlan;
+        streamEncoding?: ReturnType<typeof planStreamEncoding>;
+      },
       providerId: number,
       providerName: string,
       session?: ProxySession
@@ -138,6 +143,72 @@ describe("上游请求和响应独立协商", () => {
       }
     }
   );
+
+  it("上游忽略权重时在后续请求优先使用 zstd，失去支持后恢复 gzip，不重放 POST", async () => {
+    const seen: string[] = [];
+    const server = createServer((req, res) => {
+      req.resume();
+      const accept = req.headers["accept-encoding"] as string;
+      seen.push(accept);
+      const gzip = accept.includes("gzip");
+      const zstd = !gzip && seen.length <= 3;
+      const event = "data: ok\n\n";
+      res.setHeader("content-type", "text/event-stream");
+      res.setHeader("cache-control", "no-transform");
+      if (gzip || zstd) res.setHeader("content-encoding", gzip ? "gzip" : "zstd");
+      res.end(gzip ? gzipSync(event) : zstd ? zstdCompressSync(event) : event);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const { port } = server.address() as import("node:net").AddressInfo;
+      const url = `http://127.0.0.1:${port}/v1/responses`;
+      const both = "zstd, gzip;q=0.8";
+      for (let i = 0; i < 6; i++) {
+        const headers = new Headers({ "accept-encoding": both });
+        const init = {
+          method: "POST",
+          body: json,
+          headers,
+          streamEncoding: planStreamEncoding(3, url, headers),
+          uploadPlan: planUpload(3, url),
+        };
+        expect(await (await forward(url, init, 3, "test")).text()).toBe("data: ok\n\n");
+      }
+      expect(seen).toEqual([both, "zstd", "zstd", "zstd", both, both]);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("Go 直发按原编码学习，隔离资源和并发尝试，不剥夺必需的 gzip 回退", () => {
+    vi.useFakeTimers();
+    const both = "zstd, gzip;q=0.8";
+    const plan = (accept = both, id = 1, path = "/stream") => {
+      const headers = new Headers({ "accept-encoding": accept });
+      const state = planStreamEncoding(id, path, headers);
+      return { state, accept: headers.get("accept-encoding") };
+    };
+    const sse = new Headers({
+      "content-type": "text/event-stream",
+      "cache-control": "no-transform",
+    });
+    observeStreamEncoding(plan().state!, 200, sse, "gzip");
+    for (const value of ["gzip", "identity", "gzip, zstd;q=0.5", `${both}, identity;q=0`]) {
+      expect(plan(value).accept).toBe(value);
+    }
+    expect(plan(both, 2).accept).toBe(both);
+    expect(plan(both, 1, "/other").accept).toBe(both);
+    const attempt = plan();
+    expect(attempt.accept).toBe("zstd");
+    expect(plan().accept).toBe(both);
+    observeStreamEncoding(attempt.state!, 200, sse, "zstd");
+    expect(plan().accept).toBe("zstd");
+    observeStreamEncoding(plan().state!, 406, new Headers());
+    expect(plan().accept).toBe(both);
+    vi.advanceTimersByTime(300_000);
+    expect(plan().state).toBeDefined();
+  });
 
   it("只采纳同一供应商、同一资源的明确声明，五分钟后重新协商", () => {
     vi.useFakeTimers();

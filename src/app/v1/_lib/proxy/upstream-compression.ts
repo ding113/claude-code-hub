@@ -1,5 +1,6 @@
 import { pipeline, type Readable, type Transform } from "node:stream";
 import { constants, createGunzip } from "node:zlib";
+import { TTLMap } from "@/lib/cache/ttl-map";
 import { logger } from "@/lib/logger";
 import { zstdDecoder } from "@/lib/zstd-stream";
 import { nodeStreamToWebStreamSafe } from "./node-stream-to-web";
@@ -9,6 +10,7 @@ import {
   clearRepresentationHeaders,
   createEncoder,
   encodingPreferences,
+  hasNoTransform,
   isSse,
 } from "./response-compression";
 import { isJsonResponseContentType } from "./response-content-type";
@@ -22,6 +24,47 @@ export interface UploadPlan {
 // 进程内短期记忆，重启或过期后再次从明文开始协商。
 const uploadSupport = new Map<string, { coding: ContentCoding | null; until: number }>();
 const MAX_RESOURCES = 1024;
+
+// 部分供应商忽略 q 值，只要看到 gzip 就会返回禁止转换的 gzip 流。
+// 下一次正常请求只协商 zstd 和明文。不重发 POST，也不改变客户端的解码能力。
+const streamOffers = new TTLMap<string, "try" | "zstd" | "both">({
+  ttlMs: 300_000,
+  maxSize: MAX_RESOURCES,
+});
+
+export function planStreamEncoding(providerId: number, url: string, headers: Headers) {
+  const accept = headers.get("accept-encoding");
+  if (!accept) return;
+  const { coding, zstd, gzip, identity } = encodingPreferences(accept);
+  if (coding !== "zstd" || !identity || !gzip || gzip >= zstd) return;
+
+  const key = `${providerId}:${url}`;
+  const offer = streamOffers.get(key);
+  if (offer === "both") return;
+  if (offer) {
+    // 同一资源只让一个并发请求尝试，失败、取消或超时后保留双编码。
+    if (offer === "try") streamOffers.set(key, "both");
+    const preferred = accept.split(",").filter((item) => !/^\s*(?:x-)?gzip\s*(?:;|$)/i.test(item));
+    headers.set("accept-encoding", preferred.join(","));
+  }
+  return { key, zstdOnly: !!offer };
+}
+
+export function observeStreamEncoding(
+  plan: NonNullable<ReturnType<typeof planStreamEncoding>>,
+  status: number,
+  headers: Headers,
+  original?: string
+) {
+  if (plan.zstdOnly && status === 406) streamOffers.set(plan.key, "both");
+  if (status !== 200 || !isSse(headers)) return;
+  const coding = original ?? headers.get("content-encoding")?.toLowerCase();
+  if (plan.zstdOnly) {
+    streamOffers.set(plan.key, coding === "zstd" ? "zstd" : "both");
+  } else if ((coding === "gzip" || coding === "x-gzip") && hasNoTransform(headers)) {
+    if (!streamOffers.has(plan.key)) streamOffers.set(plan.key, "try");
+  }
+}
 
 export function configuredUpload(
   customHeaders?: Record<string, string> | null

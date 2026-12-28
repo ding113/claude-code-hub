@@ -153,6 +153,7 @@ import {
   canEncodeUpload,
   hasNoTransform,
   needsOriginalStream,
+  STREAM_CODING_HEADER,
   upstreamAcceptEncoding,
 } from "./response-compression";
 import { isJsonResponseContentType, isMalformedJsonResponseBody } from "./response-content-type";
@@ -215,7 +216,9 @@ import {
 } from "./thinking-signature-rectifier";
 import {
   encodedUpload,
+  observeStreamEncoding,
   observeUploadSupport,
+  planStreamEncoding,
   planUpload,
   type UploadPlan,
   upstreamBody,
@@ -1816,6 +1819,7 @@ interface UndiciFetchOptions extends RequestInit {
   dispatcher?: Dispatcher;
   routingHttp2?: boolean;
   uploadPlan?: UploadPlan;
+  streamEncoding?: ReturnType<typeof planStreamEncoding>;
   preserveUnderscores?: boolean;
 }
 
@@ -4158,6 +4162,10 @@ export class ProxyForwarder {
       processedHeaders.delete("content-length");
       if (uploadPlan.coding) processedHeaders.set("content-encoding", uploadPlan.coding);
     }
+    const streamEncoding =
+      isStreaming && session.headers.has("accept-encoding")
+        ? planStreamEncoding(provider.id, proxyUrl, processedHeaders)
+        : undefined;
 
     if (session.shouldPersistSessionDebugArtifacts()) {
       const detailSnapshotSession = session as ProxySessionWithDetailSnapshotRuntime;
@@ -4320,6 +4328,7 @@ export class ProxyForwarder {
       method: session.method,
       preserveUnderscores: isGemini,
       uploadPlan,
+      streamEncoding,
       headers: processedHeaders,
       signal: transportController.signal, // 使用组合信号
       ...(requestBody ? { body: requestBody } : {}),
@@ -9922,6 +9931,17 @@ export class ProxyForwarder {
       } else {
         responseHeaders.append(key, value);
       }
+    }
+
+    if (init.streamEncoding) {
+      // Go 直发流的计量副本没有 Content-Encoding，原始编码只在控制通道可见。
+      const original = viaCore && stream ? undiciRes.headers[STREAM_CODING_HEADER] : undefined;
+      observeStreamEncoding(
+        init.streamEncoding,
+        undiciRes.statusCode,
+        responseHeaders,
+        typeof original === "string" ? original : undefined
+      );
     }
 
     if (session?.shouldPersistSessionDebugArtifacts()) {
