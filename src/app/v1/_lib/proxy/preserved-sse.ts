@@ -34,6 +34,8 @@ export function takeOriginal(response: Response) {
 export class PreservedSse {
   private lease = getMemoryGovernor().tryLease(0, "gate");
   private buffered = 0;
+  private prefix: Buffer[] = [];
+  private nextPrefix = 0;
   private pending?: () => void;
   private clientDeadline?: NodeJS.Timeout;
   private reader?: ReadableStreamDefaultReader<Uint8Array>;
@@ -49,6 +51,7 @@ export class PreservedSse {
     },
     pull: () => {
       if (!this.reader) return;
+      if (this.sendPrefixChunk()) return;
       // 队列清空才归还首包额度。close() 本身不会丢弃仍未被读走的块。
       if (this.finished) this.controller.close();
       this.release();
@@ -70,11 +73,12 @@ export class PreservedSse {
           return done(this.failure);
         }
       }
-      this.controller.enqueue(chunk);
-      if (this.reader && (this.controller.desiredSize ?? 0) <= 0) {
+      if (!this.reader || this.prefix.length) this.prefix.push(chunk);
+      else this.controller.enqueue(chunk);
+      if (this.reader && (this.prefix.length || (this.controller.desiredSize ?? 0) <= 0)) {
         this.pausedAt = performance.now();
         this.pending = () => done(null, chunk);
-        this.watchClient();
+        if (!this.prefix.length) this.watchClient();
       } else {
         done(null, chunk);
       }
@@ -94,14 +98,21 @@ export class PreservedSse {
     originals.set(response, this);
   }
 
-  // 与普通响应共用停读期限。仅在有等待消费的字节时计时。
+  // Web 队列只放一个块，让每次读取都触发 pull，按最后一次消费时间刷新停读期限。
+  private sendPrefixChunk() {
+    if (this.nextPrefix >= this.prefix.length) return false;
+    this.controller.enqueue(this.prefix[this.nextPrefix++]);
+    this.watchClient();
+    return true;
+  }
+
   private watchClient() {
-    if (this.clientDeadline) return;
-    const before = this.controller.desiredSize;
+    if (this.clientDeadline) {
+      this.clientDeadline.refresh();
+      return;
+    }
     this.clientDeadline = setTimeout(() => {
       this.clientDeadline = undefined;
-      const after = this.controller.desiredSize;
-      if (after !== null && before !== null && after > before) return this.watchClient();
       const error = new DOMException("Client stopped reading the encoded response", "AbortError");
       this.detach(error);
       if (!this.finished) void this.reader?.cancel(error).catch(() => {});
@@ -110,6 +121,8 @@ export class PreservedSse {
   }
 
   private release() {
+    this.prefix.length = 0;
+    this.nextPrefix = 0;
     if (this.clientDeadline) {
       clearTimeout(this.clientDeadline);
       this.clientDeadline = undefined;
@@ -154,7 +167,7 @@ export class PreservedSse {
     }
     varyOnAcceptEncoding(headers);
     this.reader = observed.body!.getReader();
-    if ((this.controller.desiredSize ?? 1) <= 0) this.watchClient();
+    this.sendPrefixChunk();
     void this.drain(this.reader);
     return new Response(this.wire, { status: observed.status, headers });
   }
@@ -165,7 +178,11 @@ export class PreservedSse {
         // 计费、回放和协议检查复用原响应处理器，客户端只收到压缩流。
       }
       this.finished = true;
-      if (!this.canceled && this.controller.desiredSize === 1) {
+      if (
+        !this.canceled &&
+        this.nextPrefix === this.prefix.length &&
+        this.controller.desiredSize === 1
+      ) {
         this.controller.close();
         this.release();
       }

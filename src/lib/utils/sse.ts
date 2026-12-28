@@ -4,7 +4,9 @@ import type { ParsedSSEEvent } from "@/types/message";
 export function readSSEDataField(line: string, repair = false): string | null {
   if (line.startsWith("data:")) return line.slice(5);
   if (!repair) return null;
-  const field = /^data[ \t]*:/i.exec(line);
+  // 对齐 SseFixer 的两类修复：大小写变体，或小写 data 后多出空白。
+  if (/^data:/i.test(line)) return line.slice(5);
+  const field = /^data[ \t]+:/.exec(line);
   return field ? line.slice(field[0].length) : null;
 }
 

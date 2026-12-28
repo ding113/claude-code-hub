@@ -3922,6 +3922,7 @@ export class ProxyResponseHandler {
         : Number.POSITIVE_INFINITY;
 
     const armIdleTimer = (onIdle: () => void) => watchStreamIdle(onIdle, idleTimeoutMs, original);
+    let encodingRejected = false;
     let processedStream: ReadableStream<Uint8Array> = response.body;
     const interpretsStreamProtocol = session.getEndpointPolicy().kind !== "raw_passthrough";
     const repairDataFields = !!(
@@ -4013,6 +4014,7 @@ export class ProxyResponseHandler {
         };
         const startPassthroughDrain = (reason?: unknown) => {
           if (passthroughPump.getState() === "closed") return;
+          if (reason === ENCODING_REJECTED) encodingRejected = true;
           if (passthroughClientDetached) {
             passthroughPump.startDrain(reason);
             return;
@@ -4361,7 +4363,7 @@ export class ProxyResponseHandler {
               discoveryLeaseLifecycle,
               streamProtocolObserver?.finish() ??
                 (meteringSnapshot ? protocolObservationFromMetering(meteringSnapshot) : null),
-              abortReason,
+              encodingRejected ? ENCODING_REJECTED : abortReason,
               passthroughFirstByteSeen
             );
             latestCommitSideEffects = finalized.commitSideEffects;
@@ -4437,7 +4439,7 @@ export class ProxyResponseHandler {
                 clientAborted,
                 discoveryLeaseLifecycle,
                 meteringSnapshot ? protocolObservationFromMetering(meteringSnapshot) : null,
-                abortReason,
+                encodingRejected ? ENCODING_REJECTED : abortReason,
                 passthroughFirstByteSeen
               );
               latestCommitSideEffects = finalized.commitSideEffects;
@@ -4818,7 +4820,6 @@ export class ProxyResponseHandler {
         (clientAbortDrainMode === "replay"
           ? metering.replayDrainComplete
           : metering.drainComplete));
-    let encodingRejected = false;
     const handleClientAbort = (reason?: unknown) => {
       if (responsePump?.getState() === "closed") return;
       if (reason === ENCODING_REJECTED) {
@@ -5346,6 +5347,7 @@ export class ProxyResponseHandler {
             await recordAffinityWinner(session, winnerProviderId);
           });
         } else if (
+          !encodingRejected &&
           !finalized.isIncompleteCompletion &&
           session.affinity &&
           providerIdForPersistence &&

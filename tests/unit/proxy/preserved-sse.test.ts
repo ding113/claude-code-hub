@@ -144,6 +144,28 @@ describe("Node 禁止转换的压缩 SSE", () => {
     }
   });
 
+  it("多块首包从最后一次消费开始计算停读期限", async () => {
+    vi.useFakeTimers();
+    try {
+      const { source, response } = incoming("gzip");
+      const first = gzipSync("data: first\n\n");
+      source.write(first);
+      source.write(gzipSync("data: second\n\n"));
+      source.write(gzipSync("data: third\n\n"));
+      const client = takeOriginal(response)!.deliver(new Request("http://local/"), response);
+      const reader = client.body!.getReader();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect((await reader.read()).value).toEqual(first);
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(source.destroyed).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(reader.read()).rejects.toMatchObject({ name: "AbortError" });
+      expect(source.destroyed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("客户端长期停读时释放压缩管道", async () => {
     vi.useFakeTimers();
     try {

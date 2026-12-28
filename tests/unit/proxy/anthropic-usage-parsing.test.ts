@@ -12,6 +12,10 @@ describe("parseUsageFromResponseText (Anthropic/Claude SSE usage)", () => {
     const sse = 'event: message_delta\ndata : {"usage":{"output_tokens":42}}\n\n';
     expect(parseUsageFromResponseText(sse, "anthropic").usageMetrics).toBeNull();
     expect(parseUsageFromResponseText(sse, "anthropic", true).usageMetrics?.output_tokens).toBe(42);
+    const mixed = `${sse.replace("data :", "DATA:").trimEnd()}\nData : ignored\n\n`;
+    expect(parseUsageFromResponseText(mixed, "anthropic", true).usageMetrics?.output_tokens).toBe(
+      42
+    );
   });
 
   test.each(["\r", "\r\n", "\n"])("原样直发的 SSE 可按 %j 换行提取用量", (eol) => {
