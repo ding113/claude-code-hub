@@ -150,17 +150,21 @@ func noTransform(headers http.Header) bool {
 	return false
 }
 
-// 禁止转换的压缩 SSE 保留原始字节。与明文首包共享内存及落盘预算，
-// 每次解码读取结束后再发送，避免客户端背压计入供应商读取超时。
+// 禁止转换的压缩 SSE 仅在门控期间缓存原始字节。交接后直接写到客户端。
 type encodedStream struct {
 	io.Reader
 	pending   *ingress.Prefix
 	chunkSize int
+	send      func([]byte)
 }
 
 func (s *encodedStream) Read(p []byte) (int, error) {
-	if s.pending == nil {
-		return s.Reader.Read(p)
+	if s.send != nil {
+		n, err := s.Reader.Read(p)
+		if n > 0 {
+			s.send(p[:n])
+		}
+		return n, err
 	}
 	n, err := s.Reader.Read(p[:min(len(p), s.chunkSize)])
 	if n > 0 {

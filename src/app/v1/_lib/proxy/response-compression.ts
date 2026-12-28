@@ -1,6 +1,7 @@
 import { pipeline, Readable } from "node:stream";
 import { constants, createGzip, createZstdCompress } from "node:zlib";
 import { encodingTarget } from "../../../../../server-lib/response-encoding";
+import { CORS_HEADERS } from "../cors";
 import { isJsonResponseContentType } from "./response-content-type";
 import { zstdLevel } from "./zstd-level";
 
@@ -8,6 +9,7 @@ export type ContentCoding = "zstd" | "gzip";
 export const ACCEPT_ENCODINGS = "zstd, gzip";
 export const STREAM_CODING_HEADER = "x-cch-routing-encoding";
 const DIGEST_HEADERS = ["content-md5", "content-digest", "repr-digest", "digest"];
+export const REPRESENTATION_HEADERS = [...DIGEST_HEADERS, "etag"];
 
 export function upstreamAcceptEncoding(method: string, headers: Headers) {
   return method === "HEAD" || headers.has("range") || hasNoTransform(headers)
@@ -40,8 +42,17 @@ export function createEncoder(coding: ContentCoding, sse = false) {
   });
 }
 
-export function isSse(headers: Headers) {
+function isSse(headers: Headers) {
   return /^text\/event-stream\s*(?:;|$)/i.test(headers.get("content-type") ?? "");
+}
+
+export function needsOriginalStream(headers: Headers) {
+  return (
+    headers.has("content-encoding") &&
+    hasNoTransform(headers) &&
+    isSse(headers) &&
+    !!encodingTarget()
+  );
 }
 
 // 不从 UA 推断能力。显式权重优先于通配符，等权时优先 zstd。
@@ -54,7 +65,7 @@ export function encodingPreferences(value: string | null) {
   }
   const wildcard = weights.get("*");
   const zstd = weights.get("zstd") ?? wildcard ?? 0;
-  const gzip = weights.get("gzip") ?? wildcard ?? 0;
+  const gzip = weights.get("gzip") ?? weights.get("x-gzip") ?? wildcard ?? 0;
   const identity = weights.get("identity") ?? (wildcard === 0 ? 0 : 1);
   const best = Math.max(zstd, gzip);
   const coding: ContentCoding | null =
@@ -64,8 +75,7 @@ export function encodingPreferences(value: string | null) {
 
 export function clearRepresentationHeaders(headers: Headers) {
   headers.delete("content-length");
-  headers.delete("etag");
-  for (const name of DIGEST_HEADERS) headers.delete(name);
+  for (const name of REPRESENTATION_HEADERS) headers.delete(name);
 }
 
 // 已绑定摘要的正文不能在最后一步改变字节，否则上游无法验证。
@@ -74,7 +84,7 @@ export function canEncodeUpload(headers: Headers) {
 }
 
 export function notAcceptableEncoding() {
-  return new Response(null, { status: 406, headers: { vary: "Accept-Encoding" } });
+  return new Response(null, { status: 406, headers: { ...CORS_HEADERS, vary: "Accept-Encoding" } });
 }
 
 export function hasNoTransform(headers: Headers): boolean {
@@ -148,11 +158,15 @@ export function withResponseCompression(handle: (req: Request) => Response | Pro
     if (target) {
       // Next 在写响应头时才协商内置 gzip，不能对已协商的数据再次编码。
       target.req.headers["accept-encoding"] = "identity";
+      const original = headers.get("content-encoding");
+      if (original === "gzip" || original === "zstd")
+        target.setHeader("Content-Encoding", original);
     }
     if (!coding || !response.body) {
       // 直到收到响应才知道媒体类型与 no-transform。Go 直发的编码已在交接时确定。
       if (
         requiresCoding &&
+        (target || !preferences.gzip || hasNoTransform(headers)) &&
         response.body &&
         !headers.has(STREAM_CODING_HEADER) &&
         (!headers.has("content-encoding") ||

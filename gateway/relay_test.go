@@ -231,7 +231,11 @@ func TestStreamHandoff(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer obs.Body.Close()
-			if obs.Header.Get("Content-Encoding") != "" || obs.Header.Get("ETag") != "" || obs.Header.Get(streamCodingHeader) != preserved {
+			wantETag := ""
+			if preserved != "" {
+				wantETag = "old"
+			}
+			if obs.Header.Get("Content-Encoding") != "" || obs.Header.Get("ETag") != wantETag || obs.Header.Get(streamCodingHeader) != preserved {
 				t.Fatal(obs.Header)
 			}
 			id := obs.Header.Get(streamHeader)

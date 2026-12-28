@@ -145,12 +145,14 @@ import {
   syncOpenAIImageMultipartFromLogicalBody,
   validateOpenAIImageRequest,
 } from "./openai-image-compat";
+import { PreservedSse, transferOriginal } from "./preserved-sse";
 import { ProxyProviderResolver } from "./provider-selector";
 import { abortReplayOwnership, releaseReplayOwnership } from "./replay/replay-spool";
 import {
   type ContentCoding,
   canEncodeUpload,
   hasNoTransform,
+  needsOriginalStream,
   upstreamAcceptEncoding,
 } from "./response-compression";
 import { isJsonResponseContentType, isMalformedJsonResponseBody } from "./response-content-type";
@@ -2375,6 +2377,7 @@ export class ProxyForwarder {
                       headers: response.headers,
                     }
                   );
+                  transferOriginal(response, streamingResponse);
                 }
               }
             }
@@ -3505,7 +3508,7 @@ export class ProxyForwarder {
         (lease as StreamGatePrebufferLease | null)?.release();
         lease = null;
       }
-      return lease ? prepareGateResponse(response, lease) : response;
+      return lease ? transferOriginal(response, prepareGateResponse(response, lease)) : response;
     } catch (error) {
       (lease as StreamGatePrebufferLease | null)?.release();
       throw error;
@@ -9970,15 +9973,36 @@ export class ProxyForwarder {
 
     const bodyless = init.method === "HEAD" || [204, 205, 304].includes(undiciRes.statusCode);
     if (bodyless) rawBody.resume();
+    // 串行、同协议的 SSE 可以原样直发。格式转换、并发候选和 WebSocket 有各自的输出协议。
+    let original: PreservedSse | undefined;
+    const capture =
+      undiciRes.statusCode === 200 &&
+      needsOriginalStream(responseHeaders) &&
+      !deferDetailSnapshotPersistence &&
+      session?.provider &&
+      !isWebsocketClientRequest(session.headers) &&
+      mapProviderTypeToFamily(session.provider.providerType) ===
+        mapClientFormatToProtocolFamily(session.originalFormat)
+        ? (coding: ContentCoding) => {
+            original = new PreservedSse(
+              coding,
+              new Headers(responseHeaders),
+              resolveStreamGateCaps().prebufferByteCap
+            );
+            return original.tap;
+          }
+        : undefined;
     const bodyStream = bodyless
       ? null
-      : upstreamBody(rawBody, responseHeaders, providerId, providerName);
+      : upstreamBody(rawBody, responseHeaders, providerId, providerName, capture);
 
-    return new Response(bodyStream, {
+    const response = new Response(bodyStream, {
       status: undiciRes.statusCode,
       // 未知/非标准状态码不应兜底为 OK（避免误导客户端日志与调试）
       statusText: STATUS_CODES[undiciRes.statusCode] ?? "",
       headers: responseHeaders,
     });
+    original?.bind(response);
+    return response;
   }
 }

@@ -34,12 +34,17 @@ describe("下行压缩", () => {
     const result = await wrap(() => Response.json({ ok: true }))(request("zstd"));
     expect(result.headers.has("content-encoding")).toBe(false);
     expect(await result.json()).toEqual({ ok: true });
+    const delegated = await wrap(() => Response.json({ text: "x".repeat(2048) }))(
+      request("gzip, identity;q=0")
+    );
+    expect(delegated.status).toBe(200);
   });
 
   it.each([
     [null, null],
     ["", null],
     ["gzip, ZSTD", "zstd"],
+    ["x-gzip", "gzip"],
     ["gzip, zstd;q=0.8", "gzip"],
     ["zstd;q=0, *;q=0.4", "gzip"],
     ["gzip;q=0, *;q=0", null],
@@ -65,6 +70,7 @@ describe("下行压缩", () => {
         })
     )(request("gzip, identity;q=0"));
     expect(response.status).toBe(406);
+    expect(response.headers.get("access-control-allow-origin")).toBe("*");
     expect(cancel).toHaveBeenCalledOnce();
   });
 

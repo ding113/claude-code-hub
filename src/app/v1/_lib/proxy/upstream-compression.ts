@@ -1,4 +1,4 @@
-import { pipeline, type Readable } from "node:stream";
+import { pipeline, type Readable, type Transform } from "node:stream";
 import { constants, createGunzip } from "node:zlib";
 import { logger } from "@/lib/logger";
 import { zstdDecoder } from "@/lib/zstd-stream";
@@ -9,8 +9,8 @@ import {
   clearRepresentationHeaders,
   createEncoder,
   encodingPreferences,
-  isSse,
 } from "./response-compression";
+import { isJsonResponseContentType } from "./response-content-type";
 
 export interface UploadPlan {
   key: string;
@@ -89,7 +89,8 @@ export function upstreamBody(
   source: Readable,
   headers: Headers,
   providerId: number,
-  providerName: string
+  providerName: string,
+  capture?: (coding: ContentCoding) => Transform
 ): ReadableStream<Uint8Array> {
   const coding = parseContentEncoding(headers.get("content-encoding")).join(",");
   if (coding !== "gzip" && coding !== "x-gzip" && coding !== "zstd") {
@@ -99,13 +100,15 @@ export function upstreamBody(
     coding === "zstd"
       ? zstdDecoder({ params: { [constants.ZSTD_d_windowLogMax]: 23 } })
       : createGunzip(
-          isSse(headers)
-            ? { flush: constants.Z_SYNC_FLUSH, finishFlush: constants.Z_SYNC_FLUSH }
-            : {}
+          // Codex 供应商的 SSE 可能缺少类型或使用 application/octet-stream。
+          isJsonResponseContentType(headers.get("content-type"))
+            ? {}
+            : { flush: constants.Z_SYNC_FLUSH, finishFlush: constants.Z_SYNC_FLUSH }
         );
 
   // 双向销毁并向 Web reader 传递错误，不能在 cancel 竞争时调用 end()（#1147）。
-  pipeline(source, decoder, (err) => {
+  const tap = capture?.(coding === "x-gzip" ? "gzip" : coding);
+  pipeline(tap ? [source, tap, decoder] : [source, decoder], (err) => {
     if (!err) return;
     const expected = [
       "ECONNRESET",

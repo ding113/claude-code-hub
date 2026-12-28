@@ -352,23 +352,28 @@ gate:
 		_, err := w.Write(p)
 		return err
 	}
-	flush := func() error {
-		if wire != nil && wire.pending != nil {
-			if err := wire.pending.Replay(buf, send); err != nil {
-				return err
-			}
-			if !attached {
-				wire.pending = nil
-			}
-		}
-		return rc.Flush()
-	}
 	if err := prefix.Replay(buf, func(chunk []byte) error {
 		return fixer.Push(chunk, false, emit)
 	}); err != nil {
 		return err
 	}
-	if err := flush(); err != nil {
+	if wire != nil {
+		if err := wire.pending.Replay(buf, send); err != nil {
+			return err
+		}
+		wire.send = func(p []byte) {
+			if !attached {
+				return
+			}
+			// 原始字节由解码器读取时直发。慢客户端写入不计入上游读取超时。
+			if deadline != nil {
+				deadline.Stop()
+				defer deadline.Reset(readTimeout)
+			}
+			_ = send(p)
+		}
+	}
+	if err := rc.Flush(); err != nil {
 		return err
 	}
 	// Node owns the gate and first-byte timeout. After the first byte,
@@ -389,7 +394,7 @@ gate:
 		if err := fixer.Push(chunk, false, emit); err != nil {
 			return err
 		}
-		if err := flush(); err != nil {
+		if err := rc.Flush(); err != nil {
 			return err
 		}
 	}

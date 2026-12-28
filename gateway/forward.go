@@ -257,9 +257,10 @@ func (g *gateway) forward(w http.ResponseWriter, r *http.Request) {
 			if noTransform(resp.Header) {
 				// 控制连接读取明文，原始编码仅用于客户端直发。
 				w.Header().Set(streamCodingHeader, strings.TrimPrefix(coding, "x-"))
-			}
-			for _, field := range []string{"Content-MD5", "Content-Digest", "Repr-Digest", "Digest", "ETag"} {
-				w.Header().Del(field)
+			} else {
+				for _, field := range []string{"Content-MD5", "Content-Digest", "Repr-Digest", "Digest", "ETag"} {
+					w.Header().Del(field)
+				}
 			}
 		}
 		if err := g.serveStream(ctx, cancel, w, resp, a.Stream, coding); err != nil {

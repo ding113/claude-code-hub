@@ -76,6 +76,7 @@ import {
 import { isDiscoveryProtocolErrorPayload } from "./discovery-validity";
 import { isClientAbortError, isTransportError } from "./errors";
 import { nodeStreamToWebStreamSafe } from "./node-stream-to-web";
+import { takeOriginal } from "./preserved-sse";
 import {
   abortReplayOwnership,
   createReplaySpoolIfOwner,
@@ -2812,7 +2813,9 @@ export class ProxyResponseHandler {
       );
     }
 
-    return await ProxyResponseHandler.handleStream(session, fixedResponse);
+    const observed = await ProxyResponseHandler.handleStream(session, fixedResponse);
+    const original = takeOriginal(response);
+    return original ? original.deliver(session.context.req.raw, observed) : observed;
   }
 
   private static async handleNonStream(
