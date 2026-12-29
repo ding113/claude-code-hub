@@ -45,7 +45,12 @@ export function upstreamAcceptEncoding(method: string, headers: Headers) {
   for (const name of CONTENT_CODINGS) {
     if (preferences[name]) codings.push([name, upstreamWeight(name, preferences)]);
   }
-  if (!preferences.coding || !preferences.identity || explicitIdentity) {
+  // 能在下行压缩时，允许供应商返回明文，在交付时检查客户端的编码要求。
+  // 直接运行 next dev 时只能委托 Next 压缩 gzip。
+  const forwardIdentityPreference = preferences.identity
+    ? explicitIdentity
+    : !preferences.gzip && !encodingTarget();
+  if (!preferences.coding || forwardIdentityPreference) {
     codings.push(["identity", preferences.identity]);
   }
   return codings

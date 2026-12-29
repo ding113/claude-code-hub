@@ -44,7 +44,7 @@ describe("上游响应编码协商", () => {
     ["zstd, br, gzip;q=0.99", "zstd, br;q=0.991, gzip;q=0.99"],
     ["br;q=0, gzip, zstd", "zstd, gzip;q=0.8"],
     ["zstd,gzip", "zstd, gzip;q=0.8"],
-    ["gzip, zstd, identity;q=0", "zstd, gzip;q=0.8, identity;q=0"],
+    ["gzip, zstd, identity;q=0", "zstd, gzip;q=0.8"],
     ["*;q=0.5", "zstd;q=0.5, br;q=0.45, gzip;q=0.4"],
     ["zstd, gzip, identity;q=0.9", "zstd, gzip;q=0.901, identity;q=0.9"],
     ["gzip;q=0.001, zstd;q=0.001", "zstd;q=0.001, gzip;q=0.001"],
@@ -56,11 +56,11 @@ describe("上游响应编码协商", () => {
     ["gzip, zstd;q=0.8", "zstd;q=0.8, gzip"],
     ["zstd;q=0, *;q=0.4", "br;q=0.4, gzip;q=0.32"],
     ["gzip;q=0.4, identity;q=1", "gzip;q=0.4, identity"],
-    ["zstd, gzip;q=0.5, identity;q=0", "zstd, gzip;q=0.5, identity;q=0"],
+    ["zstd, gzip;q=0.5, identity;q=0", "zstd, gzip;q=0.5"],
     ["br", "br"],
     ["deflate", "identity"],
     ["*;q=0", "identity;q=0"],
-  ])("只声明客户端接受的编码，遵守偏好并在等权时优先 zstd %s", (accept, expected) => {
+  ])("按客户端偏好协商压缩格式，等权时优先 zstd %s", (accept, expected) => {
     const headers = new Headers();
     if (accept !== null) headers.set("accept-encoding", accept);
     expect(upstreamAcceptEncoding("POST", headers)).toBe(expected);
@@ -78,6 +78,8 @@ describe("上游响应编码协商", () => {
 
 describe("下行压缩", () => {
   it("没有原生响应时由 Next 处理，避免返回缺少编码头的二进制正文", async () => {
+    const zstdOnly = request("zstd, identity;q=0");
+    expect(upstreamAcceptEncoding(zstdOnly.method, zstdOnly.headers)).toBe("zstd, identity;q=0");
     const result = await wrap(() => Response.json({ ok: true }))(request("zstd"));
     expect(result.headers.has("content-encoding")).toBe(false);
     expect(await result.json()).toEqual({ ok: true });
@@ -166,13 +168,20 @@ describe("下行压缩", () => {
     expect(JSON.parse(decode(await response.bytes()).toString())).toEqual({ text: "测试" });
   });
 
-  it("上游显式标注 identity 时仍能为要求压缩的客户端编码", async () => {
-    const response = await withResponseCompression(() =>
-      Response.json({ ok: true }, { headers: { "content-encoding": "Identity" } })
-    )(request("zstd, identity;q=0"));
+  it.each([
+    ["gzip, identity;q=0", "gzip", gunzipSync],
+    ["zstd, identity;q=0", "zstd", zstdDecompressSync],
+    ["br, *;q=0", "br", brotliDecompressSync],
+  ] as const)("上游只提供明文时仍能满足客户端 %s", async (accept, coding, decode) => {
+    const req = request(accept);
+    const response = await withResponseCompression(() => {
+      const offer = upstreamAcceptEncoding(req.method, req.headers);
+      if (!encodingPreferences(offer).identity) return new Response(null, { status: 406 });
+      return Response.json({ ok: true }, { headers: { "content-encoding": "Identity" } });
+    })(req);
     expect(response.status).toBe(200);
-    expect(response.headers.get("content-encoding")).toBe("zstd");
-    expect(JSON.parse(zstdDecompressSync(await response.bytes()).toString())).toEqual({ ok: true });
+    expect(response.headers.get("content-encoding")).toBe(coding);
+    expect(JSON.parse(decode(await response.bytes()).toString())).toEqual({ ok: true });
   });
 
   it("未声明解码能力时不按客户端名称强制编码", async () => {

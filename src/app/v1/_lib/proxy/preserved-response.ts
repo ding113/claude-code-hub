@@ -53,13 +53,15 @@ export function takeOriginal(response: Response) {
   return takeDecodedResponse(response)?.original;
 }
 
+const PREFIX_CHUNK_OVERHEAD = 64;
+
 // Node 直连或经代理接收禁止转换的 SSE 或 JSON。响应检查需要先读取解压后的正文，
 // 其间保留有预算的原始前缀。提交以后由客户端的 pull 控制下一次读取。
 export class PreservedResponse {
   onClientProgress?: () => void;
   private lease = getMemoryGovernor().tryLease(0, "gate");
   private buffered = 0;
-  private prefix: Buffer[] = [];
+  private prefix: (Buffer | undefined)[] = [];
   private nextPrefix = 0;
   private pending?: () => void;
   private clientDeadline?: NodeJS.Timeout;
@@ -78,7 +80,7 @@ export class PreservedResponse {
       if (!this.reader) return;
       this.onClientProgress?.();
       if (this.sendPrefixChunk()) return;
-      // 队列清空才归还首包额度。close() 本身不会丢弃仍未被读走的块。
+      // 队列清空才归还最后一块的额度。close() 本身不会丢弃仍未被读走的块。
       if (this.finished) this.controller.close();
       this.release();
     },
@@ -93,7 +95,7 @@ export class PreservedResponse {
     transform: (chunk: Buffer, _, done) => {
       if (this.canceled || this.finished) return done(null, chunk);
       if (!this.reader) {
-        this.buffered += chunk.length + 64;
+        this.buffered += chunk.length + PREFIX_CHUNK_OVERHEAD;
         if (this.buffered > this.limit || !this.lease?.tryGrow(this.buffered)) {
           this.failure = new LocalCapacityError();
           return done(this.failure);
@@ -137,8 +139,17 @@ export class PreservedResponse {
 
   // Web 队列只放一个块，让每次读取都触发 pull，按最后一次消费时间刷新停读期限。
   private sendPrefixChunk() {
-    if (this.nextPrefix >= this.prefix.length) return false;
-    this.controller.enqueue(this.prefix[this.nextPrefix++]);
+    const chunk = this.prefix[this.nextPrefix];
+    if (!chunk) return false;
+    // 下一次 pull 才说明前一块已被读走。按下标清除引用，避免逐块移动整个数组。
+    if (this.nextPrefix > 0) {
+      const previous = this.nextPrefix - 1;
+      this.buffered -= this.prefix[previous]!.length + PREFIX_CHUNK_OVERHEAD;
+      this.prefix[previous] = undefined;
+      this.lease?.shrinkTo(this.buffered);
+    }
+    this.nextPrefix++;
+    this.controller.enqueue(chunk);
     this.watchClient();
     return true;
   }
@@ -160,6 +171,7 @@ export class PreservedResponse {
   private release() {
     this.prefix.length = 0;
     this.nextPrefix = 0;
+    this.buffered = 0;
     if (this.clientDeadline) {
       clearTimeout(this.clientDeadline);
       this.clientDeadline = undefined;

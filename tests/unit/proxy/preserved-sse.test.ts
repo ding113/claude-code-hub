@@ -13,6 +13,7 @@ import {
   withResponseCompression,
 } from "@/app/v1/_lib/proxy/response-compression";
 import { upstreamBody } from "@/app/v1/_lib/proxy/upstream-compression";
+import { getMemoryGovernor } from "@/lib/memory/governor";
 import { withEncodingTarget } from "../../../server-lib/response-encoding";
 
 function incoming(
@@ -169,6 +170,31 @@ describe("Node 禁止转换的压缩 SSE", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("首包分块交付时只归还已读块的额度，保留排队中的块", async () => {
+    const governor = getMemoryGovernor();
+    const baseline = governor.snapshot().usedBytes;
+    const reserved = () => governor.snapshot().usedBytes - baseline;
+    const { source, response } = incoming("gzip");
+    const first = gzipSync("data: first\n\n");
+    const second = gzipSync("data: second\n\n");
+    source.write(first);
+    source.end(second);
+    await response.text();
+    const total = reserved();
+    const client = takeOriginal(response)!.deliver(
+      new Request("http://local/"),
+      new Response("done")
+    );
+    const reader = client.body!.getReader();
+    expect(reserved()).toBe(total);
+    expect((await reader.read()).value).toEqual(first);
+    expect(reserved()).toBeGreaterThanOrEqual(second.length);
+    expect(reserved()).toBeLessThanOrEqual(total - first.length);
+    expect((await reader.read()).value).toEqual(second);
+    expect((await reader.read()).done).toBe(true);
+    expect(reserved()).toBe(0);
   });
 
   it("多块首包从最后一次消费开始计算停读期限", async () => {

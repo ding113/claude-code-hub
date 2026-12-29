@@ -15,7 +15,7 @@ CCH 分别与客户端和供应商协商压缩。请求中的 `Accept-Encoding` 
 Docker、`bun run start` 和 `bun run start:node` 均通过 CCH 自定义 HTTP 服务器发送压缩响应。开发时可用 `bun run dev:server` 验证。直接运行 `next dev` 时，响应压缩由 Next.js 处理。
 
 - **客户端与 CCH**　CCH 能接收 zstd、Brotli（`br`）和 gzip 压缩的 JSON。对于 JSON 和 SSE 响应，按客户端声明的权重选择编码，等权时依次优先 zstd、br、gzip。未声明时 CCH 不主动压缩。范围请求、已有编码的响应和禁止转换的响应不再压缩。
-- **CCH 与供应商**　为兼容禁止转码的 SSE，CCH 根据客户端接受的编码向上游协商。三种编码等权时发送 `Accept-Encoding: zstd, br;q=0.9, gzip;q=0.8`。Codex 默认的 `zstd,gzip` 会转成 `Accept-Encoding: zstd, gzip;q=0.8`。上游决定实际返回的编码，CCH 使用解压后的内容检查、计费和回放。
+- **CCH 与供应商**　为兼容禁止转码的 SSE，CCH 根据客户端接受的编码向上游协商。三种编码等权时发送 `Accept-Encoding: zstd, br;q=0.9, gzip;q=0.8`。Codex 默认的 `zstd,gzip` 会转成 `Accept-Encoding: zstd, gzip;q=0.8`。即使客户端拒绝明文，CCH 仍可接收上游的明文 JSON 或 SSE，在允许转换时按客户端要求压缩后发送。上游决定实际返回的编码，CCH 使用解压后的内容检查、计费和回放。
 - **禁止转换的响应**　如果供应商在已压缩的 JSON 或 SSE 上标明 `Cache-Control: no-transform`，同协议串行转发会保留发给客户端的原始压缩字节，只解压内部检查和计费的副本。此时省略 `Accept-Encoding` 不限制已有编码，显式拒绝该编码或发送空值则返回 HTTP 406。CCH 从压缩帧解码出的文本生成回放响应时，会按本次请求重新协商编码。上游直接返回的明文 JSON 在回放时仍遵守 `no-transform`。重试时如果客户端禁止明文，CCH 返回 HTTP 406，不会自动重发 POST。
 - **压缩上传**　仅适用于完成改写的普通 JSON POST。可在供应商自定义请求头里设置 `{"Content-Encoding":"zstd"}`、`gzip` 或 `br` 指定首选编码，设置 `{"Content-Encoding":"identity"}` 始终禁用上传压缩。原始字节透传、multipart、WebSocket 消息、带正文摘要或 `no-transform` 的请求不参与。
 
