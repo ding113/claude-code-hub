@@ -11,22 +11,30 @@ import {
   varyOnAcceptEncoding,
 } from "./response-compression";
 
-// 只跟随实际被选中的响应，避免重试或切换供应商时混入上一次的字节。
-const originals = new WeakMap<Response, PreservedResponse>();
+// 解码记录只跟随实际被选中的响应。没有自定义 HTTP 服务器时也可能解码，但不保留原始帧。
+const decodedResponses = new WeakMap<Response, { original?: PreservedResponse }>();
+
+export function bindDecodedResponse(response: Response, original?: PreservedResponse) {
+  decodedResponses.set(response, { original });
+}
 
 export function transferOriginal(source: Response, wrapped: Response): Response {
-  const original = originals.get(source);
-  if (original) {
-    originals.delete(source);
-    originals.set(wrapped, original);
+  const decoded = decodedResponses.get(source);
+  if (decoded) {
+    decodedResponses.delete(source);
+    decodedResponses.set(wrapped, decoded);
   }
   return wrapped;
 }
 
+export function takeDecodedResponse(response: Response) {
+  const decoded = decodedResponses.get(response);
+  decodedResponses.delete(response);
+  return decoded;
+}
+
 export function takeOriginal(response: Response) {
-  const original = originals.get(response);
-  originals.delete(response);
-  return original;
+  return takeDecodedResponse(response)?.original;
 }
 
 // Node 直连或经代理接收禁止转换的 SSE 或 JSON。响应检查需要先读取解压后的正文，
@@ -103,7 +111,7 @@ export class PreservedResponse {
   }
 
   bind(response: Response) {
-    originals.set(response, this);
+    bindDecodedResponse(response, this);
   }
 
   // 模拟流式只使用解码后的 JSON，无需等待客户端消费原始帧。

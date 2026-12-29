@@ -41,12 +41,21 @@ const streamOffers = new TTLMap<string, "try" | "zstd" | "normal">({
   maxSize: MAX_RESOURCES,
 });
 
+interface StreamEncodingPlan {
+  key: string;
+  zstdOnly: boolean;
+  probing: boolean;
+  br: number;
+  gzip: number;
+  confirmEncoding?: () => void;
+}
+
 export function planStreamEncoding(
   providerId: number,
   url: string,
   headers: Headers,
   clientAccept = headers.get("accept-encoding")
-) {
+): StreamEncodingPlan | undefined {
   const accept = headers.get("accept-encoding");
   if (!accept || !clientAccept) return;
   const { coding, zstd, br, gzip, identity } = encodingPreferences(accept);
@@ -77,19 +86,24 @@ function responseCoding(value: string | null) {
 }
 
 export function observeStreamEncoding(
-  plan: NonNullable<ReturnType<typeof planStreamEncoding>>,
+  plan: StreamEncodingPlan,
   status: number,
   headers: Headers,
   original?: string
 ) {
-  if (plan.zstdOnly && status === 406) streamOffers.set(plan.key, "normal");
+  const { key } = plan;
+  // 上传重试会复用本次协商。只有最终选中且通过校验的流才能确认编码。
+  plan.confirmEncoding = undefined;
+  if (plan.zstdOnly && status === 406) streamOffers.set(key, "normal");
   if (status !== 200 || !isSse(headers)) return;
   const coding = responseCoding(original ?? headers.get("content-encoding"));
   if (plan.zstdOnly) {
-    if (coding !== "zstd") streamOffers.set(plan.key, "normal");
-    else if (plan.probing) streamOffers.set(plan.key, "zstd");
+    if (coding !== "zstd") streamOffers.set(key, "normal");
+    else if (plan.probing) plan.confirmEncoding = () => streamOffers.set(key, "zstd");
   } else if ((coding === "br" || coding === "gzip") && plan[coding] && hasNoTransform(headers)) {
-    if (!streamOffers.has(plan.key)) streamOffers.set(plan.key, "try");
+    plan.confirmEncoding = () => {
+      if (!streamOffers.has(key)) streamOffers.set(key, "try");
+    };
   }
 }
 

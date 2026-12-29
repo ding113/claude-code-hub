@@ -439,6 +439,39 @@ describe("executeProviderTest", () => {
     expect(secondBody.stream).toBe(true);
   });
 
+  test.each([false, true])(
+    "连接测试拒绝跟随重定向，包括压缩回退到明文（探测 %s）",
+    async (probe) => {
+      getCachedSystemSettings.mockResolvedValueOnce({ enableCompressionProbe: probe });
+      if (probe) {
+        fetchMock.mockResolvedValueOnce(
+          new Response(null, {
+            status: 415,
+            headers: { "accept-encoding": "identity" },
+          })
+        );
+      }
+      fetchMock.mockResolvedValueOnce(
+        new Response(null, {
+          status: 307,
+          headers: { location: "https://other.example.com" },
+        })
+      );
+      const result = await executeProviderTest({
+        providerUrl: "https://api.example.com",
+        apiKey: "test-key",
+        providerType: "gemini",
+        model: "gemini-2.5-flash",
+      });
+      expect(result).toMatchObject({ success: false, httpStatusCode: 307 });
+      expect(fetchMock).toHaveBeenCalledTimes(probe ? 2 : 1);
+      for (const [, init] of fetchMock.mock.calls) expect(init?.redirect).toBe("manual");
+      const last = new Headers(fetchMock.mock.calls.at(-1)?.[1]?.headers);
+      expect(last.has("content-encoding")).toBe(false);
+      expect(last.get("x-goog-api-key")).toBe("test-key");
+    }
+  );
+
   test("codex bare /openai base retries versionless responses path after invalid url", async () => {
     const errorBody = JSON.stringify({
       error: {

@@ -1,11 +1,14 @@
 import { Context } from "hono";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { GeminiAdapter } from "@/app/v1/_lib/gemini/adapter";
+import { bindDecodedResponse, transferOriginal } from "@/app/v1/_lib/proxy/preserved-response";
+import { withResponseCompression } from "@/app/v1/_lib/proxy/response-compression";
 import { ProxyResponseHandler } from "@/app/v1/_lib/proxy/response-handler";
 import { ProxySession, type MessageContext } from "@/app/v1/_lib/proxy/session";
 import type { Key } from "@/types/key";
 import type { Provider } from "@/types/provider";
 import type { User } from "@/types/user";
+import { withEncodingTarget } from "../../../server-lib/response-encoding";
 
 type TaskOptions = { readonly abortController?: AbortController; readonly taskType?: string };
 type TerminalWriterOptions = { readonly onCommitted?: () => void | Promise<void> };
@@ -37,7 +40,7 @@ const replayControl = vi.hoisted(() => {
   return {
     state,
     spool,
-    create: vi.fn(() => (state.enabled ? spool : null)),
+    create: vi.fn((_session: ProxySession, _response: Response) => (state.enabled ? spool : null)),
     abortOwnership: vi.fn(async () => undefined),
     releaseOwnership: vi.fn(),
   };
@@ -312,6 +315,86 @@ describe("ProxyResponseHandler.dispatch nonstream terminal behavior", () => {
     expect(mocks.recordFailure).not.toHaveBeenCalled();
     expect(mocks.trackerEnd).toHaveBeenCalledWith(USER.id, MESSAGE.id);
     expect(releaseAgent).toHaveBeenCalledOnce();
+  });
+
+  it.each(["claude", "gemini"] as const)(
+    "拒绝明文的 %s 请求按实际 406 结算，保留用量并跳过回放",
+    async (providerType) => {
+      replayControl.state.enabled = true;
+      const session = await createSession(vi.fn(), { stream: true, providerType });
+      session.setOriginalFormat(providerType);
+      const request = session.context.req.raw;
+      request.headers.set("accept-encoding", "gzip, identity;q=0");
+      const usage =
+        providerType === "gemini"
+          ? {
+              usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 3, totalTokenCount: 23 },
+            }
+          : { usage: { input_tokens: 20, output_tokens: 3 } };
+      const response = Response.json(usage, {
+        headers: { "cache-control": "private, no-transform" },
+      });
+      const route = withResponseCompression(() => ProxyResponseHandler.dispatch(session, response));
+      const target = { req: { headers: {} }, setHeader: vi.fn() };
+      const delivered: Response = await withEncodingTarget(target, () => route(request));
+      expect(delivered.status).toBe(406);
+      await settleTasks();
+      expect(replayControl.create).not.toHaveBeenCalled();
+      expect(replayControl.abortOwnership).toHaveBeenCalledWith(session, "NOT_ACCEPTABLE_ENCODING");
+      expect(mocks.durable).toHaveBeenCalledWith(
+        MESSAGE.id,
+        expect.objectContaining({
+          statusCode: 406,
+          errorMessage: "NOT_ACCEPTABLE_ENCODING",
+          inputTokens: 20,
+          outputTokens: 3,
+        }),
+        expect.any(Object)
+      );
+      expect(mocks.recordFailure).not.toHaveBeenCalled();
+    }
+  );
+
+  it("开发服务器解压后即使未保留原帧，重试也可委托 Next 协商 gzip", async () => {
+    replayControl.state.enabled = true;
+    const session = await createSession(vi.fn(), { stream: true });
+    Object.assign(session, { replayState: { role: "owner" } });
+    const source = Response.json({ ok: true }, { headers: { "cache-control": "no-transform" } });
+    bindDecodedResponse(source);
+    const buffered = transferOriginal(source, new Response(source.body, source));
+    const result = await ProxyResponseHandler.dispatch(session, buffered);
+    expect(result.headers.get("cache-control")).toBe("no-transform");
+    await settleTasks();
+    const headers = replayControl.create.mock.calls[0][1].headers;
+    expect(headers.get("cache-control")).toBe("private, no-store");
+    const retry = new Request(session.requestUrl, { method: "POST" });
+    retry.headers.set("accept-encoding", "gzip, identity;q=0");
+    const replay = await withResponseCompression(
+      () => new Response(replayControl.spool.observe.mock.calls[0][0], { headers })
+    )(retry);
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual({ ok: true });
+  });
+
+  it("未改写的 JSON 回放保留 BOM、no-transform 和原始摘要", async () => {
+    replayControl.state.enabled = true;
+    const session = await createSession(vi.fn(), { stream: true });
+    Object.assign(session, { replayState: { role: "owner" } });
+    const bytes = new TextEncoder().encode('\ufeff{"status":"completed"}');
+    const headers = {
+      "content-type": "application/json",
+      "cache-control": "no-transform",
+      "content-digest": "original",
+      etag: '"original"',
+    };
+    const response = await ProxyResponseHandler.dispatch(session, new Response(bytes, { headers }));
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+    await settleTasks();
+    expect(replayControl.spool.observe).toHaveBeenCalledWith(bytes);
+    expect(replayControl.spool.completeAfterBilling).toHaveBeenCalledWith(MESSAGE.id);
+    expect(Object.fromEntries(replayControl.create.mock.calls[0][1].headers)).toMatchObject(
+      headers
+    );
   });
 
   it("stream 请求收到成功 JSON 时，在 durable terminal commit 后缓存客户端 body", async () => {

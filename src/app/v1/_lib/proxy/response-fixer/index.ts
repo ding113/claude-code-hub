@@ -4,6 +4,7 @@ import { SessionManager } from "@/lib/session-manager";
 import { updateMessageRequestDetails } from "@/repository/message";
 import type { ResponseFixerSpecialSetting } from "@/types/special-settings";
 import type { ResponseFixerConfig } from "@/types/system-config";
+import { clearRepresentationHeaders } from "../response-compression";
 import { normalizeResponseOutput } from "../response-output-normalizer";
 import type { ProxySession } from "../session";
 import { EncodingFixer } from "./encoding-fixer";
@@ -344,6 +345,7 @@ export class ResponseFixer {
     }
 
     const headers = cleanResponseHeaders(response.headers);
+    if (audit.hit) clearRepresentationHeaders(headers);
 
     const fixedResponse = new Response(toArrayBufferUint8Array(data), {
       status: response.status,

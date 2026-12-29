@@ -5,6 +5,11 @@ import { getEnvConfig } from "@/lib/config/env.schema";
 import { logger } from "@/lib/logger";
 import { getProxyRuntimeSettings } from "@/lib/system-settings/proxy-runtime";
 import { materializeReplayAuditFromSource } from "@/repository/message";
+import {
+  ENCODING_REJECTED,
+  notAcceptableEncoding,
+  rejectsResponseEncoding,
+} from "../response-compression";
 import { bodyReference, routingResult } from "../routing-core";
 import type { ProxySession } from "../session";
 import { restoreReplayResponseHeaders } from "./replay-headers";
@@ -108,19 +113,19 @@ export class ProxyReplayGuard {
         if (persisted.verifier !== identity.verifier || persisted.payload.length === 0) {
           return null;
         }
-        await ProxyReplayGuard.writeAuditRow(
-          session,
-          identity,
-          persisted.statusCode,
-          "pg_completed",
-          persisted.sourceMessageRequestId
-        );
-        return ProxyReplayGuard.buildStaticResponse(
+        const response = ProxyReplayGuard.buildStaticResponse(
           {
             statusCode: persisted.statusCode,
             headers: persisted.headersJson ?? { "content-type": "text/event-stream" },
           },
           persisted.payload
+        );
+        return ProxyReplayGuard.serveCompleted(
+          session,
+          identity,
+          response,
+          "pg_completed",
+          persisted.sourceMessageRequestId
         );
       }
 
@@ -182,14 +187,7 @@ export class ProxyReplayGuard {
         }
         const chunks: string[] | null = chunkRead;
         if (chunks && chunks.length > 0) {
-          await ProxyReplayGuard.writeAuditRow(
-            session,
-            identity,
-            meta.statusCode,
-            "redis_completed",
-            meta.messageRequestId
-          );
-          return ProxyReplayGuard.buildRedisCompletedResponse(
+          const response = ProxyReplayGuard.buildRedisCompletedResponse(
             meta,
             identity.replayId,
             identity.verifier,
@@ -198,6 +196,13 @@ export class ProxyReplayGuard {
             chunks,
             expectedChunkCount,
             completedExpiresAt
+          );
+          return ProxyReplayGuard.serveCompleted(
+            session,
+            identity,
+            response,
+            "redis_completed",
+            meta.messageRequestId
           );
         }
         // 热层块已过期：落 PG
@@ -226,6 +231,28 @@ export class ProxyReplayGuard {
     }
 
     return null;
+  }
+
+  // 不能转码的明文回放仍需遵守客户端的编码限制。不要重发已执行过的 POST。
+  private static async serveCompleted(
+    session: ProxySession,
+    identity: ReplayIdentity,
+    response: Response,
+    source: string,
+    sourceRequestId?: number | null
+  ): Promise<Response> {
+    if (rejectsResponseEncoding(session.context?.req?.raw, response)) {
+      void response.body?.cancel(ENCODING_REJECTED).catch(() => {});
+      response = notAcceptableEncoding();
+    }
+    await ProxyReplayGuard.writeAuditRow(
+      session,
+      identity,
+      response.status,
+      source,
+      sourceRequestId
+    );
+    return response;
   }
 
   /** 已完成条目的全量重放。 */
@@ -661,6 +688,7 @@ export class ProxyReplayGuard {
           affinityFingerprintChain: sessionIdentity.fingerprints,
           requestSequence: session.requestSequence,
           statusCode: statusCode || 200,
+          ...(statusCode === 406 && { errorMessage: ENCODING_REJECTED }),
           costUsd: "0",
           blockedBy: null,
           isReplay: true,
@@ -676,7 +704,8 @@ export class ProxyReplayGuard {
         })
         .returning({ id: messageRequest.id });
 
-      if (auditRow && sourceRequestId) {
+      // 投影会复制原请求的成功状态和用量，不能覆盖本次交付的 406。
+      if (auditRow && sourceRequestId && statusCode !== 406) {
         await ProxyReplayGuard.tryMaterializeAudit(auditRow.id, sourceRequestId);
       }
       return auditRow?.id ?? null;

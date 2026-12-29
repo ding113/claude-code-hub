@@ -1,4 +1,5 @@
 import { logger } from "@/lib/logger";
+import { clearRepresentationHeaders } from "./response-compression";
 import type { ProxySession } from "./session";
 
 type JsonRecord = Record<string, unknown>;
@@ -21,7 +22,7 @@ function isJsonContentType(contentType: string): boolean {
 function cleanResponseHeaders(headers: Headers): Headers {
   const cleaned = new Headers(headers);
   cleaned.delete("transfer-encoding");
-  cleaned.delete("content-length");
+  clearRepresentationHeaders(cleaned);
   cleaned.delete("content-encoding");
   return cleaned;
 }

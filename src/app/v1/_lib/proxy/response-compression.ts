@@ -151,6 +151,53 @@ export function varyOnAcceptEncoding(headers: Headers) {
   }
 }
 
+function canEncodeResponse(request: Request, response: Response, headers: Headers) {
+  return (
+    !!response.body &&
+    request.method !== "HEAD" &&
+    !request.headers.has("range") &&
+    response.status !== 206 &&
+    !headers.has("content-range") &&
+    (!headers.has("content-encoding") ||
+      headers.get("content-encoding")?.toLowerCase() === "identity") &&
+    !hasNoTransform(headers) &&
+    !hasNoTransform(request.headers) &&
+    (isSse(headers) || isJsonResponseContentType(headers.get("content-type")))
+  );
+}
+
+// 非流式计量和实际交付共用同一判断。只有显式排除明文的请求才需要检查。
+export function rejectsResponseEncoding(
+  request: Request | undefined,
+  response: Response,
+  preferences?: ReturnType<typeof encodingPreferences>
+) {
+  if (!request || request.method === "HEAD" || request.method === "OPTIONS") return false;
+  if (!preferences) {
+    const accept = request.headers.get("accept-encoding");
+    if (!accept || !/identity|\*/i.test(accept)) return false;
+    preferences = encodingPreferences(accept);
+  }
+  if (preferences.identity) return false;
+  const { headers } = response;
+  if (
+    !response.body ||
+    headers.has(STREAM_CODING_HEADER) ||
+    (headers.has("content-encoding") &&
+      headers.get("content-encoding")?.toLowerCase() !== "identity")
+  )
+    return false;
+  if (encodingTarget())
+    return !preferences.coding || !canEncodeResponse(request, response, headers);
+  // next dev 只能委托 Next 为可转换的文本和 JSON 压缩 gzip。
+  const type = headers.get("content-type");
+  return (
+    !preferences.gzip ||
+    hasNoTransform(headers) ||
+    !(type?.toLowerCase().startsWith("text/") || isJsonResponseContentType(type))
+  );
+}
+
 // 普通响应和 Go 直发的 SSE 必须使用同一协商结果。只改客户端副本的头。
 export function prepareClientEncoding(
   request: Request,
@@ -158,19 +205,7 @@ export function prepareClientEncoding(
   headers: Headers,
   coding = encodingPreferences(request.headers.get("accept-encoding")).coding
 ): ContentCoding | null {
-  if (
-    !response.body ||
-    request.method === "HEAD" ||
-    request.headers.has("range") ||
-    response.status === 206 ||
-    headers.has("content-range") ||
-    (headers.has("content-encoding") &&
-      headers.get("content-encoding")?.toLowerCase() !== "identity") ||
-    hasNoTransform(headers) ||
-    hasNoTransform(request.headers) ||
-    !(isSse(headers) || isJsonResponseContentType(headers.get("content-type")))
-  )
-    return null;
+  if (!canEncodeResponse(request, response, headers)) return null;
 
   varyOnAcceptEncoding(headers);
   if (coding) clearRepresentationHeaders(headers);
@@ -211,21 +246,8 @@ export function withResponseCompression(handle: (req: Request) => Response | Pro
     }
     if (!coding || !response.body) {
       // 直到收到响应才知道媒体类型与 no-transform。Go 直发的编码已在交接时确定。
-      if (
-        requiresCoding &&
-        (target ||
-          !preferences.gzip ||
-          hasNoTransform(headers) ||
-          !(
-            headers.get("content-type")?.toLowerCase().startsWith("text/") ||
-            isJsonResponseContentType(headers.get("content-type"))
-          )) &&
-        response.body &&
-        !headers.has(STREAM_CODING_HEADER) &&
-        (!headers.has("content-encoding") ||
-          headers.get("content-encoding")?.toLowerCase() === "identity")
-      ) {
-        void response.body.cancel(ENCODING_REJECTED).catch(() => {});
+      if (requiresCoding && rejectsResponseEncoding(request, response, preferences)) {
+        void response.body?.cancel(ENCODING_REJECTED).catch(() => {});
         return notAcceptableEncoding();
       }
       if (

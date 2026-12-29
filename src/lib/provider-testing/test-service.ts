@@ -160,6 +160,10 @@ function shouldRetryWithNextTemplate(result: ProviderTestResult): boolean {
     return false;
   }
 
+  // 3xx 表示目标地址需要调整，更换请求模板不应再次发送密钥或正文。
+  if (result.httpStatusCode && result.httpStatusCode >= 300 && result.httpStatusCode < 400) {
+    return false;
+  }
   if (result.httpStatusCode && isRetryableHttpStatus(result.httpStatusCode)) {
     return true;
   }
@@ -265,8 +269,8 @@ async function runSingleAttempt(
           headers: coding ? { ...plan.headers, "content-encoding": coding } : plan.headers,
           body: coding ? (Readable.toWeb(encodedUpload(json, coding)) as ReadableStream) : json,
           duplex: "half",
-          // 流式请求无法自动重发。和生产转发一样返回原始重定向状态。
-          redirect: coding ? "manual" : "follow",
+          // 明文及压缩回退也可能携带自定义密钥头，禁止自动转发到重定向地址。
+          redirect: "manual",
           signal: controller.signal,
         };
         if (dispatcher) fetchOptions.dispatcher = dispatcher;

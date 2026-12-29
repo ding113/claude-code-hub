@@ -81,14 +81,19 @@ import {
 import { isDiscoveryProtocolErrorPayload } from "./discovery-validity";
 import { isClientAbortError, isTransportError } from "./errors";
 import { nodeStreamToWebStreamSafe } from "./node-stream-to-web";
-import { type PreservedResponse, takeOriginal, watchStreamIdle } from "./preserved-response";
+import { type PreservedResponse, takeDecodedResponse, watchStreamIdle } from "./preserved-response";
 import {
   abortReplayOwnership,
   createReplaySpoolIfOwner,
   type ReplaySpool,
   releaseReplayOwnership,
 } from "./replay/replay-spool";
-import { ENCODING_REJECTED, STREAM_CODING_HEADER } from "./response-compression";
+import {
+  clearRepresentationHeaders,
+  ENCODING_REJECTED,
+  rejectsResponseEncoding,
+  STREAM_CODING_HEADER,
+} from "./response-compression";
 import { isJsonResponseContentType, isMalformedJsonResponseBody } from "./response-content-type";
 import { checkCoreStreamEnd, handoffStream, isCoreStream } from "./routing-core";
 import type { ProxySession } from "./session";
@@ -1076,16 +1081,19 @@ function bindTaskAbortToUpstreamResponse(
 
 async function readResponseTextWithTaskActivity(
   response: Response,
-  taskId: string
-): Promise<string> {
+  taskId: string,
+  keepBytes: boolean
+): Promise<{ text: string; bytes?: Uint8Array }> {
   if (!response.body) {
     AsyncTaskManager.touch(taskId);
-    return response.text();
+    return { text: await response.text() };
   }
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   const chunks: string[] = [];
+  // 回放需要保留 UTF-8 BOM 等原始字节。校验通过前不向回放写入任何内容。
+  const buffered = keepBytes ? new BufferedByteChunks() : null;
 
   try {
     while (true) {
@@ -1098,15 +1106,18 @@ async function readResponseTextWithTaskActivity(
       }
 
       AsyncTaskManager.touch(taskId);
-      chunks.push(decoder.decode(value, { stream: true }));
+      if (buffered) buffered.append(value);
+      else chunks.push(decoder.decode(value, { stream: true }));
     }
 
-    const finalText = decoder.decode();
-    if (finalText) {
-      chunks.push(finalText);
-    }
     AsyncTaskManager.touch(taskId);
-    return chunks.join("");
+    if (buffered) {
+      const parts = buffered.take();
+      const bytes = parts.length === 1 ? parts[0] : Buffer.concat(parts);
+      return { text: decoder.decode(bytes), bytes };
+    }
+    chunks.push(decoder.decode());
+    return { text: chunks.join("") };
   } finally {
     reader.releaseLock();
   }
@@ -2274,7 +2285,18 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
     effectiveStatusCode >= 200 &&
     effectiveStatusCode < 300 &&
     (streamEndedNormally || clientAbortCompleteSuccess);
-  if (isSuccessfulCompletion) session.confirmUploadEncoding?.();
+  if (isSuccessfulCompletion) {
+    session.confirmUploadEncoding?.();
+    // 客户端断连后仍可结算用量，但未读完解码器或出现异常帧时不能确认探测成功。
+    if (
+      streamEndedNormally &&
+      !clientAborted &&
+      !protocolFailure &&
+      (!parseResponseDiagnostics || completionInspection.hasMarker)
+    ) {
+      session.confirmStreamEncoding?.();
+    }
+  }
 
   const shouldClearSessionBindingOnFailure =
     !encodingRejected &&
@@ -2796,7 +2818,8 @@ export class ProxyResponseHandler {
     }
 
     // 直发原始压缩字节时，回放也应基于相同的未改写正文。
-    const original = takeOriginal(response);
+    const decoded = takeDecodedResponse(response);
+    const original = decoded?.original;
     let fixedResponse = response;
     if (
       !original &&
@@ -2846,7 +2869,7 @@ export class ProxyResponseHandler {
             session,
             fixedResponse,
             encodingRejected,
-            original
+            decoded
           );
     return original
       ? original.deliver(session.context.req.raw, observed, encodingRejected)
@@ -2856,9 +2879,10 @@ export class ProxyResponseHandler {
   private static async handleNonStream(
     session: ProxySession,
     response: Response,
-    encodingRejected = false,
-    original?: PreservedResponse
+    originalRejected = false,
+    decoded?: { original?: PreservedResponse }
   ): Promise<Response> {
+    const original = decoded?.original;
     const messageContext = session.messageContext;
     const provider = session.provider;
     const discoveryLeaseLifecycle = startDiscoveryLeaseLifecycle(session);
@@ -2870,7 +2894,14 @@ export class ProxyResponseHandler {
       return response;
     }
 
-    const createBufferedReplaySpool = (targetResponse: Response) => {
+    // 以最终交付的媒体类型和响应头为准。外层取消客户端正文不会取消独立的计量副本。
+    const deliveryStatus = (target: Response) => {
+      const encodingRejected = original
+        ? originalRejected
+        : rejectsResponseEncoding(session.context?.req?.raw, target);
+      return { encodingRejected, statusCode: encodingRejected ? 406 : target.status };
+    };
+    const createBufferedReplaySpool = (targetResponse: Response, encodingRejected: boolean) => {
       if (encodingRejected) {
         void abortReplayOwnership(session, ENCODING_REJECTED);
         return null;
@@ -2883,19 +2914,17 @@ export class ProxyResponseHandler {
         void abortReplayOwnership(session, "non_stream_http_error");
         return null;
       }
-      // 仅原样直发压缩帧时，回放存储的明文与客户端收到的表示不同。
-      // 原始帧摘要已在解码时移除，新的回放响应按本次请求协商编码。
-      if (original && session.replayState?.role === "owner") {
+      // 解压后的回放可重新协商编码。上游本来就返回明文时必须保留 no-transform。
+      if (decoded && session.replayState?.role === "owner") {
         const headers = new Headers(targetResponse.headers);
         headers.set("cache-control", "private, no-store");
-        const decoded = new Response(null, { status: targetResponse.status, headers });
-        return createReplaySpoolIfOwner(session, decoded, "buffered");
+        const replay = new Response(null, { status: targetResponse.status, headers });
+        return createReplaySpoolIfOwner(session, replay, "buffered");
       }
       return createReplaySpoolIfOwner(session, targetResponse, "buffered");
     };
 
     const responseForLog = response.clone();
-    const statusCode = encodingRejected ? 406 : response.status;
 
     let finalResponse = response;
     let finalResponseBodyForSnapshot: string | null = null;
@@ -2942,8 +2971,8 @@ export class ProxyResponseHandler {
           }
         );
 
-        const responseForStats = response.clone();
-        const replaySpool = createBufferedReplaySpool(response);
+        const { encodingRejected, statusCode } = deliveryStatus(response);
+        const replaySpool = createBufferedReplaySpool(response, encodingRejected);
         let replayCompletionScheduled = false;
 
         const taskId = `non-stream-passthrough-${messageContext?.id || `unknown-${Date.now()}`}`;
@@ -2955,7 +2984,11 @@ export class ProxyResponseHandler {
         );
         const runStatsTask = async () => {
           try {
-            const responseText = await readResponseTextWithTaskActivity(responseForStats, taskId);
+            const { text: responseText, bytes } = await readResponseTextWithTaskActivity(
+              responseForLog,
+              taskId,
+              !!replaySpool
+            );
             session.confirmUploadEncoding?.();
 
             const sessionWithCleanup = session as typeof session & {
@@ -3033,7 +3066,7 @@ export class ProxyResponseHandler {
                 !replayMalformedJson &&
                 !replayDetected.isError
               ) {
-                replaySpool.observe(RESPONSE_TEXT_ENCODER.encode(responseText));
+                if (bytes) replaySpool.observe(bytes);
                 postTerminalSideEffects.push(() =>
                   replaySpool.completeAfterBilling(messageContext?.id ?? null)
                 );
@@ -3268,6 +3301,7 @@ export class ProxyResponseHandler {
           // ⭐ 清理传输 headers（body 已从流转为 JSON 字符串）
           finalResponseBodyForSnapshot = transformedBody;
           const transformedHeaders = cleanResponseHeaders(response.headers);
+          clearRepresentationHeaders(transformedHeaders);
           transformedHeaders.set("content-type", "application/json");
           finalResponse = new Response(transformedBody, {
             status: response.status,
@@ -3286,7 +3320,10 @@ export class ProxyResponseHandler {
     if (responseTransformFailed) {
       await abortReplayOwnership(session, "non_stream_transform_error");
     }
-    const replaySpool = responseTransformFailed ? null : createBufferedReplaySpool(finalResponse);
+    const { encodingRejected, statusCode } = deliveryStatus(finalResponse);
+    const replaySpool = responseTransformFailed
+      ? null
+      : createBufferedReplaySpool(finalResponse, encodingRejected);
     let replayCompletionScheduled = false;
 
     // 使用 AsyncTaskManager 管理后台处理任务
@@ -3413,7 +3450,11 @@ export class ProxyResponseHandler {
         }
 
         // ⭐ 非流式：读取完整响应体（会等待所有数据下载完成）
-        const responseText = await readResponseTextWithTaskActivity(responseForLog, taskId);
+        const { text: responseText, bytes } = await readResponseTextWithTaskActivity(
+          responseForLog,
+          taskId,
+          !!replaySpool && finalResponseBodyForSnapshot === null
+        );
         if (!responseTransformFailed) session.confirmUploadEncoding?.();
         const clientVisibleResponseText = finalResponseBodyForSnapshot ?? responseText;
 
@@ -3438,7 +3479,7 @@ export class ProxyResponseHandler {
             !replayMalformedJson &&
             !replayDetected.isError
           ) {
-            replaySpool.observe(RESPONSE_TEXT_ENCODER.encode(clientVisibleResponseText));
+            replaySpool.observe(bytes ?? RESPONSE_TEXT_ENCODER.encode(clientVisibleResponseText));
             postTerminalSideEffects.push(() =>
               replaySpool.completeAfterBilling(messageContext?.id ?? null)
             );

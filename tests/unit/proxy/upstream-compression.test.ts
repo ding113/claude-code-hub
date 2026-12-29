@@ -13,7 +13,7 @@ import {
 } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProxyForwarder } from "@/app/v1/_lib/proxy/forwarder";
-import { takeOriginal } from "@/app/v1/_lib/proxy/preserved-response";
+import { takeDecodedResponse, takeOriginal } from "@/app/v1/_lib/proxy/preserved-response";
 import {
   ACCEPT_ENCODINGS,
   encodingPreferences,
@@ -262,8 +262,58 @@ describe("上游请求和响应独立协商", () => {
           uploadPlan: planUpload(3, url),
         };
         expect(await (await forward(url, init, 3, "test")).text()).toBe("data: ok\n\n");
+        init.streamEncoding?.confirmEncoding?.();
       }
       expect(seen).toEqual([both, "zstd", "zstd", "zstd", both, both]);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("探测收到 200 和损坏的 zstd 帧时，保持正常协商，不重发请求", async () => {
+    const both = "zstd, br;q=0.9, gzip;q=0.8";
+    const seen: string[] = [];
+    const server = createServer((req, res) => {
+      req.resume();
+      seen.push(String(req.headers["accept-encoding"]));
+      res.writeHead(200, { "content-type": "text/event-stream", "content-encoding": "zstd" });
+      res.end("invalid zstd");
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const { port } = server.address() as import("node:net").AddressInfo;
+      const url = `http://127.0.0.1:${port}/v1/responses`;
+      const plan = () => {
+        const headers = new Headers({ "accept-encoding": both });
+        return { headers, streamEncoding: planStreamEncoding(8, url, headers) };
+      };
+      const initial = plan().streamEncoding!;
+      observeStreamEncoding(
+        initial,
+        200,
+        new Headers({
+          "content-type": "text/event-stream",
+          "cache-control": "no-transform",
+          "content-encoding": "gzip",
+        })
+      );
+      initial.confirmEncoding!();
+      const response = await forward(
+        url,
+        {
+          ...plan(),
+          method: "POST",
+          body: json,
+          uploadPlan: planUpload(8, url),
+        },
+        8,
+        "test"
+      );
+      expect(plan().headers.get("accept-encoding")).toBe(both);
+      await expect(response.text()).rejects.toThrow();
+      expect(plan().headers.get("accept-encoding")).toBe(both);
+      expect(seen).toEqual(["zstd"]);
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -282,7 +332,10 @@ describe("上游请求和响应独立协商", () => {
       "content-type": "text/event-stream",
       "cache-control": "no-transform",
     });
-    observeStreamEncoding(plan().state!, 200, sse, "gzip");
+    const initial = plan().state!;
+    observeStreamEncoding(initial, 200, sse, "gzip");
+    expect(plan().accept).toBe(both);
+    initial.confirmEncoding!();
     for (const value of ["gzip", "identity", "gzip, zstd;q=0.5", `${both}, identity;q=0`]) {
       expect(plan(value).accept).toBe(value);
     }
@@ -292,6 +345,8 @@ describe("上游请求和响应独立协商", () => {
     expect(attempt.accept).toBe("zstd");
     expect(plan().accept).toBe(both);
     observeStreamEncoding(attempt.state!, 200, sse, "zstd");
+    expect(plan().accept).toBe(both);
+    attempt.state!.confirmEncoding!();
     expect(plan().accept).toBe("zstd");
     observeStreamEncoding(plan().state!, 406, new Headers());
     expect(plan().accept).toBe(both);
@@ -305,8 +360,9 @@ describe("上游请求和响应独立协商", () => {
     const accept = "zstd, *;q=0.5, identity;q=0.2";
     const headers = new Headers({ "accept-encoding": accept });
     const plan = (client = accept) => planStreamEncoding(2, "/br", headers, client);
+    const initial = plan()!;
     observeStreamEncoding(
-      plan()!,
+      initial,
       200,
       new Headers({
         "content-type": "text/event-stream",
@@ -314,6 +370,7 @@ describe("上游请求和响应独立协商", () => {
         "content-encoding": "BR, identity",
       })
     );
+    initial.confirmEncoding!();
     expect(plan("br, gzip")).toBeUndefined();
     expect(plan("zstd, br, identity;q=0")).toBeUndefined();
     expect(headers.get("accept-encoding")).toBe(accept);
@@ -537,6 +594,7 @@ describe("上游请求和响应独立协商", () => {
       const data = JSON.stringify({ n });
       res.setHeader("Content-Type", "application/json");
       const responseCoding = n === 3 ? "gzip" : n === 6 ? "br" : "zstd";
+      if (n === 3) res.setHeader("Cache-Control", "private, no-transform");
       res.setHeader("Content-Encoding", n === 3 ? "gzip, identity" : responseCoding);
       res.setHeader("ETag", '"old"');
       res.end(compress[responseCoding](data));
@@ -570,6 +628,7 @@ describe("上游请求和响应独立协商", () => {
         expect(response.headers.has("content-encoding")).toBe(false);
         expect(response.headers.has("content-length")).toBe(false);
         expect(response.headers.has("etag")).toBe(false);
+        if (n === 3) expect(takeDecodedResponse(response)).toStrictEqual({ original: undefined });
         expect(await response.json()).toEqual({ n });
         uploadPlan.confirmEncoding?.();
       }

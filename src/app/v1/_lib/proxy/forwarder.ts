@@ -145,7 +145,12 @@ import {
   syncOpenAIImageMultipartFromLogicalBody,
   validateOpenAIImageRequest,
 } from "./openai-image-compat";
-import { PreservedResponse, transferOriginal } from "./preserved-response";
+import {
+  bindDecodedResponse,
+  PreservedResponse,
+  takeOriginal,
+  transferOriginal,
+} from "./preserved-response";
 import { ProxyProviderResolver } from "./provider-selector";
 import { abortReplayOwnership, releaseReplayOwnership } from "./replay/replay-spool";
 import {
@@ -2107,8 +2112,9 @@ export class ProxyForwarder {
           endpointUrl: sanitizeUrl(activeEndpoint.baseUrl),
         };
 
+        let response: Response | undefined;
         try {
-          let response = await ProxyForwarder.doForward(
+          response = await ProxyForwarder.doForward(
             session,
             currentProvider,
             activeEndpoint.baseUrl,
@@ -2642,6 +2648,8 @@ export class ProxyForwarder {
 
           return response; // ⭐ 成功：立即返回，结束所有循环
         } catch (error) {
+          // 门控或 JSON 校验可能在正常 EOF 后拒绝响应，此时取消读取已无法触发 tap 的错误回调。
+          if (response) takeOriginal(response)?.discardWire();
           lastError = error as Error;
           if (attemptDispatched) session.lastFailedCodexAudit = session.codexAttempt?.audit ?? null;
 
@@ -4971,6 +4979,7 @@ export class ProxyForwarder {
     };
 
     session.confirmUploadEncoding = uploadPlan?.confirmEncoding;
+    session.confirmStreamEncoding = streamEncoding?.confirmEncoding;
     return response;
   }
 
@@ -6341,17 +6350,20 @@ export class ProxyForwarder {
         hedgeBindingAuthorityPromise,
       });
 
-      const response = new Response(
-        ProxyForwarder.buildBufferedPrefixStream(
-          prefixChunks,
-          attempt.reader,
-          attempt.gatePrebufferLease
-        ),
-        {
-          status: attempt.response.status,
-          statusText: attempt.response.statusText,
-          headers: attempt.response.headers,
-        }
+      const response = transferOriginal(
+        attempt.response,
+        new Response(
+          ProxyForwarder.buildBufferedPrefixStream(
+            prefixChunks,
+            attempt.reader,
+            attempt.gatePrebufferLease
+          ),
+          {
+            status: attempt.response.status,
+            statusText: attempt.response.statusText,
+            headers: attempt.response.headers,
+          }
+        )
       );
       // 前缀流已取得这些 chunks 的所有权；赢家不再需要输家计量引用。
       attempt.billingPrefixChunks = null;
@@ -7384,13 +7396,16 @@ export class ProxyForwarder {
       leaseTransferred = true;
       const prefix = attempt.chunks.takeOwned();
       resolveResult?.({
-        response: new Response(
-          ProxyForwarder.buildBufferedPrefixStream(prefix.chunks, attempt.reader, prefix.lease),
-          {
-            status: attempt.response.status,
-            statusText: attempt.response.statusText,
-            headers: attempt.response.headers,
-          }
+        response: transferOriginal(
+          attempt.response,
+          new Response(
+            ProxyForwarder.buildBufferedPrefixStream(prefix.chunks, attempt.reader, prefix.lease),
+            {
+              status: attempt.response.status,
+              statusText: attempt.response.statusText,
+              headers: attempt.response.headers,
+            }
+          )
         ),
       });
     };
@@ -9237,6 +9252,7 @@ export class ProxyForwarder {
     target.requestUrl = new URL(source.requestUrl.toString());
     target.forwardedRequestBody = source.forwardedRequestBody;
     target.confirmUploadEncoding = source.confirmUploadEncoding;
+    target.confirmStreamEncoding = source.confirmStreamEncoding;
     target.codexAttempt = source.codexAttempt;
     target.setCacheTtlResolved(source.getCacheTtlResolved());
     target.setContext1mApplied(source.getContext1mApplied());
@@ -9977,6 +9993,7 @@ export class ProxyForwarder {
             return original.tap;
           }
         : undefined;
+    const encoded = responseHeaders.has("content-encoding");
     const bodyStream = bodyless
       ? null
       : upstreamBody(
@@ -9994,7 +10011,15 @@ export class ProxyForwarder {
       statusText: STATUS_CODES[undiciRes.statusCode] ?? "",
       headers: responseHeaders,
     });
-    original?.bind(response);
+    if (
+      original ||
+      (encoded &&
+        !responseHeaders.has("content-encoding") &&
+        hasNoTransform(responseHeaders) &&
+        isJsonResponseContentType(responseHeaders.get("content-type")))
+    ) {
+      bindDecodedResponse(response, original);
+    }
     return response;
   }
 }
