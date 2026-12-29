@@ -101,6 +101,7 @@ export async function POST(req: Request) {
       verboseProviderError: validated.verboseProviderError,
       passThroughUpstreamErrorMessage: validated.passThroughUpstreamErrorMessage,
       enableHttp2: validated.enableHttp2,
+      enableCompressionProbe: validated.enableCompressionProbe,
       enableOpenaiResponsesWebsocket: validated.enableOpenaiResponsesWebsocket,
       enableHighConcurrencyMode: validated.enableHighConcurrencyMode,
       interceptAnthropicWarmupRequests: validated.interceptAnthropicWarmupRequests,

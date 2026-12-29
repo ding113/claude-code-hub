@@ -76,6 +76,8 @@ export interface SystemSettings {
 
   // 启用 HTTP/2 连接供应商
   enableHttp2: boolean;
+  /** 允许主动尝试上游压缩格式，关闭时只根据标准协商和供应商配置选择。 */
+  enableCompressionProbe: boolean;
 
   // 启用 OpenAI Responses WebSocket 支持（仅 Codex 类型供应商生效）
   // 目标：让客户端以 WebSocket 连接 /v1/responses 时，CCH 与上游也以 WS 建连；
@@ -244,6 +246,7 @@ export interface UpdateSystemSettingsInput {
 
   // 启用 HTTP/2 连接供应商（可选）
   enableHttp2?: boolean;
+  enableCompressionProbe?: boolean;
 
   // 启用 OpenAI Responses WebSocket 支持（可选，仅 Codex 类型供应商生效）
   enableOpenaiResponsesWebsocket?: boolean;

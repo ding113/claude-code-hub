@@ -546,6 +546,27 @@ describe("ReplaySpool：completeAfterBilling 终态屏障", () => {
     expect(getActiveReplaySpoolCount()).toBe(0);
   });
 
+  it("明文 JSON 保留跨块的 UTF-8 BOM，持久化正文与交付字节一致", async () => {
+    const spool = makeSpool(200, "application/json", "buffered");
+    const payload = '\ufeff{"text":"测试"}';
+    const bytes = encoder.encode(payload);
+    spool.observe(bytes.subarray(0, 2));
+    spool.observe(bytes.subarray(2));
+    await spool.completeAfterBilling(42);
+    expect(storeControl.store.persistCompleted).toHaveBeenCalledWith(
+      expect.objectContaining({ payload })
+    );
+  });
+
+  it("尾部 UTF-8 字符截断时清除回放，避免用替换字符发布失效的摘要", async () => {
+    const spool = makeSpool(200, "application/json", "buffered");
+    spool.observe(new Uint8Array([0x7b, 0x7d, 0xe4]));
+    await spool.completeAfterBilling(42);
+    expect(storeControl.store.persistCompleted).not.toHaveBeenCalled();
+    expect(storeControl.store.abortOwned).toHaveBeenCalledOnce();
+    expect(getActiveReplaySpoolCount()).toBe(0);
+  });
+
   it("completed 只出现在 persistCompleted 成功之后；persist 失败则降级为 aborted 并清残块", async () => {
     storeControl.store.persistCompleted.mockRejectedValueOnce(new Error("pg down"));
     const spool = makeSpool();

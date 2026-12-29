@@ -302,14 +302,17 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
 
   it("persists a naturally completed stream and releases its transport", async () => {
     const { releaseAgent, session } = await createSession({});
+    session.confirmStreamEncoding = vi.fn();
     const returned = await ProxyResponseHandler.dispatch(
       session,
       sseResponse('event: message_stop\ndata: {"type":"message_stop"}\n\n')
     );
 
+    expect(session.confirmStreamEncoding).not.toHaveBeenCalled();
     await returned.text();
     await settleTasks();
 
+    expect(session.confirmStreamEncoding).toHaveBeenCalledOnce();
     expect(mocks.durable).toHaveBeenCalledWith(
       51,
       expect.objectContaining({ statusCode: 200 }),
@@ -319,8 +322,21 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
     expect(releaseAgent).toHaveBeenCalledOnce();
   });
 
+  it("正常 EOF 但缺少协议结束帧时不确认压缩探测", async () => {
+    const { session } = await createSession({});
+    session.confirmStreamEncoding = vi.fn();
+    const response = await ProxyResponseHandler.dispatch(
+      session,
+      sseResponse('event: message_start\ndata: {"type":"message_start","message":{"id":"a"}}\n\n')
+    );
+    await response.text();
+    await settleTasks();
+    expect(session.confirmStreamEncoding).not.toHaveBeenCalled();
+  });
+
   it("透传并计量 Responses incomplete，但不发布 Replay 成功", async () => {
     const { session } = await createSession({});
+    session.confirmStreamEncoding = vi.fn();
     session.setProvider({ ...createProvider(), providerType: "codex" });
     session.originalFormat = "response";
     setReplayOwner(session, "responses-incomplete");
@@ -345,6 +361,7 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
       expect.objectContaining({ onCommitted: expect.any(Function) })
     );
     expect(mocks.replayAbort).toHaveBeenCalledWith("response_incomplete");
+    expect(session.confirmStreamEncoding).not.toHaveBeenCalled();
     expect(mocks.replayComplete).not.toHaveBeenCalled();
     expect(session.getProviderChain()).toContainEqual(
       expect.objectContaining({
@@ -967,6 +984,7 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
 
   it("bills a naturally completed postcommit malformed stream with terminal usage but rejects Replay", async () => {
     const { session } = await createSession({});
+    session.confirmStreamEncoding = vi.fn();
     session.setProvider({ ...createProvider(), providerType: "codex" });
     session.originalFormat = "response";
     session.replayState = {
@@ -1013,6 +1031,7 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
       expect.objectContaining({ onCommitted: expect.any(Function) })
     );
     expect(mocks.replayAbort).toHaveBeenLastCalledWith("protocol_malformed");
+    expect(session.confirmStreamEncoding).not.toHaveBeenCalled();
     expect(mocks.replayComplete).not.toHaveBeenCalled();
   });
 
@@ -1342,6 +1361,7 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
 
   it("allows observation overflow to complete a successful Replay entry", async () => {
     const { session } = await createSession({});
+    session.confirmStreamEncoding = vi.fn();
     session.setProvider({ ...createProvider(), providerType: "codex" });
     session.originalFormat = "response";
     session.replayState = {
@@ -1389,6 +1409,7 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
     );
     expect(mocks.replayAbort).not.toHaveBeenCalled();
     expect(mocks.replayComplete).toHaveBeenCalledWith(MESSAGE.id);
+    expect(session.confirmStreamEncoding).not.toHaveBeenCalled();
   });
 
   it("aborts Replay when a late protocol error is outside the bounded text snapshot", async () => {

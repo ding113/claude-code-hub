@@ -4,7 +4,15 @@
  * 统一执行模板探测，并在协议不匹配时自动切换到同套件里的下一个模板。
  */
 
+import { Readable } from "node:stream";
 import { applyOpencodeSessionHeader } from "@/app/v1/_lib/headers";
+import { type ContentCoding, canEncodeUpload } from "@/app/v1/_lib/proxy/response-compression";
+import {
+  encodedUpload,
+  planUpload,
+  sendWithUploadFallback,
+} from "@/app/v1/_lib/proxy/upstream-compression";
+import { getCachedSystemSettings } from "@/lib/config";
 import { mergeResolvedCustomHeaders } from "@/lib/custom-headers";
 import {
   createProxyAgentForProvider,
@@ -63,9 +71,15 @@ export function buildProviderTestHeaders(
   const headers = getTestHeaders(config.providerType, config.apiKey, config.providerUrl, overrides);
   if (config.customHeaders) {
     const lookup = new Headers(headers);
-    mergeResolvedCustomHeaders(headers, config.customHeaders, {
-      getHeader: (name) => lookup.get(name),
-    });
+    // 只接受与代理路径一致的静态编码配置，实际编码时再设置请求头。
+    mergeResolvedCustomHeaders(
+      headers,
+      config.customHeaders,
+      {
+        getHeader: (name) => lookup.get(name),
+      },
+      new Set(["content-encoding", "content-length"])
+    );
   }
   applyOpencodeSessionHeader(headers, config.providerUrl);
   return headers;
@@ -206,6 +220,7 @@ function resolveVersionlessOpenAiFallbackUrl(
 async function runSingleAttempt(
   config: ProviderTestConfig,
   plan: AttemptPlan,
+  probe: boolean,
   timeoutMs: number,
   slowThresholdMs: number,
   fallbackState: VersionlessFallbackState
@@ -239,24 +254,38 @@ async function runSingleAttempt(
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
-      const fetchOptions: RequestInit & { dispatcher?: unknown } = {
-        method: "POST",
-        headers: plan.headers,
-        body: JSON.stringify(plan.body),
-        signal: controller.signal,
+      const upload = canEncodeUpload(new Headers(plan.headers))
+        ? planUpload(null, requestUrl, config.customHeaders, probe)
+        : undefined;
+      const json = JSON.stringify(plan.body);
+      const send = (coding: ContentCoding | null) => {
+        // 与生产转发一样流式上传，探测只接受固定 Content-Length 的服务器。
+        const fetchOptions: RequestInit & { dispatcher?: unknown; duplex?: "half" } = {
+          method: "POST",
+          headers: coding ? { ...plan.headers, "content-encoding": coding } : plan.headers,
+          body: coding ? (Readable.toWeb(encodedUpload(json, coding)) as ReadableStream) : json,
+          duplex: "half",
+          // 明文及压缩回退也可能携带自定义密钥头，禁止自动转发到重定向地址。
+          redirect: "manual",
+          signal: controller.signal,
+        };
+        if (dispatcher) fetchOptions.dispatcher = dispatcher;
+        return fetchWithDispatcher(requestUrl, fetchOptions);
       };
-      if (dispatcher) {
-        fetchOptions.dispatcher = dispatcher;
-      }
 
       // provider testing 只在这条受控链路里做一次 versionless fallback，避免影响 runtime proxy 行为。
       while (true) {
         attemptStartTime = Date.now();
         firstByteMs = undefined;
-        const response = await fetchWithDispatcher(requestUrl, fetchOptions);
+        const response = upload
+          ? await sendWithUploadFallback(upload, send, controller.signal)
+          : await send(null);
         firstByteMs = Date.now() - attemptStartTime;
 
-        const responseBody = await response.text();
+        // 只认重定向状态，不读取可能迟滞或损坏的正文。后续预设仍从已配置的地址构造。
+        const redirected = response.status >= 300 && response.status < 400;
+        if (redirected) void response.body?.cancel().catch(() => {});
+        const responseBody = redirected ? "" : await response.text();
         const fallbackUrl = resolveVersionlessOpenAiFallbackUrl(
           config,
           requestUrl,
@@ -288,7 +317,9 @@ async function runSingleAttempt(
         }
 
         const validationInput = parsed.content ?? responseBody;
-        const httpResult = classifyHttpStatus(response.status, latencyMs, slowThresholdMs);
+        const httpResult = redirected
+          ? ({ status: "red", subStatus: "invalid_request" } as const)
+          : classifyHttpStatus(response.status, latencyMs, slowThresholdMs);
         const contentResult = evaluateContentValidation(
           httpResult.status,
           httpResult.subStatus,
@@ -360,6 +391,7 @@ export async function executeProviderTest(config: ProviderTestConfig): Promise<P
   const timeoutMs = config.timeoutMs ?? TEST_DEFAULTS.TIMEOUT_MS;
   const slowThresholdMs = config.latencyThresholdMs ?? TEST_DEFAULTS.SLOW_LATENCY_MS;
   const plans = buildAttemptPlans(config);
+  const { enableCompressionProbe } = await getCachedSystemSettings();
   const deadline = Date.now() + timeoutMs;
   const fallbackState: VersionlessFallbackState = {
     hasRetriedVersionlessUrl: false,
@@ -372,6 +404,7 @@ export async function executeProviderTest(config: ProviderTestConfig): Promise<P
     const result = await runSingleAttempt(
       config,
       plan,
+      enableCompressionProbe,
       remainingTimeoutMs,
       slowThresholdMs,
       fallbackState

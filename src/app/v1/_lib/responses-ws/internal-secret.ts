@@ -41,6 +41,8 @@ const ENV_VAR = "CCH_RESPONSES_WS_INTERNAL_SECRET";
  * even alongside other valid markers.
  */
 export const RESERVED_INTERNAL_HEADERS = [
+  "x-cch-routing-encoding",
+  "x-cch-routing-upstream-encoding",
   "x-cch-client-transport",
   WS_FORWARD_FLAG_HEADER,
   RESPONSES_WS_SESSION_HEADER,

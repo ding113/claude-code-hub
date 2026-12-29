@@ -61,7 +61,7 @@ export function getActiveReplaySpoolCount(): number {
 
 export class ReplaySpool {
   private readonly store = getReplayStore();
-  private readonly decoder = new TextDecoder("utf-8");
+  private readonly decoder: TextDecoder;
   private readonly queuedBatches = new Set<string[]>();
   private pending: string[] = [];
   private pendingBytes = 0;
@@ -85,6 +85,11 @@ export class ReplaySpool {
     private readonly delivery: ReplayDelivery = "stream",
     private readonly options: ReplaySpoolOptions = {}
   ) {
+    // 整包回放必须还原原始表示，保留 BOM 并拒绝有损解码。SSE 保持流式容错语义。
+    this.decoder = new TextDecoder("utf-8", {
+      ignoreBOM: delivery === "buffered",
+      fatal: delivery === "buffered",
+    });
     activeSpoolCount++;
     this.startOwnerHeartbeat();
   }
@@ -288,9 +293,13 @@ export class ReplaySpool {
     if (this.disabled || this.terminal) return;
     this.terminal = true;
     this.clearFlushTimer();
-    const tail = this.decoder.decode();
-    if (tail.length > 0) {
-      this.appendDecodedText(tail);
+    try {
+      const tail = this.decoder.decode();
+      if (tail.length > 0) this.appendDecodedText(tail);
+    } catch {
+      this.disable("invalid_utf8");
+      await this.writeChain;
+      return;
     }
     const batch = this.pending;
     const batchBytes = this.pendingBytes;

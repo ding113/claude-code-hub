@@ -136,6 +136,8 @@ describe("normalizeResponseOutput", () => {
         headers: {
           "content-type": "Application/JSON",
           "content-length": "999",
+          "content-digest": "old",
+          etag: '"original"',
           "content-encoding": "gzip",
         },
       }
@@ -145,6 +147,8 @@ describe("normalizeResponseOutput", () => {
     const body = await normalized.json();
 
     expect(normalized.headers.has("content-length")).toBe(false);
+    expect(normalized.headers.has("content-digest")).toBe(false);
+    expect(normalized.headers.has("etag")).toBe(false);
     expect(normalized.headers.has("content-encoding")).toBe(false);
     expect(body.output[0].content[0]).toMatchObject({ text: "", annotations: [] });
   });

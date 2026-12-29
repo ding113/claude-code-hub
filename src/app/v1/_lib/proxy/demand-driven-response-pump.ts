@@ -26,7 +26,7 @@ export interface DemandDrivenResponsePump {
   wasClientAborted: () => boolean;
 }
 
-const PENDING_CHUNK_DEADLINE_MS = 60_000;
+export const PENDING_CHUNK_DEADLINE_MS = 60_000;
 
 function toError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));

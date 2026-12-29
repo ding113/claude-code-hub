@@ -56,6 +56,8 @@
     "enableAutoCleanupDesc": "スケジュールに従って履歴ログを自動的にクリーンアップします",
     "enableHttp2": "HTTP/2 を有効にする",
     "enableHttp2Desc": "有効にすると、プロキシ要求は優先的に HTTP/2 を使用します。HTTP/2 が失敗した場合は自動的に HTTP/1.1 にフォールバックします。",
+    "enableCompressionProbe": "上流の圧縮対応を検出",
+    "enableCompressionProbeDesc": "JSON の送信とストリーミング応答の受信で zstd を試します。上流が送信形式を明示的に拒否した場合は、別の形式または無圧縮で再送します。結果は約 12 時間キャッシュされます。無効時は上流の宣言とプロバイダー設定のみに従います。",
     "enableOpenaiResponsesWebsocket": "OpenAI Responses WebSocket を有効化",
     "enableOpenaiResponsesWebsocketDesc": "有効にすると、クライアントが /v1/responses に WebSocket 接続し、かつ Codex タイプのプロバイダーが選択された場合、CCH は上流にも WebSocket 接続を試みます。上流が WebSocket をサポートしない、またはハンドシェイクに失敗した場合は、クライアント WebSocket を開いたまま通常の HTTP Responses に優雅にフォールバックします。このフォールバックはサーキットブレーカーにカウントされません。非 WebSocket クライアントと非 Codex プロバイダーの動作は変わりません。",
     "enableHighConcurrencyMode": "高並行モードを有効化",

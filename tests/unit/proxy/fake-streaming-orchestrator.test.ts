@@ -48,6 +48,25 @@ describe("orchestrateFakeStreamingAttempts", () => {
     expect(performAttempt).toHaveBeenCalledTimes(1);
   });
 
+  test("只确认通过模拟流式协议校验的上传编码", async () => {
+    const rejected = vi.fn();
+    const accepted = vi.fn();
+    const result = await orchestrateFakeStreamingAttempts({
+      family: "anthropic",
+      performAttempt: async (index) => ({
+        status: 200,
+        body: index === 0 ? emptyBody : validBody,
+        providerId: String(index),
+        confirmUploadEncoding: index === 0 ? rejected : accepted,
+      }),
+      abortSignal: new AbortController().signal,
+      maxAttempts: 2,
+    });
+    expect(result.ok).toBe(true);
+    expect(rejected).not.toHaveBeenCalled();
+    expect(accepted).toHaveBeenCalledOnce();
+  });
+
   test("never runs more than one upstream attempt at once (no race)", async () => {
     let inFlight = 0;
     let maxInFlight = 0;

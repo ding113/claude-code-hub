@@ -3,7 +3,11 @@ import {
   isThinkingEnabled,
   resolveAnthropicStreamActualResponseModel,
 } from "@/app/v1/_lib/proxy/anthropic-actual-response-model";
-import { ResponseFixer, recordStreamFixerAudit } from "@/app/v1/_lib/proxy/response-fixer";
+import {
+  getStreamFixerConfig,
+  ResponseFixer,
+  recordStreamFixerAudit,
+} from "@/app/v1/_lib/proxy/response-fixer";
 import { findSafeDatabaseError } from "@/drizzle/admitted-client";
 import { AsyncTaskManager } from "@/lib/async-task-manager";
 import { computeCacheScoreFields } from "@/lib/cache-effectiveness/gate";
@@ -67,6 +71,7 @@ import {
 import {
   createDemandDrivenResponsePump,
   type DemandDrivenResponsePump,
+  PENDING_CHUNK_DEADLINE_MS,
 } from "./demand-driven-response-pump";
 import {
   acquireDetachedStreamLease,
@@ -76,12 +81,19 @@ import {
 import { isDiscoveryProtocolErrorPayload } from "./discovery-validity";
 import { isClientAbortError, isTransportError } from "./errors";
 import { nodeStreamToWebStreamSafe } from "./node-stream-to-web";
+import { type PreservedResponse, takeDecodedResponse, watchStreamIdle } from "./preserved-response";
 import {
   abortReplayOwnership,
   createReplaySpoolIfOwner,
   type ReplaySpool,
   releaseReplayOwnership,
 } from "./replay/replay-spool";
+import {
+  clearRepresentationHeaders,
+  ENCODING_REJECTED,
+  rejectsResponseEncoding,
+  STREAM_CODING_HEADER,
+} from "./response-compression";
 import { isJsonResponseContentType, isMalformedJsonResponseBody } from "./response-content-type";
 import { checkCoreStreamEnd, handoffStream, isCoreStream } from "./routing-core";
 import type { ProxySession } from "./session";
@@ -216,10 +228,18 @@ type BoundedStreamTextSnapshot = {
   chunkCount: number;
 };
 
-function resolveNonStreamTaskStaleTimeoutMs(provider: Provider): number {
-  return provider.requestTimeoutNonStreamingMs > 0
-    ? provider.requestTimeoutNonStreamingMs
-    : Number.POSITIVE_INFINITY;
+function resolveNonStreamTaskStaleTimeoutMs(
+  provider: Provider,
+  taskId: string,
+  original?: PreservedResponse
+): number {
+  const timeout = provider.requestTimeoutNonStreamingMs;
+  if (!(timeout > 0)) return Number.POSITIVE_INFINITY;
+  if (!original) return timeout;
+  // 解码器在等待下游读取原始帧时无法推进。以实际消费进度刷新后台任务，
+  // 上游总超时和客户端停读期限依旧各自生效。
+  original.onClientProgress = () => AsyncTaskManager.touch(taskId);
+  return Math.max(timeout, PENDING_CHUNK_DEADLINE_MS);
 }
 
 function resolveStreamTaskStaleTimeoutMs(): number {
@@ -1061,16 +1081,19 @@ function bindTaskAbortToUpstreamResponse(
 
 async function readResponseTextWithTaskActivity(
   response: Response,
-  taskId: string
-): Promise<string> {
+  taskId: string,
+  keepBytes: boolean
+): Promise<{ text: string; bytes?: Uint8Array }> {
   if (!response.body) {
     AsyncTaskManager.touch(taskId);
-    return response.text();
+    return { text: await response.text() };
   }
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   const chunks: string[] = [];
+  // 回放需要保留 UTF-8 BOM 等原始字节。校验通过前不向回放写入任何内容。
+  const buffered = keepBytes ? new BufferedByteChunks() : null;
 
   try {
     while (true) {
@@ -1083,15 +1106,18 @@ async function readResponseTextWithTaskActivity(
       }
 
       AsyncTaskManager.touch(taskId);
-      chunks.push(decoder.decode(value, { stream: true }));
+      if (buffered) buffered.append(value);
+      else chunks.push(decoder.decode(value, { stream: true }));
     }
 
-    const finalText = decoder.decode();
-    if (finalText) {
-      chunks.push(finalText);
-    }
     AsyncTaskManager.touch(taskId);
-    return chunks.join("");
+    if (buffered) {
+      const parts = buffered.take();
+      const bytes = parts.length === 1 ? parts[0] : Buffer.concat(parts);
+      return { text: decoder.decode(bytes), bytes };
+    }
+    chunks.push(decoder.decode());
+    return { text: chunks.join("") };
   } finally {
     reader.releaseLock();
   }
@@ -2112,6 +2138,7 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
         } as const)
       : bodyDetected;
   let clientAbortGateUsage: FinalizeDeferredStreamingResult["clientAbortGateUsage"];
+  const encodingRejected = abortReason === ENCODING_REJECTED;
   const clientAbortCompleteSuccess = (() => {
     if (!clientAborted || upstreamStatusCode < 200 || upstreamStatusCode >= 300) {
       return false;
@@ -2153,6 +2180,7 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
             (meta.healthPausedDurationMs ?? 0)
         );
   const clientAbortNoFirstByte =
+    !encodingRejected &&
     !clientAbortCompleteSuccess &&
     clientAborted &&
     meta?.healthAttemptId != null &&
@@ -2197,7 +2225,11 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
     !detected.isError &&
     upstreamStatusCode >= 200 &&
     upstreamStatusCode < 300;
-  if (detected.isError) {
+  if (encodingRejected) {
+    // 代理拒绝了交付编码。保留用量，但不能按断连或供应商故障结算。
+    effectiveStatusCode = 406;
+    errorMessage = ENCODING_REJECTED;
+  } else if (detected.isError) {
     const inferred = parseResponseDiagnostics
       ? inferUpstreamErrorStatusCodeFromText(allContent)
       : null;
@@ -2253,8 +2285,22 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
     effectiveStatusCode >= 200 &&
     effectiveStatusCode < 300 &&
     (streamEndedNormally || clientAbortCompleteSuccess);
+  if (isSuccessfulCompletion) {
+    session.confirmUploadEncoding?.();
+    // 客户端断连后仍可结算用量，但未读完解码器或出现异常帧时不能确认探测成功。
+    if (
+      streamEndedNormally &&
+      !clientAborted &&
+      !protocolFailure &&
+      !protocolObservation?.observationIncomplete &&
+      (!parseResponseDiagnostics || completionInspection.hasMarker)
+    ) {
+      session.confirmStreamEncoding?.();
+    }
+  }
 
   const shouldClearSessionBindingOnFailure =
+    !encodingRejected &&
     !isIncompleteCompletion &&
     (((clientAborted || !streamEndedNormally) && !clientAbortCompleteSuccess) ||
       detected.isError ||
@@ -2321,12 +2367,12 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
     };
   }
 
-  if (isIncompleteCompletion) {
+  if (isIncompleteCompletion || encodingRejected) {
     meta.hedgeBindingHeartbeat?.stop();
     session.addProviderToChain(providerForChain, {
       endpointId: meta.endpointId,
       endpointUrl: meta.endpointUrl,
-      reason: "response_incomplete",
+      reason: encodingRejected ? "system_error" : "response_incomplete",
       attemptNumber: meta.attemptNumber,
       statusCode: effectiveStatusCode,
       errorMessage: errorMessage ?? undefined,
@@ -2760,19 +2806,27 @@ export class ProxyResponseHandler {
             source
           );
         },
-        (audit) => recordStreamFixerAudit(session, audit)
+        (audit) => recordStreamFixerAudit(session, audit),
+        session.context.req.raw
       );
     }
     const forceCodexResponsesStream = shouldForceCodexResponsesStreamHandling(session, response);
     const isStreamingResponse =
       forceCodexResponsesStream ||
-      response.headers.get("content-type")?.includes("text/event-stream");
+      response.headers.get("content-type")?.toLowerCase().includes("text/event-stream");
     if (!isStreamingResponse && session.sessionId && session.shouldPersistSessionDebugArtifacts()) {
       snapshotSession.detailSnapshotResponseBeforeSource = response.clone();
     }
 
+    // 直发原始压缩字节时，回放也应基于相同的未改写正文。
+    const decoded = takeDecodedResponse(response);
+    const original = decoded?.original;
     let fixedResponse = response;
-    if (!forceCodexResponsesStream && !session.getEndpointPolicy().bypassResponseRectifier) {
+    if (
+      !original &&
+      !forceCodexResponsesStream &&
+      !session.getEndpointPolicy().bypassResponseRectifier
+    ) {
       try {
         // raw passthrough 端点跳过 ResponseFixer，也跳过其中的 Responses 输出归一化。
         fixedResponse = await ResponseFixer.process(session, response);
@@ -2791,11 +2845,7 @@ export class ProxyResponseHandler {
     }
 
     const contentType = fixedResponse.headers.get("content-type") || "";
-    const isSSE = contentType.includes("text/event-stream");
-
-    if (!isSSE && !forceCodexResponsesStream) {
-      return await ProxyResponseHandler.handleNonStream(session, fixedResponse);
-    }
+    const isSSE = contentType.toLowerCase().includes("text/event-stream");
 
     if (forceCodexResponsesStream && !isSSE) {
       logger.debug(
@@ -2811,13 +2861,29 @@ export class ProxyResponseHandler {
       );
     }
 
-    return await ProxyResponseHandler.handleStream(session, fixedResponse);
+    // JSON 计量分支会立即克隆正文，必须在它建立回放和结算任务之前完成协商。
+    const encodingRejected = original?.rejects(session.context.req.raw);
+    const observed =
+      isSSE || forceCodexResponsesStream
+        ? await ProxyResponseHandler.handleStream(session, fixedResponse, undefined, original)
+        : await ProxyResponseHandler.handleNonStream(
+            session,
+            fixedResponse,
+            encodingRejected,
+            decoded
+          );
+    return original
+      ? original.deliver(session.context.req.raw, observed, encodingRejected)
+      : observed;
   }
 
   private static async handleNonStream(
     session: ProxySession,
-    response: Response
+    response: Response,
+    originalRejected = false,
+    decoded?: { original?: PreservedResponse }
   ): Promise<Response> {
+    const original = decoded?.original;
     const messageContext = session.messageContext;
     const provider = session.provider;
     const discoveryLeaseLifecycle = startDiscoveryLeaseLifecycle(session);
@@ -2829,7 +2895,18 @@ export class ProxyResponseHandler {
       return response;
     }
 
-    const createBufferedReplaySpool = (targetResponse: Response) => {
+    // 以最终交付的媒体类型和响应头为准。外层取消客户端正文不会取消独立的计量副本。
+    const deliveryStatus = (target: Response) => {
+      const encodingRejected = original
+        ? originalRejected
+        : rejectsResponseEncoding(session.context?.req?.raw, target);
+      return { encodingRejected, statusCode: encodingRejected ? 406 : target.status };
+    };
+    const createBufferedReplaySpool = (targetResponse: Response, encodingRejected: boolean) => {
+      if (encodingRejected) {
+        void abortReplayOwnership(session, ENCODING_REJECTED);
+        return null;
+      }
       if (!messageContext) {
         void abortReplayOwnership(session, "non_stream_missing_message_context");
         return null;
@@ -2838,11 +2915,17 @@ export class ProxyResponseHandler {
         void abortReplayOwnership(session, "non_stream_http_error");
         return null;
       }
+      // 解压后的回放可重新协商编码。上游本来就返回明文时必须保留 no-transform。
+      if (decoded && session.replayState?.role === "owner") {
+        const headers = new Headers(targetResponse.headers);
+        headers.set("cache-control", "private, no-store");
+        const replay = new Response(null, { status: targetResponse.status, headers });
+        return createReplaySpoolIfOwner(session, replay, "buffered");
+      }
       return createReplaySpoolIfOwner(session, targetResponse, "buffered");
     };
 
     const responseForLog = response.clone();
-    const statusCode = response.status;
 
     let finalResponse = response;
     let finalResponseBodyForSnapshot: string | null = null;
@@ -2889,9 +2972,8 @@ export class ProxyResponseHandler {
           }
         );
 
-        const responseForStats = response.clone();
-        const statusCode = response.status;
-        const replaySpool = createBufferedReplaySpool(response);
+        const { encodingRejected, statusCode } = deliveryStatus(response);
+        const replaySpool = createBufferedReplaySpool(response, encodingRejected);
         let replayCompletionScheduled = false;
 
         const taskId = `non-stream-passthrough-${messageContext?.id || `unknown-${Date.now()}`}`;
@@ -2903,7 +2985,12 @@ export class ProxyResponseHandler {
         );
         const runStatsTask = async () => {
           try {
-            const responseText = await readResponseTextWithTaskActivity(responseForStats, taskId);
+            const { text: responseText, bytes } = await readResponseTextWithTaskActivity(
+              responseForLog,
+              taskId,
+              !!replaySpool
+            );
+            session.confirmUploadEncoding?.();
 
             const sessionWithCleanup = session as typeof session & {
               clearResponseTimeout?: () => void;
@@ -2926,9 +3013,9 @@ export class ProxyResponseHandler {
             }
 
             // 非200状态码处理：解析错误响应并计入熔断器
-            let errorMessageForFinalize: string | undefined;
+            let errorMessageForFinalize = encodingRejected ? ENCODING_REJECTED : undefined;
             let commitProviderFailure: (() => Promise<void>) | undefined;
-            if (statusCode >= 400) {
+            if (!encodingRejected && statusCode >= 400) {
               const detected = detectUpstreamErrorFromSseOrJsonText(responseText);
               errorMessageForFinalize = detected.isError ? detected.code : `HTTP ${statusCode}`;
               const isResourceNotFound = statusCode === 404;
@@ -2980,7 +3067,7 @@ export class ProxyResponseHandler {
                 !replayMalformedJson &&
                 !replayDetected.isError
               ) {
-                replaySpool.observe(RESPONSE_TEXT_ENCODER.encode(responseText));
+                if (bytes) replaySpool.observe(bytes);
                 postTerminalSideEffects.push(() =>
                   replaySpool.completeAfterBilling(messageContext?.id ?? null)
                 );
@@ -3158,7 +3245,7 @@ export class ProxyResponseHandler {
           {
             taskType: "non-stream-passthrough-stats",
             abortController: statsAbortController,
-            staleTimeoutMs: resolveNonStreamTaskStaleTimeoutMs(provider),
+            staleTimeoutMs: resolveNonStreamTaskStaleTimeoutMs(provider, taskId, original),
           }
         );
 
@@ -3215,6 +3302,7 @@ export class ProxyResponseHandler {
           // ⭐ 清理传输 headers（body 已从流转为 JSON 字符串）
           finalResponseBodyForSnapshot = transformedBody;
           const transformedHeaders = cleanResponseHeaders(response.headers);
+          clearRepresentationHeaders(transformedHeaders);
           transformedHeaders.set("content-type", "application/json");
           finalResponse = new Response(transformedBody, {
             status: response.status,
@@ -3233,7 +3321,10 @@ export class ProxyResponseHandler {
     if (responseTransformFailed) {
       await abortReplayOwnership(session, "non_stream_transform_error");
     }
-    const replaySpool = responseTransformFailed ? null : createBufferedReplaySpool(finalResponse);
+    const { encodingRejected, statusCode } = deliveryStatus(finalResponse);
+    const replaySpool = responseTransformFailed
+      ? null
+      : createBufferedReplaySpool(finalResponse, encodingRejected);
     let replayCompletionScheduled = false;
 
     // 使用 AsyncTaskManager 管理后台处理任务
@@ -3360,7 +3451,12 @@ export class ProxyResponseHandler {
         }
 
         // ⭐ 非流式：读取完整响应体（会等待所有数据下载完成）
-        const responseText = await readResponseTextWithTaskActivity(responseForLog, taskId);
+        const { text: responseText, bytes } = await readResponseTextWithTaskActivity(
+          responseForLog,
+          taskId,
+          !!replaySpool && finalResponseBodyForSnapshot === null
+        );
+        if (!responseTransformFailed) session.confirmUploadEncoding?.();
         const clientVisibleResponseText = finalResponseBodyForSnapshot ?? responseText;
 
         // ⭐ 响应体读取完成：清除响应超时定时器
@@ -3384,7 +3480,7 @@ export class ProxyResponseHandler {
             !replayMalformedJson &&
             !replayDetected.isError
           ) {
-            replaySpool.observe(RESPONSE_TEXT_ENCODER.encode(clientVisibleResponseText));
+            replaySpool.observe(bytes ?? RESPONSE_TEXT_ENCODER.encode(clientVisibleResponseText));
             postTerminalSideEffects.push(() =>
               replaySpool.completeAfterBilling(messageContext?.id ?? null)
             );
@@ -3595,8 +3691,8 @@ export class ProxyResponseHandler {
         }
 
         // 非200状态码处理：先构造审计链，durable details 后再更新熔断器。
-        let terminalErrorMessage: string | undefined;
-        if (statusCode >= 400) {
+        let terminalErrorMessage = encodingRejected ? ENCODING_REJECTED : undefined;
+        if (!encodingRejected && statusCode >= 400) {
           const detected = detectUpstreamErrorFromSseOrJsonText(responseText);
           const errorMessageForDb = detected.isError ? detected.code : `HTTP ${statusCode}`;
           terminalErrorMessage = errorMessageForDb;
@@ -3857,7 +3953,7 @@ export class ProxyResponseHandler {
       {
         taskType: "non-stream-processing",
         abortController,
-        staleTimeoutMs: resolveNonStreamTaskStaleTimeoutMs(provider),
+        staleTimeoutMs: resolveNonStreamTaskStaleTimeoutMs(provider, taskId, original),
       }
     );
 
@@ -3867,7 +3963,8 @@ export class ProxyResponseHandler {
   private static async handleStream(
     session: ProxySession,
     response: Response,
-    gatewayStream?: IncomingMessage
+    gatewayStream?: IncomingMessage,
+    original?: PreservedResponse
   ): Promise<Response> {
     const messageContext = session.messageContext;
     const provider = session.provider;
@@ -3894,8 +3991,16 @@ export class ProxyResponseHandler {
         ? provider.streamingIdleTimeoutMs
         : Number.POSITIVE_INFINITY;
 
+    const armIdleTimer = (onIdle: () => void) => watchStreamIdle(onIdle, idleTimeoutMs, original);
+    let encodingRejected = false;
     let processedStream: ReadableStream<Uint8Array> = response.body;
     const interpretsStreamProtocol = session.getEndpointPolicy().kind !== "raw_passthrough";
+    const repairDataFields = !!(
+      (original || gatewayStream?.headers[STREAM_CODING_HEADER]) &&
+      interpretsStreamProtocol &&
+      !session.getEndpointPolicy().bypassResponseRectifier &&
+      (await getStreamFixerConfig())?.fixSseFormat
+    );
     const nativeStreamProtocolFamily = interpretsStreamProtocol
       ? mapProviderTypeToFamily(provider.providerType)
       : null;
@@ -3914,6 +4019,7 @@ export class ProxyResponseHandler {
     // 客户端断线后再把单帧额度收紧到 64 KiB。
     const clientAbortMeter: ClientAbortMeteringObserver | null = interpretsStreamProtocol
       ? createClientAbortMeteringObserver(session.originalFormat, {
+          repairDataFields,
           attachedMaxFrameBytes: clientMeterObservesNativeProtocol
             ? STREAM_PROTOCOL_OBSERVER_MAX_BUFFER_CHARACTERS
             : undefined,
@@ -3978,6 +4084,7 @@ export class ProxyResponseHandler {
         };
         const startPassthroughDrain = (reason?: unknown) => {
           if (passthroughPump.getState() === "closed") return;
+          if (reason === ENCODING_REJECTED) encodingRejected = true;
           if (passthroughClientDetached) {
             passthroughPump.startDrain(reason);
             return;
@@ -4130,17 +4237,18 @@ export class ProxyResponseHandler {
           };
 
           // 静默期 Watchdog：透传也需要支持中途卡住（无新数据推送）
-          let idleTimeoutId: NodeJS.Timeout | null = null;
+          let idleTimeoutId: ReturnType<typeof watchStreamIdle> | null = null;
           const clearIdleTimer = () => {
             if (idleTimeoutId) {
-              clearTimeout(idleTimeoutId);
+              if (typeof idleTimeoutId === "function") idleTimeoutId();
+              else clearTimeout(idleTimeoutId);
               idleTimeoutId = null;
             }
           };
           const startIdleTimer = () => {
             if (idleTimeoutMs === Infinity || (gatewayStream && !isFirstChunk)) return;
             clearIdleTimer();
-            idleTimeoutId = setTimeout(() => {
+            idleTimeoutId = armIdleTimer(() => {
               abortReason = "STREAM_IDLE_TIMEOUT";
               logger.warn("[ResponseHandler] Gemini passthrough streaming idle timeout triggered", {
                 taskId,
@@ -4158,7 +4266,7 @@ export class ProxyResponseHandler {
               } catch {
                 // ignore
               }
-            }, idleTimeoutMs);
+            });
           };
 
           observePassthroughReadStart = () => {
@@ -4325,7 +4433,7 @@ export class ProxyResponseHandler {
               discoveryLeaseLifecycle,
               streamProtocolObserver?.finish() ??
                 (meteringSnapshot ? protocolObservationFromMetering(meteringSnapshot) : null),
-              abortReason,
+              encodingRejected ? ENCODING_REJECTED : abortReason,
               passthroughFirstByteSeen
             );
             latestCommitSideEffects = finalized.commitSideEffects;
@@ -4401,7 +4509,7 @@ export class ProxyResponseHandler {
                 clientAborted,
                 discoveryLeaseLifecycle,
                 meteringSnapshot ? protocolObservationFromMetering(meteringSnapshot) : null,
-                abortReason,
+                encodingRejected ? ENCODING_REJECTED : abortReason,
                 passthroughFirstByteSeen
               );
               latestCommitSideEffects = finalized.commitSideEffects;
@@ -4578,7 +4686,7 @@ export class ProxyResponseHandler {
     let releaseDowngradedReplay = () => {};
 
     // 提升 idleTimeoutId 到外部作用域，以便客户端断开时能清除
-    let idleTimeoutId: NodeJS.Timeout | null = null;
+    let idleTimeoutId: ReturnType<typeof watchStreamIdle> | null = null;
     let clientAbortDrainTimeoutId: NodeJS.Timeout | null = null;
     let clientAbortDrainStartedAt: number | null = null;
     const streamTextAccumulator = new BoundedStreamTextAccumulator();
@@ -4635,14 +4743,15 @@ export class ProxyResponseHandler {
     };
     const clearIdleTimer = () => {
       if (idleTimeoutId) {
-        clearTimeout(idleTimeoutId);
+        if (typeof idleTimeoutId === "function") idleTimeoutId();
+        else clearTimeout(idleTimeoutId);
         idleTimeoutId = null;
       }
     };
     const startIdleTimer = () => {
       if (idleTimeoutMs === Infinity || (gatewayStream && !isFirstChunk)) return;
       clearIdleTimer(); // 清除旧的
-      idleTimeoutId = setTimeout(() => {
+      idleTimeoutId = armIdleTimer(() => {
         logger.warn("ResponseHandler: Streaming idle timeout triggered", {
           taskId,
           providerId: provider.id,
@@ -4692,7 +4801,7 @@ export class ProxyResponseHandler {
 
         // 3. 终止后台读取任务
         abortController.abort(new Error("streaming_idle"));
-      }, idleTimeoutMs);
+      });
     };
     let cleanupClientAbortListener = () => {};
     let clientDetachHandled = false;
@@ -4783,6 +4892,10 @@ export class ProxyResponseHandler {
           : metering.drainComplete));
     const handleClientAbort = (reason?: unknown) => {
       if (responsePump?.getState() === "closed") return;
+      if (reason === ENCODING_REJECTED) {
+        encodingRejected = true;
+        void replaySpool?.abort(ENCODING_REJECTED);
+      }
       if (clientDetachHandled) {
         responsePump?.startDrain(reason ?? "client_detached");
         return;
@@ -4978,7 +5091,7 @@ export class ProxyResponseHandler {
           clientAborted,
           discoveryLeaseLifecycle,
           streamProtocolObserver?.finish() ?? compactProtocolObservation,
-          abortReason,
+          encodingRejected ? ENCODING_REJECTED : abortReason,
           clientAborted && upstreamFirstByteSeenAtAbort !== null
             ? upstreamFirstByteSeenAtAbort
             : upstreamFirstByteSeen
@@ -5030,7 +5143,7 @@ export class ProxyResponseHandler {
         const usageResult =
           finalized.clientAbortGateUsage?.providerType === provider.providerType
             ? { usageMetrics: finalized.clientAbortGateUsage.usageMetrics }
-            : parseUsageFromResponseText(allContent, provider.providerType);
+            : parseUsageFromResponseText(allContent, provider.providerType, repairDataFields);
         usageForCost = usageResult.usageMetrics;
 
         const actualServiceTier = parseServiceTierFromResponseText(allContent);
@@ -5304,6 +5417,7 @@ export class ProxyResponseHandler {
             await recordAffinityWinner(session, winnerProviderId);
           });
         } else if (
+          !encodingRejected &&
           !finalized.isIncompleteCompletion &&
           session.affinity &&
           providerIdForPersistence &&
@@ -6170,7 +6284,8 @@ export function extractUsageMetrics(value: unknown): UsageMetrics | null {
 
 export function parseUsageFromResponseText(
   responseText: string,
-  providerType: string | null | undefined
+  providerType: string | null | undefined,
+  repairDataFields = false
 ): {
   usageRecord: Record<string, unknown> | null;
   usageMetrics: UsageMetrics | null;
@@ -6287,8 +6402,8 @@ export function parseUsageFromResponseText(
   // SSE 解析：支持两种格式
   // 1. 标准 SSE (event: + data:) - Claude/OpenAI
   // 2. 纯 data: 格式 - Gemini
-  if (!usageMetrics && isSSEText(responseText)) {
-    const events = parseSSEData(responseText);
+  if (!usageMetrics && isSSEText(responseText, repairDataFields)) {
+    const events = parseSSEData(responseText, repairDataFields);
 
     // Claude SSE 特殊处理：
     // - message_delta 通常包含更完整的 usage（应优先使用）

@@ -16,8 +16,10 @@ import (
 )
 
 const (
-	streamHeader = "X-Cch-Routing-Stream"
-	auditTrailer = "X-Cch-Routing-Audit"
+	streamHeader         = "X-Cch-Routing-Stream"
+	streamCodingHeader   = "X-Cch-Routing-Encoding"
+	upstreamCodingHeader = "X-Cch-Routing-Upstream-Encoding"
+	auditTrailer         = "X-Cch-Routing-Audit"
 )
 
 // Only the serial native SSE path can hand off its response. Until the
@@ -34,7 +36,10 @@ type streamRelay struct {
 	control *streamOwner
 	next    chan chan readResult
 	ready   chan *io.PipeWriter
+	coding  string // 仅 attach 写入，通过 ready 同步给直发协程。
+	level   int
 	done    chan struct{}
+	encoded http.Header // 只属于原始压缩字节的校验头。
 }
 type readResult struct {
 	data []byte
@@ -157,6 +162,7 @@ func (rs *relays) detach(w http.ResponseWriter, r *http.Request) {
 // accounting task. Its one-byte start marker never reaches the client.
 func (rs *relays) attach(resp *http.Response) error {
 	id := resp.Header.Get(streamHeader)
+	coding, level := parseEncoding(resp.Header.Get(streamCodingHeader))
 	stripControlHeaders(resp.Header)
 	if id == "" {
 		return nil
@@ -167,6 +173,9 @@ func (rs *relays) attach(resp *http.Response) error {
 	}
 	relay := raw.(*streamRelay)
 	reader, writer := io.Pipe()
+	if supportedCoding(coding) {
+		relay.coding, relay.level = coding, level
+	}
 	// Once claimed, even a canceled response must deliver the writer.
 	// The proxy closes the reader when the public connection goes away.
 	select {
@@ -179,13 +188,19 @@ func (rs *relays) attach(resp *http.Response) error {
 	resp.ContentLength = -1
 	resp.Header.Del("Content-Length")
 	resp.Header.Del("Content-Encoding")
+	if relay.coding != "" {
+		resp.Header.Set("Content-Encoding", coding)
+		for name, values := range relay.encoded {
+			resp.Header[name] = values
+		}
+	}
 	return nil
 }
 
 // Both signals and the underlying HTTP connection remain owned by /forward.
 // Gate prefix bytes are retained once until the handoff. After commitment,
 // both consumers are read and written in order, with backpressure at each.
-func (g *gateway) serveStream(ctx context.Context, cancel context.CancelFunc, w http.ResponseWriter, resp *http.Response, options *streamOptions) error {
+func (g *gateway) serveStream(ctx context.Context, cancel context.CancelFunc, w http.ResponseWriter, resp *http.Response, options *streamOptions, coding string) error {
 	rs := &g.streams
 	timeout := g.upstream.bodyTimeout
 	raw, present := rs.owners.Load(options.Owner)
@@ -197,6 +212,18 @@ func (g *gateway) serveStream(ctx context.Context, cancel context.CancelFunc, w 
 	// cancels /forward before commitment and starts metering afterwards.
 	id := rand.Text()
 	relay := &streamRelay{owner: options.Owner, control: owner, next: make(chan chan readResult), ready: make(chan *io.PipeWriter), done: make(chan struct{})}
+	// 控制连接和回放使用解压后的正文，不能沿用压缩实体的摘要和 ETag。
+	if coding != "" {
+		if w.Header().Get(streamCodingHeader) != "" {
+			relay.encoded = make(http.Header)
+		}
+		for _, name := range []string{"Content-MD5", "Content-Digest", "Repr-Digest", "Digest", "ETag"} {
+			if values := w.Header().Values(name); relay.encoded != nil && len(values) > 0 {
+				relay.encoded[http.CanonicalHeaderKey(name)] = values
+			}
+			w.Header().Del(name)
+		}
+	}
 	rs.pending.Store(id, relay)
 	defer rs.pending.Delete(id)
 	defer close(relay.done)
@@ -212,9 +239,23 @@ func (g *gateway) serveStream(ctx context.Context, cancel context.CancelFunc, w 
 	buf := streamBuffers.Get()
 	defer streamBuffers.Put(buf)
 	var deadline *time.Timer
+	var expires time.Time
 	var readErr error
 	seenBytes := false
 	readTimeout, onTimeout := timeout, cancel
+	var source io.Reader = resp.Body
+	var wire *encodedStream
+	if relay.encoded != nil {
+		wire = &encodedStream{Reader: source, pending: g.storage.NewPrefix(), chunkSize: len(buf)}
+		defer wire.pending.Close()
+		source = wire
+	}
+	var decoder io.ReadCloser
+	defer func() {
+		if decoder != nil {
+			_ = decoder.Close()
+		}
+	}()
 	// Only time the actual upstream read. Prefix replay, stream repair
 	// and both downstream writes can block independently of the provider.
 	read := func() []byte {
@@ -222,6 +263,9 @@ func (g *gateway) serveStream(ctx context.Context, cancel context.CancelFunc, w 
 			return nil
 		}
 		if readTimeout > 0 {
+			if wire != nil {
+				expires = time.Now().Add(readTimeout)
+			}
 			if deadline == nil {
 				deadline = time.AfterFunc(readTimeout, onTimeout)
 			} else {
@@ -229,9 +273,16 @@ func (g *gateway) serveStream(ctx context.Context, cancel context.CancelFunc, w 
 			}
 			defer deadline.Stop()
 		}
+		if coding != "" && decoder == nil {
+			decoder, readErr = decodeStream(source, coding)
+			if readErr != nil {
+				return nil
+			}
+			source = decoder
+		}
 		for {
 			var n int
-			n, readErr = resp.Body.Read(buf)
+			n, readErr = source.Read(buf)
 			if n != 0 || readErr != nil {
 				seenBytes = seenBytes || n > 0
 				return buf[:n]
@@ -273,18 +324,56 @@ gate:
 	}
 	idle.Stop()
 	attached := client != nil
+	var encoder streamEncoder
 	if attached {
 		defer client.CloseWithError(io.ErrUnexpectedEOF)
 		// A policy cancellation must also wake a pipe blocked on a client write.
 		stop := context.AfterFunc(ctx, func() { _ = client.CloseWithError(ctx.Err()) })
 		defer stop()
+		if wire == nil && relay.coding != "" {
+			var err error
+			encoder, err = newEncoder(client, relay.coding, relay.level)
+			if err != nil {
+				return err
+			}
+			// 中途断流也要释放压缩上下文。先关闭管道，避免补写末帧或等待慢客户端。
+			defer func() {
+				if encoder != nil {
+					_ = client.CloseWithError(io.ErrUnexpectedEOF)
+					_ = encoder.Close()
+				}
+			}()
+		}
 	}
-	fixer := stream.New(options.Fixer, options.Format)
-	emit := func(p []byte) error {
+	config := options.Fixer
+	if wire != nil {
+		// 回放和计费读取原始事件，避免回放的数据与直发内容不同。
+		config = nil
+	}
+	fixer := stream.New(config, options.Format)
+	send := func(p []byte) error {
 		if attached {
-			if _, err := client.Write(p); err != nil {
+			// 仅压缩客户端分支，首包检查、修复、计费和重放始终使用明文。
+			var err error
+			if encoder == nil {
+				_, err = client.Write(p)
+			} else if _, err = encoder.Write(p); err == nil {
+				err = encoder.Flush()
+			}
+			if err != nil {
+				_ = client.CloseWithError(err)
+				if encoder != nil {
+					_ = encoder.Close()
+					encoder = nil
+				}
 				attached = false
 			}
+		}
+		return nil
+	}
+	emit := func(p []byte) error {
+		if wire == nil {
+			_ = send(p)
 		}
 		_, err := w.Write(p)
 		return err
@@ -293,6 +382,26 @@ gate:
 		return fixer.Push(chunk, false, emit)
 	}); err != nil {
 		return err
+	}
+	if wire != nil {
+		if err := wire.pending.Replay(buf, send); err != nil {
+			return err
+		}
+		wire.send = func(p []byte) {
+			if !attached {
+				return
+			}
+			// 原始字节由解码器读取时直发。慢客户端写入不计入上游读取超时。
+			if deadline != nil && deadline.Stop() {
+				// 一次解码可能多次读取压缩块，保留已消耗的读取时间。
+				remaining := time.Until(expires)
+				defer func() {
+					expires = time.Now().Add(remaining)
+					deadline.Reset(remaining)
+				}()
+			}
+			_ = send(p)
+		}
 	}
 	if err := rc.Flush(); err != nil {
 		return err
@@ -335,7 +444,13 @@ gate:
 		jsonAudit, _ := json.Marshal(audit)
 		w.Header().Set(auditTrailer, string(jsonAudit))
 	}
-	if client != nil {
+	if attached {
+		if encoder != nil {
+			// 末帧失败只终止客户端连接，不能丢掉已经收到的用量。
+			err := encoder.Close()
+			encoder = nil
+			return client.CloseWithError(err)
+		}
 		return client.Close()
 	}
 	return nil

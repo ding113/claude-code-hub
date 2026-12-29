@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveEndpointPolicy } from "@/app/v1/_lib/proxy/endpoint-policy";
+import { PreservedResponse } from "@/app/v1/_lib/proxy/preserved-response";
+import * as replaySpool from "@/app/v1/_lib/proxy/replay/replay-spool";
 import {
   acquireDetachedStreamLease,
   getDetachedStreamBudgetSnapshot,
@@ -2516,6 +2518,125 @@ describe("ProxyResponseHandler stream client abort finalization", () => {
       );
     }
   );
+
+  it("读取保留的 JSON 前缀能刷新任务进度，只有回放副本重新协商编码", async () => {
+    const session = createSession(new AbortController().signal);
+    session.provider!.requestTimeoutNonStreamingMs = 30_000;
+    Object.assign(session, { replayState: { role: "owner" } });
+    const raw = { headers: new Headers({ "accept-encoding": "br" }) };
+    Object.assign(session.context, { req: { raw } });
+    const decoded = Response.json({ ok: true }, { headers: { "cache-control": "no-transform" } });
+    const original = new PreservedResponse("br", decoded.headers, 65536);
+    original.bind(decoded);
+    original.tap.write(Buffer.from([1]));
+    original.tap.end(Buffer.from([2]));
+    const create = vi.spyOn(replaySpool, "createReplaySpoolIfOwner").mockReturnValue(null);
+    try {
+      const result = await ProxyResponseHandler.dispatch(session, decoded);
+      expect(result.headers.get("cache-control")).toBe("no-transform");
+      expect(create.mock.calls[0][1].headers.get("cache-control")).toBe("private, no-store");
+      expect(AsyncTaskManager.register).toHaveBeenCalledWith(
+        "non-stream-123",
+        expect.any(Function),
+        expect.objectContaining({ staleTimeoutMs: 60_000 })
+      );
+      await drainAsyncTasks();
+      vi.mocked(AsyncTaskManager.touch).mockClear();
+      expect(new Uint8Array(await result.arrayBuffer())).toEqual(new Uint8Array([1, 2]));
+      expect(AsyncTaskManager.touch).toHaveBeenCalledWith("non-stream-123");
+    } finally {
+      create.mockRestore();
+    }
+  });
+
+  it("拒收原始 JSON 编码时按 406 结算，不保存回放或触发供应商熔断", async () => {
+    const session = createSession(new AbortController().signal);
+    const raw = { headers: new Headers({ "accept-encoding": "gzip" }) };
+    Object.assign(session.context, { req: { raw } });
+    const decoded = Response.json({ usage: { input_tokens: 463, output_tokens: 11 } });
+    new PreservedResponse("br", new Headers({ "cache-control": "no-transform" }), 65536).bind(
+      decoded
+    );
+    const create = vi.spyOn(replaySpool, "createReplaySpoolIfOwner");
+    const abort = vi.spyOn(replaySpool, "abortReplayOwnership");
+    try {
+      const result = await ProxyResponseHandler.dispatch(session, decoded);
+      expect(result.status).toBe(406);
+      await drainAsyncTasks();
+      expect(create).not.toHaveBeenCalled();
+      expect(abort).toHaveBeenCalledWith(session, "NOT_ACCEPTABLE_ENCODING");
+      expect(updateMessageRequestDetailsDurably).toHaveBeenCalledWith(
+        123,
+        expect.objectContaining({
+          statusCode: 406,
+          errorMessage: "NOT_ACCEPTABLE_ENCODING",
+          inputTokens: 463,
+          outputTokens: 11,
+        }),
+        expect.objectContaining({ onCommitted: expect.any(Function) })
+      );
+      expect(recordFailure).not.toHaveBeenCalled();
+    } finally {
+      create.mockRestore();
+      abort.mockRestore();
+    }
+  });
+
+  it("拒收编码的流按 406 结算，保留已读用量和会话绑定", async () => {
+    const session = createSession(new AbortController().signal);
+    session.sessionId = "bound-session";
+    setDeferredStreamingFinalization(session, {
+      providerId: 1,
+      providerName: "avemujica-responses",
+      providerPriority: 1,
+      attemptNumber: 1,
+      totalProvidersAttempted: 1,
+      isFirstAttempt: true,
+      isFailoverSuccess: false,
+      endpointId: 42,
+      endpointUrl: "https://api.test.invalid/v1",
+      upstreamStatusCode: 200,
+    });
+    const response = await ProxyResponseHandler.dispatch(
+      session,
+      createCompletedThenErroredResponsesSse()
+    );
+    await response.body?.cancel("NOT_ACCEPTABLE_ENCODING");
+    await drainAsyncTasks();
+    expect(updateMessageRequestDetailsDurably).toHaveBeenCalledWith(
+      123,
+      expect.objectContaining({
+        statusCode: 406,
+        errorMessage: "NOT_ACCEPTABLE_ENCODING",
+        inputTokens: 463,
+        outputTokens: 11,
+      }),
+      expect.objectContaining({ onCommitted: expect.any(Function) })
+    );
+    expect(SessionManager.clearSessionProvider).not.toHaveBeenCalled();
+  });
+
+  it("Gemini 透传保留编码拒收原因", async () => {
+    const session = createSession(new AbortController().signal, {
+      providerType: "gemini",
+      originalFormat: "gemini",
+      endpoint: "/v1beta/models/gemini-2.0-flash:streamGenerateContent",
+      model: "gemini-2.0-flash",
+    });
+    const response = await ProxyResponseHandler.dispatch(
+      session,
+      new Response('data: {"usageMetadata":{"promptTokenCount":3}}\n\n', {
+        headers: { "content-type": "text/event-stream" },
+      })
+    );
+    await response.body?.cancel("NOT_ACCEPTABLE_ENCODING");
+    await drainAsyncTasks();
+    expect(updateMessageRequestDetailsDurably).toHaveBeenCalledWith(
+      123,
+      expect.objectContaining({ statusCode: 406, errorMessage: "NOT_ACCEPTABLE_ENCODING" }),
+      expect.anything()
+    );
+  });
 
   it("keeps a genuinely aborted upstream responses stream as 499", async () => {
     const controller = new AbortController();

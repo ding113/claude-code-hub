@@ -7,6 +7,7 @@ import type { UpdateSystemSettingsInput } from "@/types/system-config";
 
 // 近代新增列（最新在前），降级链按引入顺序逐层累计剥离。
 const RECENT_COLUMNS = [
+  "enableCompressionProbe",
   "enableDeepSeekResponsesReasoningRectifier",
   "enableMemoryAdmission",
   "legacyHedgeMaxInFlight",
@@ -33,6 +34,7 @@ const RECENT_COLUMNS = [
 
 // 全量字段集.
 const FULL_COLUMNS = [
+  "enableCompressionProbe",
   "enableDeepSeekResponsesReasoningRectifier",
   "enableMemoryAdmission",
   "replayCacheTtlMinutes",
@@ -97,6 +99,7 @@ const FULL_COLUMNS = [
 // 历史世代字段集（冻结）：passThrough 世代之前的 schema 没有以下五列，
 // 但仍包含 enableThinkingEffortConflictRectifier / allowNonConversationEndpointProviderFallback。
 const PASS_THROUGH_ERA_OMIT = [
+  "enableCompressionProbe",
   "enableDeepSeekResponsesReasoningRectifier",
   "legacyHedgeMaxInFlight",
   "billHedgeLosers",
@@ -156,6 +159,42 @@ function createResolvingSelectQuery(rows: unknown[]) {
 }
 
 describe("SystemSettings：列降级阶梯的尝试序列锁定", () => {
+  test.each([true, false])("旧库只缺其他列时压缩探测仍可读取并保存为 %s", async (next) => {
+    vi.resetModules();
+    const row = {
+      id: 1,
+      enableCompressionProbe: !next,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const select = vi.fn((selection: Record<string, unknown>) => {
+      if ("enableMemoryAdmission" in selection)
+        return createRejectingSelectQuery({ code: "42703" });
+      expect(selection).toHaveProperty("enableCompressionProbe");
+      return createResolvingSelectQuery([row]);
+    });
+    const update = vi.fn(() => ({
+      set: (updates: Record<string, unknown>) => ({
+        where: () => ({
+          returning: async (selection: Record<string, unknown>) => {
+            if ("enableMemoryAdmission" in selection) throw { code: "42703" };
+            expect(selection).toHaveProperty("enableCompressionProbe");
+            expect(updates.enableCompressionProbe).toBe(next);
+            return [{ ...row, ...updates }];
+          },
+        }),
+      }),
+    }));
+    vi.doMock("@/drizzle/db", () => ({
+      db: { select, update, execute: vi.fn(async () => [{ "?column?": 1 }]) },
+    }));
+    const { getSystemSettings, updateSystemSettings } = await import("@/repository/system-config");
+    expect((await getSystemSettings()).enableCompressionProbe).toBe(!next);
+    expect(
+      (await updateSystemSettings({ enableCompressionProbe: next })).enableCompressionProbe
+    ).toBe(next);
+  });
+
   test("getSystemSettings 全部列缺失时按既定顺序尝试全部字段集", async () => {
     vi.resetModules();
 
@@ -301,6 +340,7 @@ describe("SystemSettings：列降级阶梯的尝试序列锁定", () => {
 
     const payload: UpdateSystemSettingsInput = {
       siteTitle: "Ladder Pin",
+      enableCompressionProbe: false,
       replayCacheTtlMinutes: 45,
       codexPriorityBillingSource: "actual",
       billNonSuccessfulRequests: true,
@@ -337,6 +377,7 @@ describe("SystemSettings：列降级阶梯的尝试序列锁定", () => {
     const fullSetKeys = [
       "updatedAt",
       "siteTitle",
+      "enableCompressionProbe",
       "replayCacheTtlMinutes",
       "codexPriorityBillingSource",
       "billNonSuccessfulRequests",
@@ -372,6 +413,13 @@ describe("SystemSettings：列降级阶梯的尝试序列锁定", () => {
       omit(fullSetKeys, [...downgradedSetOmit, "codexPriorityBillingSource"]),
     ].map(sorted);
     expect(setKeySequence).toEqual(expectedSetSequence);
+
+    // 无法保存开启状态时，不应先提交其余字段再报告成功。
+    updateMock.mockClear();
+    await expect(
+      updateSystemSettings({ siteTitle: "New", enableCompressionProbe: true })
+    ).rejects.toThrow("数据库迁移");
+    expect(updateMock).toHaveBeenCalledOnce();
   });
 
   test("updateSystemSettings 在 highConcurrency 世代命中时停止降级并返回行值", async () => {

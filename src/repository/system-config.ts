@@ -164,6 +164,7 @@ function createFallbackSettings(): SystemSettings {
     verboseProviderError: false,
     passThroughUpstreamErrorMessage: true,
     enableHttp2: false,
+    enableCompressionProbe: false,
     enableOpenaiResponsesWebsocket: true,
     enableHighConcurrencyMode: false,
     interceptAnthropicWarmupRequests: false,
@@ -290,6 +291,12 @@ const RECENT_COLUMN_LADDER: ReadonlyArray<{
   // 本层更新失败（仍有列缺失）时记录的告警
   updateWarn: string;
 }> = [
+  {
+    key: "enableCompressionProbe",
+    column: systemSettings.enableCompressionProbe,
+    selectWarn: "system_settings 缺少 enableCompressionProbe，回退到上一代字段集。",
+    updateWarn: "system_settings 缺少 enableCompressionProbe，继续降级更新。",
+  },
   {
     key: "enableDeepSeekResponsesReasoningRectifier",
     column: systemSettings.enableDeepSeekResponsesReasoningRectifier,
@@ -439,6 +446,7 @@ const RECENT_COLUMN_LADDER: ReadonlyArray<{
 // 历史世代字段集（冻结）：passThrough 世代之前的 schema 没有以下列；新列也不应被重新选回。
 // 注意：世代字段集相对近代阶梯末层会重新选取更晚引入的列（与历史实现一致）。
 const PASS_THROUGH_ERA_OMIT: readonly string[] = [
+  "enableCompressionProbe",
   "enableDeepSeekResponsesReasoningRectifier",
   "legacyHedgeMaxInFlight",
   "billHedgeLosers",
@@ -547,10 +555,16 @@ function buildSelectAttempts(): SelectAttempt[] {
 const SELECT_ATTEMPTS = buildSelectAttempts();
 
 async function selectSettingsRow() {
-  for (const attempt of SELECT_ATTEMPTS) {
+  let keepProbe = false;
+  for (const [index, attempt] of SELECT_ATTEMPTS.entries()) {
+    // 单独补过探测列的旧库可能缺少其他列。仅在全量查询报列缺失时确认一次。
+    if (keepProbe && RECENT_COLUMN_LADDER[index - 1]?.key === "enableCompressionProbe") continue;
+    const selection = keepProbe
+      ? { ...attempt.selection, enableCompressionProbe: systemSettings.enableCompressionProbe }
+      : attempt.selection;
     try {
       const [row] = await db
-        .select(attempt.selection)
+        .select(selection)
         .from(systemSettings)
         .orderBy(asc(systemSettings.id))
         .limit(1);
@@ -562,6 +576,9 @@ async function selectSettingsRow() {
         throw error;
       }
       logger.warn(attempt.warnOnMissingColumn, { error });
+      if (index === 0) {
+        keepProbe = await systemSettingsColumnExists(db, "enable_compression_probe");
+      }
     }
   }
 
@@ -710,12 +727,22 @@ async function performSettingsUpdate(
 async function runLegacyUpdateFallbacks(
   executor: SystemSettingsMutationExecutor,
   settingsId: number,
-  prunedUpdates: Partial<typeof systemSettings.$inferInsert>
+  prunedUpdates: Partial<typeof systemSettings.$inferInsert>,
+  keepProbe: boolean
 ) {
   const fullSelection = buildFullSettingsSelection();
   const returningWithoutPassThrough = omitKeys(fullSelection, PASS_THROUGH_ERA_OMIT);
   const returningWithoutHighConcurrencyMode = omitKeys(fullSelection, HIGH_CONCURRENCY_ERA_OMIT);
   const returningWithoutCodexAndHighConcurrency = omitKeys(fullSelection, CODEX_ERA_RETURNING_OMIT);
+  if (keepProbe) {
+    for (const selection of [
+      returningWithoutPassThrough,
+      returningWithoutHighConcurrencyMode,
+      returningWithoutCodexAndHighConcurrency,
+    ]) {
+      selection.enableCompressionProbe = systemSettings.enableCompressionProbe;
+    }
+  }
 
   let updated;
   try {
@@ -888,6 +915,9 @@ export async function updateSystemSettings(
     // HTTP/2 配置字段（如果提供）
     if (payload.enableHttp2 !== undefined) {
       updates.enableHttp2 = payload.enableHttp2;
+    }
+    if (payload.enableCompressionProbe !== undefined) {
+      updates.enableCompressionProbe = payload.enableCompressionProbe;
     }
 
     // OpenAI Responses WebSocket 开关（如果提供）
@@ -1068,13 +1098,22 @@ export async function updateSystemSettings(
       // 命中空结果（列齐全但行不匹配）则静默继续向下尝试。
       let prunedUpdates = updates;
       let prunedReturning = buildFullSettingsSelection();
+      const keepProbe =
+        (payload.enableCompressionProbe !== undefined || current.enableCompressionProbe) &&
+        (await systemSettingsColumnExists(executor, "enable_compression_probe"));
       for (let index = 0; index < RECENT_COLUMN_LADDER.length; index++) {
         const rung = RECENT_COLUMN_LADDER[index];
+        if (rung.key === "enableCompressionProbe" && keepProbe) continue;
         prunedUpdates = omitKeys(prunedUpdates, [rung.key]);
         prunedReturning = omitKeys(prunedReturning, [rung.key]);
 
         if (updated) {
           continue;
+        }
+
+        // 旧库可以按默认关闭运行，但不能把未保存的开启操作报告为成功。
+        if (rung.key === "enableCompressionProbe" && payload.enableCompressionProbe) {
+          throw error;
         }
 
         // 如果降级将剥离显式关闭的 DeepSeek Responses 整流器开关，
@@ -1104,7 +1143,12 @@ export async function updateSystemSettings(
           logger.warn(rung.updateWarn, { error: rungError });
 
           if (index === RECENT_COLUMN_LADDER.length - 1) {
-            updated = await runLegacyUpdateFallbacks(executor, current.id, prunedUpdates);
+            updated = await runLegacyUpdateFallbacks(
+              executor,
+              current.id,
+              prunedUpdates,
+              keepProbe
+            );
           }
         }
       }

@@ -5,6 +5,7 @@ go 1.27.5
 require (
 	github.com/CCH-HQ/llm-routing-core v0.4.0
 	github.com/andybalholm/brotli v1.3.0
+	github.com/ebitengine/purego v0.11.3
 	github.com/klauspost/compress v1.20.5
 	golang.org/x/net v0.64.0
 )

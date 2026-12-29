@@ -166,6 +166,7 @@ export const SystemSettingsSchema = z
       .boolean()
       .describe("Whether sanitized upstream error messages are passed through."),
     enableHttp2: z.boolean().describe("Whether upstream HTTP/2 connections are enabled."),
+    enableCompressionProbe: z.boolean().describe("Whether to probe upstream compression support."),
     enableOpenaiResponsesWebsocket: z
       .boolean()
       .describe("Whether OpenAI Responses websocket upstream mode is enabled."),

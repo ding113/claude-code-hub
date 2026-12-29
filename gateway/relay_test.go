@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -116,6 +117,7 @@ func TestStreamHandoff(t *testing.T) {
 		"direct", "gate", "spill", "no space", "eof", "detached", "detach first", "upstream error",
 		"rejected", "policy canceled", "slow policy", "abort reading", "slow client",
 		"provider idle", "detached idle", "transport timeout", "slow first byte",
+		"gzip", "zstd", "br", "to br", "preserve gzip", "preserve zstd", "preserve br",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			storage := &ingress.Storage{Limits: ingress.Limits{Directory: t.TempDir(), Spill: 8192, Prebuffer: 8192}}
@@ -126,6 +128,25 @@ func TestStreamHandoff(t *testing.T) {
 				storage.Prebuffer, storage.Spill = 1, 1
 			}
 			g := &gateway{upstream: newTransportPool(), storage: storage}
+			upCoding, downCoding := "", ""
+			preserved := strings.TrimPrefix(mode, "preserve ")
+			if preserved == mode {
+				preserved = ""
+			}
+			var original, delivered bytes.Buffer
+			switch mode {
+			case "gzip":
+				upCoding, downCoding = "gzip", "zstd"
+			case "zstd":
+				upCoding, downCoding = "zstd", "gzip"
+			case "br":
+				upCoding, downCoding = "br", "zstd"
+			case "to br":
+				upCoding, downCoding = "zstd", "br"
+			case "preserve gzip", "preserve zstd", "preserve br":
+				upCoding, downCoding = preserved, preserved
+				storage.Prebuffer = 1
+			}
 			var idleMS int
 			switch mode {
 			case "slow client", "provider idle", "slow first byte":
@@ -150,11 +171,37 @@ func TestStreamHandoff(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(io.Discard, r.Body)
 				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set(upstreamCodingHeader, "fake")
+				var dst io.Writer = w
+				var encoder streamEncoder
+				if upCoding != "" {
+					var err error
+					if preserved != "" {
+						w.Header().Set("Cache-Control", "private, No-Transform")
+						dst = io.MultiWriter(&original, w)
+					}
+					encoder, err = newEncoder(dst, upCoding, 2)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					defer encoder.Close()
+					dst = encoder
+					w.Header().Set("Content-Encoding", upCoding)
+					w.Header().Set("ETag", "old")
+					w.Header().Set("Content-Digest", "encoded")
+					w.Header().Set(streamCodingHeader, "fake")
+				}
 				if mode == "slow first byte" {
 					w.(http.Flusher).Flush()
 					time.Sleep(2 * time.Duration(idleMS) * time.Millisecond)
 				}
-				_, _ = io.WriteString(w, first)
+				_, _ = io.WriteString(dst, first)
+				if encoder != nil {
+					if err := encoder.Flush(); err != nil {
+						t.Error(err)
+					}
+				}
 				w.(http.Flusher).Flush()
 				if mode == "eof" {
 					return
@@ -169,13 +216,14 @@ func TestStreamHandoff(t *testing.T) {
 				if mode == "upstream error" {
 					panic(http.ErrAbortHandler)
 				}
-				_, _ = io.WriteString(w, last)
+				_, _ = io.WriteString(dst, last)
 			}))
 			defer upstream.Close()
 			controller := httptest.NewServer(http.HandlerFunc(g.forward))
 			defer controller.Close()
 			r := wireRequest(t, attempt{
 				URL: upstream.URL, Method: "POST", Body: &bodyReference{ID: entry.id},
+				Headers: map[string]string{"Accept-Encoding": "zstd, br, gzip"},
 				Stream: &streamOptions{
 					Owner: entry.id, IdleTimeoutMS: idleMS, Format: "claude",
 					Fixer: &stream.Config{FixEncoding: true, MaxFixSize: 1024},
@@ -189,6 +237,12 @@ func TestStreamHandoff(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer obs.Body.Close()
+			if obs.Header.Get(upstreamCodingHeader) != upCoding {
+				t.Fatal(obs.Header)
+			}
+			if obs.Header.Get("Content-Encoding") != "" || obs.Header.Get("ETag") != "" || obs.Header.Get("Content-Digest") != "" || obs.Header.Get(streamCodingHeader) != preserved {
+				t.Fatal(obs.Header)
+			}
 			id := obs.Header.Get(streamHeader)
 			if id == "" {
 				t.Fatal("no stream")
@@ -244,6 +298,9 @@ func TestStreamHandoff(t *testing.T) {
 				h.Set(streamHeader, id)
 				h.Set("Content-Length", "1")
 				h.Set("Content-Encoding", "gzip")
+				if downCoding != "" {
+					h.Set(streamCodingHeader, downCoding+";level=2")
+				}
 				return &http.Response{Request: control, Header: h, ContentLength: 1, Body: io.NopCloser(strings.NewReader("1"))}
 			}
 			if g.attach(response("wrong")) == nil {
@@ -270,7 +327,10 @@ func TestStreamHandoff(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer res.Body.Close()
-			if g.attach(response(entry.id)) == nil || res.Header.Get(streamHeader) != "" || res.Header.Get("Content-Length") != "" || res.Header.Get("Content-Encoding") != "" || res.ContentLength != -1 || g.bodies.acquire(entry.id) != nil {
+			if preserved != "" && (res.Header.Get("ETag") != "old" || res.Header.Get("Content-Digest") != "encoded") {
+				t.Fatal(res.Header)
+			}
+			if g.attach(response(entry.id)) == nil || res.Header.Get(streamHeader) != "" || res.Header.Get(streamCodingHeader) != "" || res.Header.Get("Content-Length") != "" || res.Header.Get("Content-Encoding") != downCoding || res.ContentLength != -1 || g.bodies.acquire(entry.id) != nil {
 				t.Fatal("handoff did not consume references")
 			}
 			read(404)
@@ -289,6 +349,21 @@ func TestStreamHandoff(t *testing.T) {
 				}
 				return
 			}
+			var prefix []byte
+			var public io.Reader = res.Body
+			if downCoding != "" {
+				// 上游仍在等待 sendTail，客户端应已能解出修复后的第一条事件。
+				decoded, err := decodeStream(io.TeeReader(res.Body, &delivered), downCoding)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer decoded.Close()
+				public = decoded
+				prefix = make([]byte, len(strings.TrimPrefix(first, "\xef\xbb\xbf")))
+				if _, err := io.ReadFull(public, prefix); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if mode != "provider idle" && mode != "detached idle" && mode != "transport timeout" {
 				close(sendTail)
 			}
@@ -305,7 +380,6 @@ func TestStreamHandoff(t *testing.T) {
 				data, err := io.ReadAll(obs.Body)
 				metered <- observation{data, err}
 			}()
-			var prefix []byte
 			if mode == "slow client" {
 				// Consume the prefix, then block the next ordinary public write
 				// for longer than the provider deadline before resuming.
@@ -315,7 +389,7 @@ func TestStreamHandoff(t *testing.T) {
 				}
 				time.Sleep(2 * time.Duration(idleMS) * time.Millisecond)
 			}
-			client, clientErr := io.ReadAll(res.Body)
+			client, clientErr := io.ReadAll(public)
 			client = append(prefix, client...)
 			result := <-metered
 			observed, obsErr := result.data, result.err
@@ -335,7 +409,16 @@ func TestStreamHandoff(t *testing.T) {
 			default:
 				want += last
 			}
-			if mode != "detached" && (string(client) != want || clientErr != nil) {
+			if preserved != "" {
+				upstream.Close()
+				if !bytes.Equal(original.Bytes(), delivered.Bytes()) || string(client) != first+last || clientErr != nil {
+					t.Fatalf("禁止转换的 SSE 未保留原始字节：%v", clientErr)
+				}
+				if obsErr != nil || string(observed) != first+last || obs.Trailer.Get(auditTrailer) != "" {
+					t.Fatalf("禁止转换的 SSE 回放数据被改写：%v", obsErr)
+				}
+				return
+			} else if mode != "detached" && (string(client) != want || clientErr != nil) {
 				t.Fatalf("client got %d bytes, want %d, error %v", len(client), len(want), clientErr)
 			}
 			if obsErr != nil || string(observed) != want || !json.Valid([]byte(obs.Trailer.Get(auditTrailer))) {

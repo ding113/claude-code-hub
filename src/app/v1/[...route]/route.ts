@@ -7,6 +7,7 @@ import {
   handleCodexModels,
   handleOpenAICompatibleModels,
 } from "@/app/v1/_lib/models/available-models";
+import { withResponseCompression } from "@/app/v1/_lib/proxy/response-compression";
 import { handleProxyRequest } from "@/app/v1/_lib/proxy-handler";
 import { withDataDbScope } from "@/drizzle/db";
 import { logger } from "@/lib/logger";
@@ -59,7 +60,7 @@ app.all("*", handleProxyRequest);
 
 export { app as v1App };
 
-const routeHandler = withDataDbScope(handle(app));
+const routeHandler = withDataDbScope(withResponseCompression(handle(app)));
 
 export {
   routeHandler as GET,

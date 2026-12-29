@@ -954,6 +954,7 @@ export const systemSettings = pgTable('system_settings', {
 
   // 启用 HTTP/2 连接供应商（默认关闭，启用后自动回退到 HTTP/1.1 失败时）
   enableHttp2: boolean('enable_http2').notNull().default(false),
+  enableCompressionProbe: boolean('enable_compression_probe').notNull().default(false),
 
   // 启用 OpenAI Responses WebSocket 支持（默认开启，仅对 Codex 类型供应商生效）
   // 开启后：当客户端以 WebSocket 建连至 /v1/responses 时，CCH 会尝试与上游建立 WS 连接；

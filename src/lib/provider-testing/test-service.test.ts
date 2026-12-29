@@ -1,8 +1,12 @@
+import { zstdDecompressSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-const { fetchMock } = vi.hoisted(() => ({
+const { fetchMock, getCachedSystemSettings } = vi.hoisted(() => ({
   fetchMock: vi.fn<typeof fetch>(),
+  getCachedSystemSettings: vi.fn(async () => ({ enableCompressionProbe: false })),
 }));
+
+vi.mock("@/lib/config", () => ({ getCachedSystemSettings }));
 
 vi.mock("@/lib/proxy-agent", () => ({
   createProxyAgentForProvider: vi.fn(() => null),
@@ -22,25 +26,23 @@ function createMockResponse(
 ): Response {
   const ok = options?.ok ?? true;
 
-  return {
-    ok,
+  return new Response(responseBody, {
     status: options?.status ?? (ok ? 200 : 400),
     statusText: options?.statusText ?? (ok ? "OK" : "Bad Request"),
     headers: new Headers({
       "content-type": options?.contentType ?? "application/json",
     }),
-    text: async () => responseBody,
-  } as Response;
+  });
 }
 
 function mockJsonResponse(body: unknown): string {
   const responseBody = JSON.stringify(body);
-  fetchMock.mockResolvedValue(createMockResponse(responseBody));
+  fetchMock.mockImplementation(async () => createMockResponse(responseBody));
   return responseBody;
 }
 
 function mockSseResponse(responseBody: string): void {
-  fetchMock.mockResolvedValue(
+  fetchMock.mockImplementation(async () =>
     createMockResponse(responseBody, {
       contentType: "text/event-stream",
     })
@@ -90,6 +92,7 @@ describe("executeProviderTest", () => {
     });
 
     expect(result.success).toBe(true);
+    expect(new Headers(fetchMock.mock.calls[0]?.[1]?.headers).has("content-encoding")).toBe(false);
     expect(result.model).toBe("gpt-4.1-mini");
     expect(result.content).toBe("pong");
   });
@@ -388,6 +391,7 @@ describe("executeProviderTest", () => {
   });
 
   test("openai-compatible 在首个模板返回 400 时，应自动回退到下一个模板", async () => {
+    getCachedSystemSettings.mockResolvedValueOnce({ enableCompressionProbe: true });
     const errorBody = JSON.stringify({
       error: {
         message: "bad request",
@@ -426,10 +430,66 @@ describe("executeProviderTest", () => {
     expect(result.success).toBe(true);
     expect(result.content).toBe("pong");
 
-    const secondBody = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body)) as {
+    const init = fetchMock.mock.calls[1]?.[1];
+    expect(new Headers(init?.headers).get("content-encoding")).toBe("zstd");
+    const wire = new Uint8Array(await new Response(init?.body).arrayBuffer());
+    const secondBody = JSON.parse(zstdDecompressSync(wire).toString()) as {
       stream?: boolean;
     };
     expect(secondBody.stream).toBe(true);
+  });
+
+  test.each([false, true])(
+    "连接测试拒绝跟随重定向，包括压缩回退到明文（探测 %s）",
+    async (probe) => {
+      getCachedSystemSettings.mockResolvedValueOnce({ enableCompressionProbe: probe });
+      if (probe) {
+        fetchMock.mockResolvedValueOnce(
+          new Response(null, {
+            status: 415,
+            headers: { "accept-encoding": "identity" },
+          })
+        );
+      }
+      const cancel = vi.fn();
+      fetchMock.mockResolvedValueOnce(
+        new Response(new ReadableStream({ cancel }), {
+          status: 307,
+          headers: { location: "https://other.example.com" },
+        })
+      );
+      const result = await executeProviderTest({
+        providerUrl: "https://api.example.com",
+        apiKey: "test-key",
+        providerType: "gemini",
+        preset: "gm_flash_basic",
+        model: "gemini-2.5-flash",
+      });
+      expect(result).toMatchObject({ success: false, httpStatusCode: 307 });
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(fetchMock).toHaveBeenCalledTimes(probe ? 2 : 1);
+      for (const [, init] of fetchMock.mock.calls) expect(init?.redirect).toBe("manual");
+      const last = new Headers(fetchMock.mock.calls.at(-1)?.[1]?.headers);
+      expect(last.has("content-encoding")).toBe(false);
+      expect(last.get("x-goog-api-key")).toBe("test-key");
+    }
+  );
+
+  test("连接测试忽略重定向目标，仍可使用同站点的下一个预设", async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(null, { status: 308, headers: { location: "https://other.example.com" } })
+    );
+    mockJsonResponse({ type: "message", content: [{ type: "text", text: "pong" }] });
+    const result = await executeProviderTest({
+      providerUrl: "https://api.example.com",
+      apiKey: "test-key",
+      providerType: "claude",
+    });
+    expect(result).toMatchObject({ success: true, httpStatusCode: 200 });
+    expect(fetchMock.mock.calls.map(([url, init]) => [url, init?.redirect])).toEqual([
+      ["https://api.example.com/v1/messages", "manual"],
+      ["https://api.example.com/v1/messages?beta=true", "manual"],
+    ]);
   });
 
   test("codex bare /openai base retries versionless responses path after invalid url", async () => {

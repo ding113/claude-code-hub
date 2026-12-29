@@ -212,6 +212,10 @@ export class ProxySession {
   // Actual serialized request body sent to upstream (after all preprocessing).
   forwardedRequestBody: string | null = null;
 
+  // 只有最终选中且完成响应校验的尝试可以更新编码缓存。
+  confirmUploadEncoding?: () => void;
+  confirmStreamEncoding?: () => void;
+
   // Cancellation may settle before any attempt reports a failure. Both pointers
   // belong to the parent request, including when a shadow dispatches or fails.
   lastDispatchedCodexAudit?: ProviderParameterOverrideSpecialSetting | null;

@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-  isHttp2Enabled: vi.fn(async () => false),
   getCachedSystemSettings: vi.fn(async () => ({
+    enableHttp2: false,
+    enableCompressionProbe: true,
     enableClaudeMetadataUserIdInjection: false,
     enableBillingHeaderRectifier: false,
   })),
@@ -23,7 +24,6 @@ vi.mock("@/lib/config", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/config")>();
   return {
     ...actual,
-    isHttp2Enabled: mocks.isHttp2Enabled,
     getCachedSystemSettings: mocks.getCachedSystemSettings,
   };
 });
@@ -258,41 +258,57 @@ describe("ProxyForwarder raw passthrough regression", () => {
     expect(readBodyText(capturedInit?.body)).toBe(originalBody);
   });
 
-  it("非 raw 请求重新序列化后移除失真的 content-encoding 与 content-length", async () => {
-    const originalBody = '{\n  "model": "gpt-5.5",\n  "input": [1, 2, 3]\n}\n';
-    const session = createRawPassthroughSession(originalBody, {
-      "content-encoding": "snappy",
-    });
-    const endpointPolicy = resolveEndpointPolicy("/v1/responses");
-    Object.assign(session, {
-      requestUrl: new URL("https://proxy.example.com/v1/responses"),
-      endpointPolicy,
-      getEndpointPolicy: vi.fn(() => endpointPolicy),
-    });
-    const provider = createProvider();
-
-    let capturedBody: BodyInit | undefined;
-    let capturedHeaders: Headers | null = null;
-    const fetchWithoutAutoDecode = vi.spyOn(ProxyForwarder as any, "fetchWithoutAutoDecode");
-    fetchWithoutAutoDecode.mockImplementationOnce(async (_url: string, init: RequestInit) => {
-      capturedBody = init.body ?? undefined;
-      capturedHeaders = new Headers(init.headers);
-      return new Response("{}", {
-        status: 200,
-        headers: { "content-type": "application/json", "content-length": "2" },
+  it.each([false, true])(
+    "上游压缩探测为 %s，上传和流式协商同步切换，清除旧编码和长度",
+    async (enabled) => {
+      mocks.getCachedSystemSettings.mockResolvedValue({
+        enableHttp2: false,
+        enableCompressionProbe: enabled,
+        enableClaudeMetadataUserIdInjection: false,
+        enableBillingHeaderRectifier: false,
       });
-    });
+      const originalBody = '{\n  "model": "gpt-5.5",\n  "stream": true,\n  "input": [1, 2, 3]\n}\n';
+      const session = createRawPassthroughSession(originalBody, {
+        "content-encoding": "snappy",
+        "accept-encoding": "zstd, gzip",
+      });
+      const endpointPolicy = resolveEndpointPolicy("/v1/responses");
+      Object.assign(session, {
+        requestUrl: new URL("https://proxy.example.com/v1/responses"),
+        endpointPolicy,
+        getEndpointPolicy: vi.fn(() => endpointPolicy),
+      });
+      const provider = createProvider();
 
-    const { doForward } = ProxyForwarder as unknown as {
-      doForward: (session: ProxySession, provider: Provider, baseUrl: string) => Promise<Response>;
-    };
+      let capturedBody: BodyInit | undefined;
+      let capturedHeaders: Headers | null = null;
+      const fetchWithoutAutoDecode = vi.spyOn(ProxyForwarder as any, "fetchWithoutAutoDecode");
+      fetchWithoutAutoDecode.mockImplementationOnce(async (_url: string, init: RequestInit) => {
+        capturedBody = init.body ?? undefined;
+        capturedHeaders = new Headers(init.headers);
+        return new Response("{}", {
+          status: 200,
+          headers: { "content-type": "application/json", "content-length": "2" },
+        });
+      });
 
-    await doForward(session, provider, provider.url);
+      const { doForward } = ProxyForwarder as unknown as {
+        doForward: (
+          session: ProxySession,
+          provider: Provider,
+          baseUrl: string
+        ) => Promise<Response>;
+      };
 
-    expect(readBodyText(capturedBody)).toBe(JSON.stringify(JSON.parse(originalBody)));
-    expect(capturedHeaders?.get("content-encoding")).toBeNull();
-    expect(capturedHeaders?.get("content-length")).toBeNull();
-  });
+      await doForward(session, provider, provider.url);
+
+      expect(readBodyText(capturedBody)).toBe(JSON.stringify(JSON.parse(originalBody)));
+      expect(capturedHeaders?.get("content-encoding")).toBe(enabled ? "zstd" : null);
+      expect(capturedHeaders?.get("accept-encoding")).toBe("zstd, gzip;q=0.8");
+      expect(Boolean(fetchWithoutAutoDecode.mock.calls[0]?.[1].streamEncoding)).toBe(enabled);
+      expect(capturedHeaders?.get("content-length")).toBeNull();
+    }
+  );
 
   it("raw passthrough 保留无法解码的 content-encoding 与原始请求体字节", async () => {
     const originalBody = '{\n  "model": "gpt-5.5",\n  "input": [1, 2, 3]\n}\n';

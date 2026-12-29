@@ -41,6 +41,7 @@ const baseSettings = {
   verboseProviderError: false,
   passThroughUpstreamErrorMessage: true,
   enableHttp2: true,
+  enableCompressionProbe: false,
   enableHighConcurrencyMode: false,
   enableMemoryAdmission: false,
   interceptAnthropicWarmupRequests: false,
@@ -124,13 +125,30 @@ function memoryAdmissionSwitch(): HTMLElement {
   return element;
 }
 
-describe("SystemSettingsForm 内存准入开关", () => {
+describe("SystemSettingsForm 上游压缩探测与内存准入开关", () => {
   beforeEach(() => {
     document.body.innerHTML = "";
     vi.clearAllMocks();
   });
 
-  test("默认关闭，未切换时保存为 false", async () => {
+  test("上游压缩探测默认关闭，可单独开启并同步保存结果", async () => {
+    systemConfigActionMocks.saveSystemSettings.mockResolvedValueOnce({
+      ok: true,
+      data: { ...baseSettings, enableCompressionProbe: true },
+    });
+    const { unmount } = render(<SystemSettingsForm initialSettings={baseSettings} />);
+    const toggle = document.getElementById("enable-compression-probe")!;
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    act(() => toggle.click());
+    await submitForm();
+    expect(systemConfigActionMocks.saveSystemSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ enableCompressionProbe: true, enableHttp2: true })
+    );
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    unmount();
+  });
+
+  test("内存准入默认关闭，未切换时保存为 false", async () => {
     const { unmount } = render(
       <SystemSettingsForm initialSettings={baseSettings} replayDefaultEnabled={true} />
     );

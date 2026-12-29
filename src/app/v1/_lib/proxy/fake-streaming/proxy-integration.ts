@@ -2,6 +2,7 @@ import { logger } from "@/lib/logger";
 import type { SystemSettings } from "@/types/system-config";
 import type { ClientFormat } from "../format-mapper";
 import { ProxyForwarder } from "../forwarder";
+import { takeOriginal } from "../preserved-response";
 import type { ProxySession } from "../session";
 import { isFakeStreamingEligible } from "./eligibility";
 import type { ProtocolFamily } from "./response-validator";
@@ -143,8 +144,10 @@ function buildAttemptPerformer(session: ProxySession): AttemptPerformer {
     }
     const response = await ProxyForwarder.send(session);
     try {
+      takeOriginal(response)?.discardWire();
       const body = await response.text();
       return {
+        confirmUploadEncoding: session.confirmUploadEncoding,
         status: response.status,
         body,
         providerId: session.provider?.id != null ? String(session.provider.id) : "unknown",

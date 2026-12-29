@@ -1,12 +1,6 @@
 import { Readable } from "node:stream";
 import { getHeapStatistics } from "node:v8";
-import {
-  createBrotliDecompress,
-  createGunzip,
-  createInflate,
-  createInflateRaw,
-  createZstdDecompress,
-} from "node:zlib";
+import { createBrotliDecompress, createGunzip, createInflate, createInflateRaw } from "node:zlib";
 import { ProxyError } from "@/app/v1/_lib/proxy/errors";
 import {
   MAX_COMPRESSED_REQUEST_BYTES,
@@ -16,6 +10,7 @@ import {
 } from "@/app/v1/_lib/proxy/request-body-codec";
 import { getMemoryGovernor, LocalCapacityError, type MemoryLease } from "@/lib/memory/governor";
 import { attachRequestMemory } from "@/lib/memory/request-lifetime";
+import { zstdDecoder } from "@/lib/zstd-stream";
 import { AllocationEstimate } from "./allocation-estimate";
 import { ByteStore, STORE_SCRATCH_BYTES } from "./byte-store";
 
@@ -178,7 +173,7 @@ export async function loadRequestBody(
         const options = { chunkSize: 64 * 1024 };
         const decoder =
           encodings[0] === "zstd"
-            ? createZstdDecompress(options)
+            ? zstdDecoder(options)
             : encodings[0] === "br"
               ? createBrotliDecompress(options)
               : encodings[0] === "deflate"

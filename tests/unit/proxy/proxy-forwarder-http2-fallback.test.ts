@@ -1,5 +1,6 @@
-import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
+import { buffer } from "node:stream/consumers";
+import { zstdDecompressSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveEndpointPolicy } from "@/app/v1/_lib/proxy/endpoint-policy";
 import { ProxyForwarder } from "@/app/v1/_lib/proxy/forwarder";
@@ -12,13 +13,15 @@ import { resetGlobalAgentPool } from "@/lib/proxy-agent";
 import type { Provider } from "@/types/provider";
 
 const mocks = vi.hoisted(() => ({
-  isHttp2Enabled: vi.fn(async () => true),
   request: vi.fn(),
 }));
 
 vi.mock("@/lib/config", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/config")>();
-  return { ...actual, isHttp2Enabled: mocks.isHttp2Enabled };
+  return {
+    ...actual,
+    getCachedSystemSettings: async () => ({ enableHttp2: true, enableCompressionProbe: true }),
+  };
 });
 
 vi.mock("@/lib/logger", () => ({
@@ -168,16 +171,14 @@ function releaseAgent(session: ProxySession): void {
   (session as ProxySession & { releaseAgent?: () => void }).releaseAgent?.();
 }
 
-function bodyDigest(body: unknown): string {
-  return createHash("sha256")
-    .update(String(body ?? ""))
-    .digest("hex");
+async function uploadText(init: RequestInit) {
+  expect(new Headers(init.headers).get("content-encoding")).toBe("zstd");
+  return zstdDecompressSync(await buffer(init.body as unknown as Readable)).toString();
 }
 
 describe("ProxyForwarder HTTP/2 fallback", () => {
   beforeEach(() => {
     clearHttp2TransportQuarantine();
-    mocks.isHttp2Enabled.mockResolvedValue(true);
     mocks.request.mockReset();
   });
 
@@ -209,7 +210,8 @@ describe("ProxyForwarder HTTP/2 fallback", () => {
     };
     expect(firstInit.dispatcher).toBeDefined();
     expect(fallbackInit.dispatcher).toBeUndefined();
-    expect(bodyDigest(fallbackInit.body)).toBe(bodyDigest(firstInit.body));
+    const original = await uploadText(firstInit);
+    expect(await uploadText(fallbackInit)).toBe(original);
     expect(
       isHttp2TransportQuarantined({ targetUrl: provider.url, proxyUrl: provider.proxyUrl })
     ).toBe(true);
@@ -228,7 +230,7 @@ describe("ProxyForwarder HTTP/2 fallback", () => {
       dispatcher?: unknown;
     };
     expect(quarantinedInit.dispatcher).toBeUndefined();
-    expect(quarantinedInit.body).toBe(firstInit.body);
+    expect(await uploadText(quarantinedInit)).toBe(original);
     releaseAgent(secondSession);
   });
 
@@ -310,7 +312,7 @@ describe("ProxyForwarder HTTP/2 fallback", () => {
     expect(firstInit.dispatcher).toBeDefined();
     expect(fallbackInit.dispatcher).toBeUndefined();
     expect(retryInit.dispatcher).toBeUndefined();
-    expect(bodyDigest(retryInit.body)).toBe(bodyDigest(firstInit.body));
+    expect(await uploadText(retryInit)).toBe(await uploadText(firstInit));
     expect(session.getProviderChain().some((item) => item.reason === "http2_fallback")).toBe(true);
     releaseAgent(session);
   });

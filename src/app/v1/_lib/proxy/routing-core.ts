@@ -3,6 +3,19 @@ import { LocalCapacityError } from "@/lib/memory/governor";
 import type { ResponseFixerConfig } from "@/types/system-config";
 import type { FingerprintChain } from "./affinity/fingerprint";
 import { bindClientAbortListener } from "./client-abort-listener";
+import {
+  type ContentCoding,
+  ENCODING_REJECTED,
+  encodingPreferences,
+  gatewayEncoding,
+  hasNoTransform,
+  isContentCoding,
+  notAcceptableEncoding,
+  prepareClientEncoding,
+  STREAM_CODING_HEADER,
+  UPSTREAM_CODING_HEADER,
+  varyOnAcceptEncoding,
+} from "./response-compression";
 import type { ProxyRequestPayload } from "./session";
 
 export const ROUTING_BODY_HEADER = "x-cch-routing-body";
@@ -143,7 +156,8 @@ export async function forwardWithCore(
     format: string;
     fixer: ResponseFixerConfig | null;
     idleTimeoutMs: number;
-  }
+  },
+  uploadEncoding?: ContentCoding | null
 ) {
   const wire = init.body;
   const data =
@@ -163,7 +177,16 @@ export async function forwardWithCore(
     : undefined;
   const response = await callRoutingCore(
     "/forward",
-    { url, method: init.method, headers, http2, body: reference, raw, stream },
+    {
+      url,
+      method: init.method,
+      headers,
+      http2,
+      body: reference,
+      raw,
+      stream,
+      uploadEncoding: uploadEncoding && gatewayEncoding(uploadEncoding),
+    },
     init.signal,
     reference ? null : data
   );
@@ -261,7 +284,13 @@ export function isCoreStream(response: Response): boolean {
 }
 
 export function isControlHeader(name: string): boolean {
-  return name === STREAM_HEADER || name === AUDIT_TRAILER || name === "trailer";
+  return (
+    name === STREAM_HEADER ||
+    name === STREAM_CODING_HEADER ||
+    name === UPSTREAM_CODING_HEADER ||
+    name === AUDIT_TRAILER ||
+    name === "trailer"
+  );
 }
 
 // The one-byte marker flushes response headers through Next immediately.
@@ -271,7 +300,8 @@ export function isControlHeader(name: string): boolean {
 export async function handoffStream(
   response: Response,
   observe: (source: IncomingMessage) => Promise<Response>,
-  audit: (value: string) => void
+  audit: (value: string) => void,
+  request?: Request
 ): Promise<Response> {
   const relay = streams.get(response);
   if (!relay) throw new Error("Stream not owned by gateway");
@@ -283,17 +313,35 @@ export async function handoffStream(
   });
   try {
     const observed = await observe(observations);
-    const reader = observed.body!.getReader();
-    // An abort after gate acceptance can prevent Next's headers from ever
-    // reaching Go. Claim the parked stream for the meter in that case.
-    // The first observation proves it was already claimed by one path.
-    const unbind = bindClientAbortListener(client, () => {
+    const headers = new Headers(observed.headers);
+    headers.delete("content-length");
+    // 计费分支读取明文。禁止转换的已编码 SSE 只能按原编码直发。
+    const original = observations.headers[STREAM_CODING_HEADER];
+    const accept = request?.headers.get("accept-encoding") ?? null;
+    const preferences = encodingPreferences(accept);
+    const preserved = isContentCoding(original);
+    const coding = preserved
+      ? accept === null || preferences[original] > 0
+        ? original
+        : null
+      : request && prepareClientEncoding(request, observed, headers, preferences.coding);
+    // 首包检查可能已经读取用量。客户端退出或拒收编码时，沿用有时限的后台计量。
+    const detach = () => {
       if (observations.destroyed || observations.readableDidRead) return;
       void callRoutingCore("/detach", { id }).then(
         (reply) => reply.resume(),
         () => observations.destroy()
       );
-    });
+    };
+    if (!coding && (preserved || !preferences.identity)) {
+      detach();
+      void observed.body?.cancel(ENCODING_REJECTED).catch(() => {});
+      return notAcceptableEncoding();
+    }
+    if (preserved) varyOnAcceptEncoding(headers);
+    if (coding) headers.set(STREAM_CODING_HEADER, preserved ? coding : gatewayEncoding(coding));
+    const reader = observed.body!.getReader();
+    const unbind = bindClientAbortListener(client, detach);
     observations.once("close", unbind);
     const control = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -309,15 +357,7 @@ export async function handoffStream(
         return reader.cancel(reason);
       },
     });
-    const headers = new Headers(observed.headers);
-    headers.delete("content-length");
-    // Go swaps in the plain upstream bytes, so Next must not encode the marker.
-    const cacheControl = headers.get("cache-control");
-    const hasNoTransform =
-      cacheControl
-        ?.split(",")
-        .some((directive) => directive.trim().toLowerCase() === "no-transform") ?? false;
-    if (!hasNoTransform) {
+    if (!hasNoTransform(headers)) {
       headers.append("cache-control", "no-transform");
     }
     headers.set(STREAM_HEADER, id);

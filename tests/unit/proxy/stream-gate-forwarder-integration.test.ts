@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { resolveEndpointPolicy } from "@/app/v1/_lib/proxy/endpoint-policy";
 import { ProxyError } from "@/app/v1/_lib/proxy/errors";
+import { PreservedResponse } from "@/app/v1/_lib/proxy/preserved-response";
 import { getStreamGatePrebufferBudget } from "@/app/v1/_lib/proxy/stream-gate/prebuffer-budget";
 import { LocalCapacityError } from "@/lib/memory/governor";
 import { MemoryGovernor } from "../../../server-lib/memory-governor";
@@ -858,10 +859,16 @@ describe("F1 stream content gate x ProxyForwarder paths", () => {
       mocks.pickRandomProviderWithExclusion.mockResolvedValueOnce(provider2);
 
       const doForward = spyOnDoForward();
-      doForward.mockImplementationOnce(async () => createSseResponse([MESSAGE_STOP_FRAME]));
+      const rejected = createSseResponse([MESSAGE_STOP_FRAME]);
+      const original = new PreservedResponse("gzip", new Headers(), 65536);
+      original.bind(rejected);
+      original.tap.end(Buffer.from([1]));
+      const discard = vi.spyOn(original, "discardWire");
+      doForward.mockResolvedValueOnce(rejected);
       doForward.mockImplementationOnce(async () => createSseResponse(WINNER_FRAMES));
 
       const response = await ProxyForwarder.send(session);
+      expect(discard).toHaveBeenCalledOnce();
       const text = await response.text();
 
       expect(doForward).toHaveBeenCalledTimes(2);

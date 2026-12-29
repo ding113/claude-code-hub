@@ -53,6 +53,7 @@ const settings: SystemSettings = {
   verboseProviderError: false,
   passThroughUpstreamErrorMessage: true,
   enableHttp2: false,
+  enableCompressionProbe: false,
   enableOpenaiResponsesWebsocket: true,
   enableHighConcurrencyMode: false,
   interceptAnthropicWarmupRequests: false,
@@ -96,7 +97,13 @@ describe("v1 system config endpoints", () => {
     getSystemSettingsRepoMock.mockResolvedValue(settings);
     saveSystemSettingsMock.mockResolvedValue({
       ok: true,
-      data: { ...settings, siteTitle: "CCH Ops", timezone: "UTC", replayCacheTtlMinutes: 45 },
+      data: {
+        ...settings,
+        siteTitle: "CCH Ops",
+        timezone: "UTC",
+        replayCacheTtlMinutes: 45,
+        enableCompressionProbe: true,
+      },
     });
     getServerTimeZoneMock.mockResolvedValue({ ok: true, data: { timeZone: "Asia/Shanghai" } });
   });
@@ -110,6 +117,7 @@ describe("v1 system config endpoints", () => {
     expect(got.response.status).toBe(200);
     expect(got.json).toMatchObject({
       siteTitle: "CC Hub",
+      enableCompressionProbe: false,
       updatedAt: "2026-04-28T00:00:00.000Z",
     });
 
@@ -117,15 +125,22 @@ describe("v1 system config endpoints", () => {
       method: "PUT",
       pathname: "/api/v1/system/settings",
       headers: { Authorization: "Bearer admin-token" },
-      body: { siteTitle: "CCH Ops", timezone: "UTC", replayCacheTtlMinutes: 45 },
+      body: {
+        siteTitle: "CCH Ops",
+        timezone: "UTC",
+        replayCacheTtlMinutes: 45,
+        enableCompressionProbe: true,
+      },
     });
     expect(updated.response.status).toBe(200);
     expect(updated.json).toMatchObject({
+      enableCompressionProbe: true,
       siteTitle: "CCH Ops",
       timezone: "UTC",
       replayCacheTtlMinutes: 45,
     });
     expect(saveSystemSettingsMock).toHaveBeenCalledWith({
+      enableCompressionProbe: true,
       siteTitle: "CCH Ops",
       timezone: "UTC",
       replayCacheTtlMinutes: 45,

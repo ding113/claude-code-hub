@@ -466,6 +466,64 @@ describe("ProxyReplayGuard：completed 全量重放", () => {
     }
   });
 
+  it("明文 JSON 回放保留 no-transform 和原始校验信息", async () => {
+    const identity = expectedIdentity();
+    storeControl.getMeta.mockResolvedValueOnce(
+      makeMeta(identity, {
+        status: "completed",
+        statusCode: 200,
+        delivery: "buffered",
+        headers: {
+          "content-type": "application/json",
+          "cache-control": "no-transform, private",
+          etag: '"original"',
+        },
+      })
+    );
+    storeControl.readChunks.mockResolvedValueOnce(['{"ok":true}']);
+    const response = await ProxyReplayGuard.ensure(makeSession());
+    expect(response?.headers.get("cache-control")).toBe("no-transform, private");
+    expect(response?.headers.get("etag")).toBe('"original"');
+    expect(await response?.json()).toEqual({ ok: true });
+  });
+
+  it.each(["redis", "pg"])(
+    "%s 明文回放禁止转换时，拒绝只接受 br 的重试并按 406 审计",
+    async (store) => {
+      const identity = expectedIdentity();
+      const headers = { "content-type": "application/json", "cache-control": "no-transform" };
+      const payload = '{"ok":true}';
+      if (store === "redis") {
+        storeControl.getMeta.mockResolvedValueOnce(
+          makeMeta(identity, { status: "completed", delivery: "buffered", headers })
+        );
+        storeControl.readChunks.mockResolvedValueOnce([payload]);
+      } else {
+        storeControl.findCompleted.mockResolvedValueOnce({
+          verifier: identity.verifier,
+          sourceMessageRequestId: 202,
+          statusCode: 200,
+          headersJson: headers,
+          payload,
+        });
+      }
+      const session = makeSession({ headers: { "accept-encoding": "br, identity;q=0" } });
+      const raw = new Request("https://hub.test/v1/messages", { method: "POST" });
+      raw.headers.set("accept-encoding", "br, identity;q=0");
+      Object.assign(session, { context: { req: { raw } } });
+      const response = await ProxyReplayGuard.ensure(session);
+      expect(response?.status).toBe(406);
+      expect(dbControl.rows[0]).toMatchObject({
+        statusCode: 406,
+        errorMessage: "NOT_ACCEPTABLE_ENCODING",
+        costUsd: "0",
+        isReplay: true,
+      });
+      expect(materializeReplayAuditFromSourceMock).not.toHaveBeenCalled();
+      expect(storeControl.prepareOwned).not.toHaveBeenCalled();
+    }
+  );
+
   it("completed JSON 恢复语义 headers 和原始 body，不注入 SSE headers", async () => {
     const identity = expectedIdentity();
     storeControl.getMeta.mockResolvedValueOnce(

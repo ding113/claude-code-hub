@@ -440,15 +440,17 @@ describe("saveSystemSettings", () => {
     });
   });
 
-  it("should pass enableMemoryAdmission through validation and save, then invalidate the cache", async () => {
+  it("校验并保存内存准入和压缩探测设置后使缓存失效", async () => {
     const result = await saveSystemSettings({
       enableMemoryAdmission: true,
+      enableCompressionProbe: true,
     });
 
     expect(result.ok).toBe(true);
     expect(updateSystemSettingsMock).toHaveBeenCalledWith(
       expect.objectContaining({
         enableMemoryAdmission: true,
+        enableCompressionProbe: true,
       })
     );
     expect(invalidateSystemSettingsCacheMock).toHaveBeenCalledTimes(1);

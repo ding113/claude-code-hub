@@ -1,9 +1,19 @@
 import type { ParsedSSEEvent } from "@/types/message";
 
+// 仅对开启 SSE 格式修复的计量副本识别非标准 data 字段，保留原始传输和回放字节。
+export function readSSEDataField(line: string, repair = false): string | null {
+  if (line.startsWith("data:")) return line.slice(5);
+  if (!repair) return null;
+  // 对齐 SseFixer 的两类修复：大小写变体，或小写 data 后多出空白。
+  if (/^data:/i.test(line)) return line.slice(5);
+  const field = /^data[ \t]+:/.exec(line);
+  return field ? line.slice(field[0].length) : null;
+}
+
 /**
  * 解析 SSE 流数据为结构化事件数组
  */
-export function parseSSEData(sseText: string): ParsedSSEEvent[] {
+export function parseSSEData(sseText: string, repairDataFields = false): ParsedSSEEvent[] {
   const events: ParsedSSEEvent[] = [];
 
   let eventName = "";
@@ -31,7 +41,9 @@ export function parseSSEData(sseText: string): ParsedSSEEvent[] {
     dataLines = [];
   };
 
-  const lines = sseText.split("\n");
+  // 禁止转换的压缩流未经修复器，SSE 本身允许 CR、LF、CRLF 和开头的 BOM。
+  const text = sseText.charCodeAt(0) === 0xfeff ? sseText.slice(1) : sseText;
+  const lines = text.includes("\r") ? text.split(/\r\n?|\n/) : text.split("\n");
 
   for (const rawLine of lines) {
     const line = rawLine.trimEnd();
@@ -50,8 +62,8 @@ export function parseSSEData(sseText: string): ParsedSSEEvent[] {
       continue;
     }
 
-    if (line.startsWith("data:")) {
-      let value = line.substring(5);
+    let value = readSSEDataField(line, repairDataFields);
+    if (value !== null) {
       if (value.startsWith(" ")) {
         value = value.slice(1);
       }
@@ -69,11 +81,11 @@ export function parseSSEData(sseText: string): ParsedSSEEvent[] {
  *
  * 只认行首的 `event:` / `data:`（或前置注释行 `:`），避免 JSON 里包含 "data:" 误判。
  */
-export function isSSEText(text: string): boolean {
+export function isSSEText(text: string, repairDataFields = false): boolean {
   let start = 0;
 
   for (let i = 0; i <= text.length; i += 1) {
-    if (i !== text.length && text.charCodeAt(i) !== 10) continue; // '\n'
+    if (i !== text.length && text.charCodeAt(i) !== 10 && text.charCodeAt(i) !== 13) continue;
 
     const line = text.slice(start, i).trim();
     start = i + 1;
@@ -81,7 +93,7 @@ export function isSSEText(text: string): boolean {
     if (!line) continue;
     if (line.startsWith(":")) continue;
 
-    return line.startsWith("event:") || line.startsWith("data:");
+    return line.startsWith("event:") || readSSEDataField(line, repairDataFields) !== null;
   }
 
   return false;

@@ -1,3 +1,4 @@
+import { readSSEDataField } from "@/lib/utils/sse";
 import type { ClientFormat } from "./format-mapper";
 import {
   classifyStructuredFrame,
@@ -49,6 +50,7 @@ export interface ClientAbortMeteringObserver {
 }
 
 export interface ClientAbortMeteringOptions {
+  repairDataFields?: boolean;
   /** 连接仍存续时允许协议观察器验证的最大单帧；断线后始终收紧到 64 KiB。 */
   attachedMaxFrameBytes?: number;
 }
@@ -344,7 +346,8 @@ class BoundedEventFramer {
 
   constructor(
     private maxFrameCharacters: number,
-    private readonly onFrame: (frame: ParsedFrame) => void
+    private readonly onFrame: (frame: ParsedFrame) => void,
+    private readonly repairDataFields = false
   ) {}
 
   get maxRetainedCharacters(): number {
@@ -477,8 +480,9 @@ class BoundedEventFramer {
       this.enforceFrameLimit();
       return;
     }
-    if (line.startsWith("data:")) {
-      const data = line.slice(5).replace(/^\s/, "");
+    const field = readSSEDataField(line, this.repairDataFields);
+    if (field !== null) {
+      const data = field.replace(/^\s/, "");
       this.dataLines.push(data);
       // Empty or tiny data lines otherwise bypass a pure character budget via
       // array-slot/object overhead. Charge a conservative per-line allowance.
@@ -736,7 +740,11 @@ export function createClientAbortMeteringObserver(
     (options.attachedMaxFrameBytes ?? 0) > CLIENT_ABORT_METER_MAX_FRAME_BYTES
       ? (options.attachedMaxFrameBytes as number)
       : CLIENT_ABORT_METER_MAX_FRAME_BYTES;
-  const framer = new BoundedEventFramer(attachedMaxFrameBytes, recordFrame);
+  const framer = new BoundedEventFramer(
+    attachedMaxFrameBytes,
+    recordFrame,
+    options.repairDataFields
+  );
 
   return {
     // 分帧器保留 JS 字符串；按 UTF-16 最坏 2 bytes/character 计入进程预算。

@@ -1,7 +1,5 @@
 import { STATUS_CODES } from "node:http";
 import type { Readable } from "node:stream";
-import { pipeline as streamPipeline } from "node:stream";
-import { createGunzip, constants as zlibConstants } from "node:zlib";
 import type { Dispatcher } from "undici";
 import { request as undiciRequest } from "undici";
 import { DiscoveryPrebuffer } from "@/app/v1/_lib/proxy/discovery-prebuffer";
@@ -19,7 +17,7 @@ import {
   injectClaudeMetadataUserIdWithContext,
 } from "@/lib/claude-code/metadata-user-id";
 import { applyCodexProviderOverridesWithAudit } from "@/lib/codex/provider-overrides";
-import { getCachedSystemSettings, isHttp2Enabled } from "@/lib/config";
+import { getCachedSystemSettings } from "@/lib/config";
 import { getEnvConfig } from "@/lib/config/env.schema";
 import { PROVIDER_DEFAULTS, PROVIDER_LIMITS } from "@/lib/constants/provider.constants";
 import { mergeResolvedCustomHeaders } from "@/lib/custom-headers";
@@ -139,7 +137,6 @@ import {
 } from "./gemini-function-id-rectifier";
 import { LocalAdmissionClock } from "./local-admission-clock";
 import { ModelRedirector } from "./model-redirector";
-import { nodeStreamToWebStreamSafe } from "./node-stream-to-web";
 import { ensureOpenAIChatStreamUsageOption } from "./openai-chat-usage-options";
 import {
   cloneOpenAIImageRequestMetadata,
@@ -148,8 +145,25 @@ import {
   syncOpenAIImageMultipartFromLogicalBody,
   validateOpenAIImageRequest,
 } from "./openai-image-compat";
+import {
+  bindDecodedResponse,
+  bindResponseEncoding,
+  getResponseEncoding,
+  PreservedResponse,
+  takeOriginal,
+  transferResponseEncoding,
+} from "./preserved-response";
 import { ProxyProviderResolver } from "./provider-selector";
 import { abortReplayOwnership, releaseReplayOwnership } from "./replay/replay-spool";
+import {
+  type ContentCoding,
+  canEncodeUpload,
+  hasNoTransform,
+  needsOriginalStream,
+  STREAM_CODING_HEADER,
+  UPSTREAM_CODING_HEADER,
+  upstreamAcceptEncoding,
+} from "./response-compression";
 import { isJsonResponseContentType, isMalformedJsonResponseBody } from "./response-content-type";
 import { getStreamFixerConfig } from "./response-fixer";
 import {
@@ -158,6 +172,7 @@ import {
   isCodexResponsesStreamRequest,
   shouldForceCodexResponsesStreamHandling,
 } from "./response-handler";
+import { readResponseTextUpTo } from "./response-text";
 import {
   expandBody,
   forwardWithCore,
@@ -208,6 +223,15 @@ import {
   type ThinkingSignatureRectifierResult,
   type ThinkingSignatureRectifierTrigger,
 } from "./thinking-signature-rectifier";
+import {
+  encodedUpload,
+  observeStreamEncoding,
+  planStreamEncoding,
+  planUpload,
+  sendWithUploadFallback,
+  type UploadPlan,
+  upstreamBody,
+} from "./upstream-compression";
 
 /** Default User-Agent for Codex CLI requests when none is provided */
 export const DEFAULT_CODEX_USER_AGENT =
@@ -289,7 +313,7 @@ const OUTBOUND_TRANSPORT_HEADER_BLACKLIST = [
 // could rewrite the upstream Host (sending credentials to an attacker-chosen target) or inject
 // hop-by-hop headers that break request framing.
 const PROVIDER_CUSTOM_HEADER_RESERVED_NAMES: ReadonlySet<string> = new Set(
-  ["host", ...OUTBOUND_TRANSPORT_HEADER_BLACKLIST].map((n) => n.toLowerCase())
+  ["host", "content-encoding", ...OUTBOUND_TRANSPORT_HEADER_BLACKLIST].map((n) => n.toLowerCase())
 );
 
 // 把 provider 上配置的自定义请求头（静态值或 {{header.*}} / {{session.*}} 模板）合并到 overrides 中。
@@ -766,85 +790,6 @@ type ProxySessionWithDetailSnapshotRuntime = ProxySession & {
 // - 该检查仅用于“空响应/假 200”启发式判定，不用于业务逻辑解析；
 // - 超过上限时，仍认为“非空”，但会跳过 JSON 内容结构检查（避免截断导致误判）。
 const NON_STREAM_BODY_INSPECTION_MAX_BYTES = 32 * 1024; // 32 KiB
-
-/**
- * 读取响应体文本，但最多读取 `maxBytes` 字节（用于非流式 2xx 的“空响应/假 200”嗅探）。
- *
- * 注意：
- * - 该函数只用于启发式检测，不用于业务逻辑解析；
- * - 超过上限时会 fire-and-forget `cancel()` reader，避免继续占用资源；
- * - cancel() 不使用 await，因为对 tee 分支的 cancel 在推模式大流下可能长时间阻塞；
- * - 调用方应使用 `response.clone()`，避免消费掉原始响应体，影响后续透传/解析。
- */
-async function readResponseTextUpTo(
-  response: Response,
-  maxBytes: number,
-  onChunk?: (value: Uint8Array) => void
-): Promise<{ text: string; truncated: boolean }> {
-  const reader = response.body?.getReader();
-  if (!reader) {
-    return { text: "", truncated: false };
-  }
-
-  const decoder = new TextDecoder();
-  const chunks: string[] = [];
-  let bytesRead = 0;
-  let truncated = false;
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value || value.byteLength === 0) continue;
-      onChunk?.(value);
-
-      const remaining = maxBytes - bytesRead;
-      // 注意：remaining<=0 发生在“已经读到下一块 chunk”之后。
-      // 对启发式嗅探而言，直接标记 truncated 并退出即可（等价于丢弃超出上限的后续字节），
-      // 避免对超出部分做无谓的解码开销。
-      if (remaining <= 0) {
-        truncated = true;
-        break;
-      }
-
-      if (value.byteLength > remaining) {
-        chunks.push(decoder.decode(value.subarray(0, remaining), { stream: true }));
-        bytesRead += remaining;
-        truncated = true;
-        break;
-      }
-
-      chunks.push(decoder.decode(value, { stream: true }));
-      bytesRead += value.byteLength;
-    }
-
-    const flushed = decoder.decode();
-    if (flushed) chunks.push(flushed);
-  } finally {
-    if (truncated) {
-      // Fire-and-forget: do NOT await reader.cancel() here.
-      // On tee'd ReadableStreams backed by push-mode Node streams (e.g. large chunked
-      // responses via nodeStreamToWebStreamSafe), await cancel() can block indefinitely
-      // because the tee controller waits for internal queue drainage while the other
-      // branch has not started consuming yet. This deadlocks the main request path.
-      reader.cancel().catch((cancelErr) => {
-        logger.debug("readResponseTextUpTo: failed to cancel reader", {
-          error: cancelErr,
-        });
-      });
-    }
-
-    try {
-      reader.releaseLock();
-    } catch (releaseErr) {
-      logger.debug("readResponseTextUpTo: failed to release reader lock", {
-        error: releaseErr,
-      });
-    }
-  }
-
-  return { text: chunks.join(""), truncated };
-}
 
 function resolveCacheTtlPreference(
   keyPref: CacheTtlOption,
@@ -1803,6 +1748,8 @@ function applyClaudeMetadataUserIdInjectionWithAudit(
 interface UndiciFetchOptions extends RequestInit {
   dispatcher?: Dispatcher;
   routingHttp2?: boolean;
+  uploadPlan?: UploadPlan;
+  streamEncoding?: ReturnType<typeof planStreamEncoding>;
   preserveUnderscores?: boolean;
 }
 
@@ -1811,6 +1758,10 @@ export class ProxyForwarder {
     let audit: ProxySession["lastFailedCodexAudit"];
     try {
       const response = await ProxyForwarder.sendInternal(session);
+      // 落选的主请求可能在后台继续计费，不能让晚到的响应头覆盖胜者。
+      const encoding = getResponseEncoding(response);
+      session.confirmUploadEncoding = encoding?.confirmUploadEncoding;
+      session.confirmStreamEncoding = encoding?.confirmStreamEncoding;
       // A parallel winner has already been synchronized onto the parent.
       audit = session.codexAttempt?.audit;
       return response;
@@ -2167,8 +2118,9 @@ export class ProxyForwarder {
           endpointUrl: sanitizeUrl(activeEndpoint.baseUrl),
         };
 
+        let response: Response | undefined;
         try {
-          let response = await ProxyForwarder.doForward(
+          response = await ProxyForwarder.doForward(
             session,
             currentProvider,
             activeEndpoint.baseUrl,
@@ -2364,6 +2316,7 @@ export class ProxyForwarder {
                       headers: response.headers,
                     }
                   );
+                  transferResponseEncoding(response, streamingResponse);
                 }
               }
             }
@@ -2459,7 +2412,7 @@ export class ProxyForwarder {
                 response,
                 validationLimit
               );
-              response = validation.response;
+              response = transferResponseEncoding(response, validation.response);
               inspectedText = validation.text;
               replayJsonValidationExceededLimit = validation.exceededLimit;
               if (validation.exceededLimit) releaseReplayOwnership(session);
@@ -2701,6 +2654,8 @@ export class ProxyForwarder {
 
           return response; // ⭐ 成功：立即返回，结束所有循环
         } catch (error) {
+          // 门控或 JSON 校验可能在正常 EOF 后拒绝响应，此时取消读取已无法触发 tap 的错误回调。
+          if (response) takeOriginal(response)?.discardWire();
           lastError = error as Error;
           if (attemptDispatched) session.lastFailedCodexAudit = session.codexAttempt?.audit ?? null;
 
@@ -3494,7 +3449,9 @@ export class ProxyForwarder {
         (lease as StreamGatePrebufferLease | null)?.release();
         lease = null;
       }
-      return lease ? prepareGateResponse(response, lease) : response;
+      return lease
+        ? transferResponseEncoding(response, prepareGateResponse(response, lease))
+        : response;
     } catch (error) {
       (lease as StreamGatePrebufferLease | null)?.release();
       throw error;
@@ -4131,6 +4088,31 @@ export class ProxyForwarder {
       });
     }
 
+    const { enableHttp2: http2EnabledBySetting, enableCompressionProbe } =
+      await getCachedSystemSettings();
+    const uploadPlan =
+      session.method === "POST" &&
+      requestBody !== undefined &&
+      !ProxyForwarder.getEndpointPolicy(session).bypassForwarderPreprocessing &&
+      !hasNoTransform(session.headers) &&
+      canEncodeUpload(processedHeaders) &&
+      isJsonResponseContentType(processedHeaders.get("content-type"))
+        ? planUpload(provider.id, proxyUrl, provider.customHeaders, enableCompressionProbe)
+        : undefined;
+    if (uploadPlan) {
+      processedHeaders.delete("content-length");
+      if (uploadPlan.coding) processedHeaders.set("content-encoding", uploadPlan.coding);
+    }
+    const streamEncoding =
+      enableCompressionProbe && isStreaming
+        ? planStreamEncoding(
+            provider.id,
+            proxyUrl,
+            processedHeaders,
+            session.headers.get("accept-encoding")
+          )
+        : undefined;
+
     if (session.shouldPersistSessionDebugArtifacts()) {
       const detailSnapshotSession = session as ProxySessionWithDetailSnapshotRuntime;
       detailSnapshotSession.detailSnapshotRequestAfter = {
@@ -4291,13 +4273,14 @@ export class ProxyForwarder {
     const init: UndiciFetchOptions = {
       method: session.method,
       preserveUnderscores: isGemini,
+      uploadPlan,
+      streamEncoding,
       headers: processedHeaders,
       signal: transportController.signal, // 使用组合信号
       ...(requestBody ? { body: requestBody } : {}),
     };
 
     // ⭐ 获取 HTTP/2 全局开关设置
-    const http2EnabledBySetting = await isHttp2Enabled();
     let enableHttp2 = http2EnabledBySetting;
     let http2Attempted = false;
 
@@ -4312,7 +4295,7 @@ export class ProxyForwarder {
     // ⭐ 始终使用容错流处理以减少 "TypeError: terminated" 错误
     // 背景：undici fetch 的自动解压在流被提前终止时会抛出 "TypeError: terminated"
     // 这个问题不仅影响 Gemini，也影响 Codex 和其他所有供应商
-    // 使用 fetchWithoutAutoDecode 绕过 undici 的自动解压，手动处理 gzip
+    // 使用 fetchWithoutAutoDecode 统一处理 zstd、br 和 gzip。
     // 并通过 nodeStreamToWebStreamSafe 实现容错流转换（捕获错误并优雅关闭）
     const useErrorTolerantFetch = true;
 
@@ -4458,9 +4441,7 @@ export class ProxyForwarder {
         );
       }
 
-      // ⭐ 所有供应商使用 undici.request 绕过 fetch 的自动解压
-      // 原因：undici fetch 无法关闭自动解压，上游可能无视 accept-encoding: identity 返回 gzip
-      // 当 gzip 流被提前终止时（如连接关闭），undici Gunzip 会抛出 "TypeError: terminated"
+      // 使用原始响应流，确保解析、筛选和计费看到的是解压后的数据。
       response = responsesWsResponse
         ? responsesWsResponse
         : useErrorTolerantFetch
@@ -5005,6 +4986,12 @@ export class ProxyForwarder {
       cleanupCombinedSignal();
     };
 
+    if (uploadPlan?.confirmEncoding || streamEncoding?.confirmEncoding) {
+      bindResponseEncoding(response, {
+        confirmUploadEncoding: uploadPlan?.confirmEncoding,
+        confirmStreamEncoding: streamEncoding?.confirmEncoding,
+      });
+    }
     return response;
   }
 
@@ -6375,17 +6362,20 @@ export class ProxyForwarder {
         hedgeBindingAuthorityPromise,
       });
 
-      const response = new Response(
-        ProxyForwarder.buildBufferedPrefixStream(
-          prefixChunks,
-          attempt.reader,
-          attempt.gatePrebufferLease
-        ),
-        {
-          status: attempt.response.status,
-          statusText: attempt.response.statusText,
-          headers: attempt.response.headers,
-        }
+      const response = transferResponseEncoding(
+        attempt.response,
+        new Response(
+          ProxyForwarder.buildBufferedPrefixStream(
+            prefixChunks,
+            attempt.reader,
+            attempt.gatePrebufferLease
+          ),
+          {
+            status: attempt.response.status,
+            statusText: attempt.response.statusText,
+            headers: attempt.response.headers,
+          }
+        )
       );
       // 前缀流已取得这些 chunks 的所有权；赢家不再需要输家计量引用。
       attempt.billingPrefixChunks = null;
@@ -7418,13 +7408,16 @@ export class ProxyForwarder {
       leaseTransferred = true;
       const prefix = attempt.chunks.takeOwned();
       resolveResult?.({
-        response: new Response(
-          ProxyForwarder.buildBufferedPrefixStream(prefix.chunks, attempt.reader, prefix.lease),
-          {
-            status: attempt.response.status,
-            statusText: attempt.response.statusText,
-            headers: attempt.response.headers,
-          }
+        response: transferResponseEncoding(
+          attempt.response,
+          new Response(
+            ProxyForwarder.buildBufferedPrefixStream(prefix.chunks, attempt.reader, prefix.lease),
+            {
+              status: attempt.response.status,
+              statusText: attempt.response.statusText,
+              headers: attempt.response.headers,
+            }
+          )
         ),
       });
     };
@@ -9568,7 +9561,7 @@ export class ProxyForwarder {
     const overrides: Record<string, string> = {
       host: HeaderProcessor.extractHost(upstreamBaseUrl),
       "content-type": "application/json", // 确保 Content-Type
-      "accept-encoding": "identity", // 禁用压缩：避免 undici ZlibError（代理应透传原始数据）
+      "accept-encoding": upstreamAcceptEncoding(session.method, session.headers),
     };
 
     // 自定义请求头：在默认覆盖之后、鉴权头之前合并；剥离任何受保护的鉴权名（防御历史脏数据）
@@ -9661,7 +9654,7 @@ export class ProxyForwarder {
     const overrides: Record<string, string> = {
       host: HeaderProcessor.extractHost(baseUrl),
       "content-type": "application/json",
-      "accept-encoding": "identity",
+      "accept-encoding": upstreamAcceptEncoding(session.method, session.headers),
       "user-agent": session.headers.get("user-agent") ?? session.userAgent ?? "claude-code-hub",
     };
 
@@ -9733,7 +9726,7 @@ export class ProxyForwarder {
    * 当上游服务器忽略 accept-encoding: identity 仍返回 gzip 时，如果 gzip 流被提前终止
    * （如连接关闭），undici 的 Gunzip 会抛出 "TypeError: terminated" 错误。
    *
-   * 解决方案：使用 undici.request 获取未自动解压的原始流，手动用容错方式处理 gzip。
+   * 解决方案：使用原始响应流，按 Content-Encoding 解压 zstd、br 或 gzip。
    */
   private static async fetchWithoutAutoDecode(
     url: string,
@@ -9744,6 +9737,31 @@ export class ProxyForwarder {
     deferDetailSnapshotPersistence: boolean = false,
     onUpstreamDispatch?: () => void
   ): Promise<Response> {
+    onUpstreamDispatch?.();
+    const send = (coding: ContentCoding | null) =>
+      ProxyForwarder.sendWithoutAutoDecode(
+        url,
+        init,
+        providerId,
+        providerName,
+        coding,
+        session,
+        deferDetailSnapshotPersistence
+      );
+    return init.uploadPlan
+      ? sendWithUploadFallback(init.uploadPlan, send, init.signal)
+      : send(null);
+  }
+
+  private static async sendWithoutAutoDecode(
+    url: string,
+    init: UndiciFetchOptions,
+    providerId: number,
+    providerName: string,
+    coding: ContentCoding | null,
+    session: ProxySession | undefined,
+    deferDetailSnapshotPersistence: boolean
+  ): Promise<Response> {
     const { FETCH_HEADERS_TIMEOUT: headersTimeout, FETCH_BODY_TIMEOUT: bodyTimeout } =
       getEnvConfig();
 
@@ -9752,7 +9770,7 @@ export class ProxyForwarder {
       providerName,
       url: new URL(url).origin, // 只记录域名，隐藏路径和参数
       method: init.method,
-      reason: "Using manual gzip handling to avoid terminated error",
+      reason: "Decode upstream content before proxy processing",
     });
 
     // 将 Headers 对象转换为 Record<string, string>
@@ -9780,7 +9798,6 @@ export class ProxyForwarder {
       return undefined;
     };
 
-    onUpstreamDispatch?.();
     const viaCore = routingSocket() && !init.dispatcher;
     const owner =
       viaCore &&
@@ -9807,28 +9824,43 @@ export class ProxyForwarder {
               : await getStreamFixerConfig(),
           }
         : undefined;
-    const direct = viaCore
-      ? await forwardWithCore(
+    if (init.uploadPlan) {
+      if (coding) headersObj["content-encoding"] = coding;
+      else delete headersObj["content-encoding"];
+      if (session) {
+        const snapshot = (session as ProxySessionWithDetailSnapshotRuntime)
+          .detailSnapshotRequestAfter;
+        if (snapshot && snapshot.headers.get("content-encoding") !== coding) {
+          snapshot.headers = new Headers(headersObj);
+          if (!deferDetailSnapshotPersistence) void persistRequestAfterSnapshot(session, snapshot);
+        }
+      }
+    }
+    const dispatch = () => {
+      if (viaCore) {
+        return forwardWithCore(
           url,
           init,
           headersObj,
           init.routingHttp2 === true,
           session?.request.coreBody,
           session?.getEndpointPolicy().bypassForwarderPreprocessing,
-          stream
-        )
-      : null;
-    const undiciRes =
-      direct ??
-      (await undiciRequest(url, {
+          stream,
+          coding
+        );
+      }
+      const body = toUndiciBody(init.body);
+      return undiciRequest(url, {
         method: init.method as string,
         headers: headersObj,
-        body: toUndiciBody(init.body),
+        body: coding && body != null ? encodedUpload(body, coding) : body,
         signal: init.signal,
         dispatcher: init.dispatcher,
         bodyTimeout,
         headersTimeout,
-      }));
+      });
+    };
+    const undiciRes = await dispatch();
 
     // ⭐ 立即为 undici body 添加错误处理，防止 uncaughtException
     // 必须在任何其他操作之前设置，否则 ECONNRESET 等错误会导致 uncaughtException
@@ -9836,7 +9868,6 @@ export class ProxyForwarder {
     rawBody.once("error", (err) => {
       const code = (err as NodeJS.ErrnoException).code;
       // 客户端/上游断连是高频路径事件，降级为 debug 以减少噪音
-      // 集合需与下方 streamPipeline 回调中的 isExpectedDisconnect 保持一致
       const isExpectedDisconnect =
         code === "ECONNRESET" ||
         code === "UND_ERR_SOCKET" ||
@@ -9874,6 +9905,20 @@ export class ProxyForwarder {
       }
     }
 
+    if (init.streamEncoding) {
+      // Go 直发流的计量副本没有 Content-Encoding，原始编码只在控制通道可见。
+      const original =
+        viaCore && stream
+          ? (undiciRes.headers[UPSTREAM_CODING_HEADER] ?? undiciRes.headers[STREAM_CODING_HEADER])
+          : undefined;
+      observeStreamEncoding(
+        init.streamEncoding,
+        undiciRes.statusCode,
+        responseHeaders,
+        typeof original === "string" ? original : undefined
+      );
+    }
+
     if (session?.shouldPersistSessionDebugArtifacts()) {
       const detailSnapshotSession = session as ProxySessionWithDetailSnapshotRuntime;
       detailSnapshotSession.detailSnapshotResponseBefore = {
@@ -9908,12 +9953,11 @@ export class ProxyForwarder {
       }
     }
 
-    // 检测响应是否为 gzip 压缩
-    if (direct && stream) {
+    if (viaCore && stream) {
       const parked = gateResponse(
-        direct.body,
+        rawBody as import("node:http").IncomingMessage,
         {
-          status: direct.statusCode,
+          status: undiciRes.statusCode,
           headers: responseHeaders,
         },
         init.signal,
@@ -9922,90 +9966,70 @@ export class ProxyForwarder {
       if (parked) return parked;
     }
 
-    const encoding = responseHeaders.get("content-encoding")?.toLowerCase() || "";
-    let bodyStream: ReadableStream<Uint8Array>;
-
-    if (encoding.includes("gzip")) {
-      logger.debug("ProxyForwarder: Response is gzip encoded, decompressing manually", {
-        providerId,
-        providerName,
-        contentEncoding: encoding,
-      });
-
-      // 创建容错 Gunzip 解压器
-      const gunzip = createGunzip({
-        flush: zlibConstants.Z_SYNC_FLUSH,
-        finishFlush: zlibConstants.Z_SYNC_FLUSH,
-      });
-
-      // 捕获 Gunzip 错误：使用 destroy(err) 而非 end()，避免与下游 cancel() 调用
-      // destroy(reason) 之间出现状态竞争，导致 native zlib 段错误（issue #1147）
-      gunzip.on("error", (err) => {
-        logger.warn("ProxyForwarder: Gunzip decompression error", {
+    const bodyless = init.method === "HEAD" || [204, 205, 304].includes(undiciRes.statusCode);
+    if (bodyless) rawBody.resume();
+    // 串行、同协议的 SSE 和 JSON 可以原样直发。格式转换、并发候选和 WebSocket 有各自的输出协议。
+    let original: PreservedResponse | undefined;
+    const capture =
+      undiciRes.statusCode >= 200 &&
+      undiciRes.statusCode < 300 &&
+      undiciRes.statusCode !== 206 &&
+      !responseHeaders.has("content-range") &&
+      !bodyless &&
+      needsOriginalStream(responseHeaders) &&
+      !deferDetailSnapshotPersistence &&
+      session?.provider &&
+      !isWebsocketClientRequest(session.headers) &&
+      mapProviderTypeToFamily(session.provider.providerType) ===
+        mapClientFormatToProtocolFamily(session.originalFormat)
+        ? (coding: ContentCoding) => {
+            let limit = resolveStreamGateCaps().prebufferByteCap;
+            const json = isJsonResponseContentType(responseHeaders.get("content-type"));
+            if (json) {
+              // JSON 回放可在交付前读取整个正文。额外容纳解码器预读和每 KiB 一个块的记账开销。
+              const inspected =
+                session.replayState?.role === "owner"
+                  ? getEnvConfig().REPLAY_MAX_PAYLOAD_BYTES
+                  : NON_STREAM_BODY_INSPECTION_MAX_BYTES;
+              limit = Math.max(limit, inspected + 256 * 1024 + Math.ceil(inspected / 1024) * 64);
+            }
+            // 非流式响应在读完计量副本前仍有总超时，客户端停读时暂停这段计时。
+            original = new PreservedResponse(
+              coding,
+              new Headers(responseHeaders),
+              limit,
+              json ? (session as ProxySessionWithAttemptRuntime) : undefined
+            );
+            return original.tap;
+          }
+        : undefined;
+    const encoded = responseHeaders.has("content-encoding");
+    const bodyStream = bodyless
+      ? null
+      : upstreamBody(
+          rawBody,
+          responseHeaders,
           providerId,
           providerName,
-          error: err.message,
-          note: "Stream destroyed; partial data may already have been forwarded",
-        });
-        if (!gunzip.destroyed) {
-          try {
-            gunzip.destroy(err);
-          } catch {
-            // ignore
-          }
-        }
-      });
+          capture,
+          undiciRes.statusCode === 200 && !!session && isCodexResponsesStreamRequest(session)
+        );
 
-      // 使用 stream.pipeline() 替代 .pipe()，确保任一端出错时双向 destroy
-      // 原子完成，消除 .pipe() 在错误路径上残留的清理竞争窗口
-      streamPipeline(rawBody, gunzip, (err) => {
-        if (err) {
-          const code = (err as NodeJS.ErrnoException).code;
-          const isExpectedDisconnect =
-            code === "ECONNRESET" ||
-            code === "UND_ERR_SOCKET" ||
-            code === "UND_ERR_ABORTED" ||
-            code === "ABORT_ERR" ||
-            code === "ERR_STREAM_PREMATURE_CLOSE";
-          const log = isExpectedDisconnect ? logger.debug : logger.warn;
-          log("ProxyForwarder: rawBody->gunzip pipeline ended with error", {
-            providerId,
-            providerName,
-            error: err.message,
-            errorCode: code,
-          });
-        }
-      });
-
-      // 将 Gunzip 流转换为 Web 流（容错版本）
-      bodyStream = nodeStreamToWebStreamSafe(gunzip, providerId, providerName);
-
-      // 移除 content-encoding 和 content-length（避免下游再解压或使用错误长度）
-      responseHeaders.delete("content-encoding");
-      responseHeaders.delete("content-length");
-    } else {
-      // 非 gzip：直接转换 Node 流为 Web 流
-      logger.debug("ProxyForwarder: Response is not gzip encoded, passing through", {
-        providerId,
-        providerName,
-        contentEncoding: encoding || "(none)",
-      });
-      // 注意：使用前面已添加错误处理器的 rawBody
-      bodyStream = nodeStreamToWebStreamSafe(rawBody, providerId, providerName);
-    }
-
-    logger.debug("ProxyForwarder: undici.request completed, returning wrapped response", {
-      providerId,
-      providerName,
-      statusCode: undiciRes.statusCode,
-      hasGzip: encoding.includes("gzip"),
-    });
-
-    return new Response(bodyStream, {
+    const response = new Response(bodyStream, {
       status: undiciRes.statusCode,
       // 未知/非标准状态码不应兜底为 OK（避免误导客户端日志与调试）
       statusText: STATUS_CODES[undiciRes.statusCode] ?? "",
       headers: responseHeaders,
     });
+    if (
+      original ||
+      (encoded &&
+        !responseHeaders.has("content-encoding") &&
+        hasNoTransform(responseHeaders) &&
+        isJsonResponseContentType(responseHeaders.get("content-type")))
+    ) {
+      bindDecodedResponse(response, original);
+    }
+    return response;
   }
 }
