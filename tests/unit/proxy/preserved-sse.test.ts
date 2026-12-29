@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   PreservedResponse,
   takeOriginal,
-  transferOriginal,
+  transferResponseEncoding,
   watchStreamIdle,
 } from "@/app/v1/_lib/proxy/preserved-response";
 import {
@@ -46,7 +46,7 @@ describe("Node 禁止转换的压缩 SSE", () => {
     expect(new TextDecoder().decode(prefix)).toBe("data: first\n\n");
     gate.releaseLock();
     const afterGate = response.body!.pipeThrough(new TransformStream<Uint8Array, Uint8Array>());
-    const wrapped = transferOriginal(response, new Response(afterGate, response));
+    const wrapped = transferResponseEncoding(response, new Response(afterGate, response));
     expect(takeOriginal(response)).toBeUndefined();
     const observed: string[] = [];
     const route = withResponseCompression((request) => {

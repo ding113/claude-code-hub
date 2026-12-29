@@ -1,7 +1,10 @@
 import { Context } from "hono";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { GeminiAdapter } from "@/app/v1/_lib/gemini/adapter";
-import { bindDecodedResponse, transferOriginal } from "@/app/v1/_lib/proxy/preserved-response";
+import {
+  bindDecodedResponse,
+  transferResponseEncoding,
+} from "@/app/v1/_lib/proxy/preserved-response";
 import { withResponseCompression } from "@/app/v1/_lib/proxy/response-compression";
 import { ProxyResponseHandler } from "@/app/v1/_lib/proxy/response-handler";
 import { ProxySession, type MessageContext } from "@/app/v1/_lib/proxy/session";
@@ -361,7 +364,7 @@ describe("ProxyResponseHandler.dispatch nonstream terminal behavior", () => {
     Object.assign(session, { replayState: { role: "owner" } });
     const source = Response.json({ ok: true }, { headers: { "cache-control": "no-transform" } });
     bindDecodedResponse(source);
-    const buffered = transferOriginal(source, new Response(source.body, source));
+    const buffered = transferResponseEncoding(source, new Response(source.body, source));
     const result = await ProxyResponseHandler.dispatch(session, buffered);
     expect(result.headers.get("cache-control")).toBe("no-transform");
     await settleTasks();

@@ -147,9 +147,11 @@ import {
 } from "./openai-image-compat";
 import {
   bindDecodedResponse,
+  bindResponseEncoding,
+  getResponseEncoding,
   PreservedResponse,
   takeOriginal,
-  transferOriginal,
+  transferResponseEncoding,
 } from "./preserved-response";
 import { ProxyProviderResolver } from "./provider-selector";
 import { abortReplayOwnership, releaseReplayOwnership } from "./replay/replay-spool";
@@ -1756,6 +1758,10 @@ export class ProxyForwarder {
     let audit: ProxySession["lastFailedCodexAudit"];
     try {
       const response = await ProxyForwarder.sendInternal(session);
+      // 落选的主请求可能在后台继续计费，不能让晚到的响应头覆盖胜者。
+      const encoding = getResponseEncoding(response);
+      session.confirmUploadEncoding = encoding?.confirmUploadEncoding;
+      session.confirmStreamEncoding = encoding?.confirmStreamEncoding;
       // A parallel winner has already been synchronized onto the parent.
       audit = session.codexAttempt?.audit;
       return response;
@@ -2310,7 +2316,7 @@ export class ProxyForwarder {
                       headers: response.headers,
                     }
                   );
-                  transferOriginal(response, streamingResponse);
+                  transferResponseEncoding(response, streamingResponse);
                 }
               }
             }
@@ -2406,7 +2412,7 @@ export class ProxyForwarder {
                 response,
                 validationLimit
               );
-              response = transferOriginal(response, validation.response);
+              response = transferResponseEncoding(response, validation.response);
               inspectedText = validation.text;
               replayJsonValidationExceededLimit = validation.exceededLimit;
               if (validation.exceededLimit) releaseReplayOwnership(session);
@@ -3443,7 +3449,9 @@ export class ProxyForwarder {
         (lease as StreamGatePrebufferLease | null)?.release();
         lease = null;
       }
-      return lease ? transferOriginal(response, prepareGateResponse(response, lease)) : response;
+      return lease
+        ? transferResponseEncoding(response, prepareGateResponse(response, lease))
+        : response;
     } catch (error) {
       (lease as StreamGatePrebufferLease | null)?.release();
       throw error;
@@ -4978,8 +4986,12 @@ export class ProxyForwarder {
       cleanupCombinedSignal();
     };
 
-    session.confirmUploadEncoding = uploadPlan?.confirmEncoding;
-    session.confirmStreamEncoding = streamEncoding?.confirmEncoding;
+    if (uploadPlan?.confirmEncoding || streamEncoding?.confirmEncoding) {
+      bindResponseEncoding(response, {
+        confirmUploadEncoding: uploadPlan?.confirmEncoding,
+        confirmStreamEncoding: streamEncoding?.confirmEncoding,
+      });
+    }
     return response;
   }
 
@@ -6350,7 +6362,7 @@ export class ProxyForwarder {
         hedgeBindingAuthorityPromise,
       });
 
-      const response = transferOriginal(
+      const response = transferResponseEncoding(
         attempt.response,
         new Response(
           ProxyForwarder.buildBufferedPrefixStream(
@@ -7396,7 +7408,7 @@ export class ProxyForwarder {
       leaseTransferred = true;
       const prefix = attempt.chunks.takeOwned();
       resolveResult?.({
-        response: transferOriginal(
+        response: transferResponseEncoding(
           attempt.response,
           new Response(
             ProxyForwarder.buildBufferedPrefixStream(prefix.chunks, attempt.reader, prefix.lease),
@@ -9251,8 +9263,6 @@ export class ProxyForwarder {
     );
     target.requestUrl = new URL(source.requestUrl.toString());
     target.forwardedRequestBody = source.forwardedRequestBody;
-    target.confirmUploadEncoding = source.confirmUploadEncoding;
-    target.confirmStreamEncoding = source.confirmStreamEncoding;
     target.codexAttempt = source.codexAttempt;
     target.setCacheTtlResolved(source.getCacheTtlResolved());
     target.setContext1mApplied(source.getContext1mApplied());

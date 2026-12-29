@@ -451,8 +451,9 @@ describe("executeProviderTest", () => {
           })
         );
       }
+      const cancel = vi.fn();
       fetchMock.mockResolvedValueOnce(
-        new Response(null, {
+        new Response(new ReadableStream({ cancel }), {
           status: 307,
           headers: { location: "https://other.example.com" },
         })
@@ -461,9 +462,11 @@ describe("executeProviderTest", () => {
         providerUrl: "https://api.example.com",
         apiKey: "test-key",
         providerType: "gemini",
+        preset: "gm_flash_basic",
         model: "gemini-2.5-flash",
       });
       expect(result).toMatchObject({ success: false, httpStatusCode: 307 });
+      expect(cancel).toHaveBeenCalledOnce();
       expect(fetchMock).toHaveBeenCalledTimes(probe ? 2 : 1);
       for (const [, init] of fetchMock.mock.calls) expect(init?.redirect).toBe("manual");
       const last = new Headers(fetchMock.mock.calls.at(-1)?.[1]?.headers);
@@ -471,6 +474,23 @@ describe("executeProviderTest", () => {
       expect(last.get("x-goog-api-key")).toBe("test-key");
     }
   );
+
+  test("连接测试忽略重定向目标，仍可使用同站点的下一个预设", async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(null, { status: 308, headers: { location: "https://other.example.com" } })
+    );
+    mockJsonResponse({ type: "message", content: [{ type: "text", text: "pong" }] });
+    const result = await executeProviderTest({
+      providerUrl: "https://api.example.com",
+      apiKey: "test-key",
+      providerType: "claude",
+    });
+    expect(result).toMatchObject({ success: true, httpStatusCode: 200 });
+    expect(fetchMock.mock.calls.map(([url, init]) => [url, init?.redirect])).toEqual([
+      ["https://api.example.com/v1/messages", "manual"],
+      ["https://api.example.com/v1/messages?beta=true", "manual"],
+    ]);
+  });
 
   test("codex bare /openai base retries versionless responses path after invalid url", async () => {
     const errorBody = JSON.stringify({

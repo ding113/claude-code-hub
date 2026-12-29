@@ -1361,6 +1361,7 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
 
   it("allows observation overflow to complete a successful Replay entry", async () => {
     const { session } = await createSession({});
+    session.confirmStreamEncoding = vi.fn();
     session.setProvider({ ...createProvider(), providerType: "codex" });
     session.originalFormat = "response";
     session.replayState = {
@@ -1408,6 +1409,7 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
     );
     expect(mocks.replayAbort).not.toHaveBeenCalled();
     expect(mocks.replayComplete).toHaveBeenCalledWith(MESSAGE.id);
+    expect(session.confirmStreamEncoding).not.toHaveBeenCalled();
   });
 
   it("aborts Replay when a late protocol error is outside the bounded text snapshot", async () => {

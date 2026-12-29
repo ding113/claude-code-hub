@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { resolveEndpointPolicy } from "@/app/v1/_lib/proxy/endpoint-policy";
+import { bindResponseEncoding } from "@/app/v1/_lib/proxy/preserved-response";
 
 const mocks = vi.hoisted(() => ({
   pickRandomProviderWithExclusion: vi.fn(),
@@ -944,7 +945,7 @@ describe("ProxyForwarder - first-byte hedge scheduling", () => {
     }
   });
 
-  test("hedge loser 在 releaseAgent 晚到时仍会释放 agent cleanup", async () => {
+  test("落选的主请求晚到时释放 agent，且不覆盖胜者的上传和响应编码", async () => {
     vi.useFakeTimers();
 
     try {
@@ -975,6 +976,8 @@ describe("ProxyForwarder - first-byte hedge scheduling", () => {
       const fastController = new AbortController();
       const releaseSlowAgent = vi.fn();
       const releaseFastAgent = vi.fn();
+      const fastEncoding = { confirmUploadEncoding: vi.fn(), confirmStreamEncoding: vi.fn() };
+      const slowEncoding = { confirmUploadEncoding: vi.fn(), confirmStreamEncoding: vi.fn() };
 
       doForward.mockImplementationOnce(async (attemptSession) => {
         await new Promise<void>((resolve) => setTimeout(resolve, 180));
@@ -982,11 +985,13 @@ describe("ProxyForwarder - first-byte hedge scheduling", () => {
         runtime.responseController = slowController;
         runtime.clearResponseTimeout = vi.fn();
         runtime.releaseAgent = releaseSlowAgent;
-        return createStreamingResponse({
+        const response = createStreamingResponse({
           label: "slow",
           firstChunkDelayMs: 0,
           controller: slowController,
         });
+        bindResponseEncoding(response, slowEncoding);
+        return response;
       });
 
       doForward.mockImplementationOnce(async (attemptSession) => {
@@ -994,11 +999,13 @@ describe("ProxyForwarder - first-byte hedge scheduling", () => {
         runtime.responseController = fastController;
         runtime.clearResponseTimeout = vi.fn();
         runtime.releaseAgent = releaseFastAgent;
-        return createStreamingResponse({
+        const response = createStreamingResponse({
           label: "fast",
           firstChunkDelayMs: 20,
           controller: fastController,
         });
+        bindResponseEncoding(response, fastEncoding);
+        return response;
       });
 
       const responsePromise = ProxyForwarder.send(session);
@@ -1016,6 +1023,8 @@ describe("ProxyForwarder - first-byte hedge scheduling", () => {
 
       expect(releaseSlowAgent).toHaveBeenCalledTimes(1);
       expect(releaseFastAgent).not.toHaveBeenCalled();
+      expect(session.confirmUploadEncoding).toBe(fastEncoding.confirmUploadEncoding);
+      expect(session.confirmStreamEncoding).toBe(fastEncoding.confirmStreamEncoding);
     } finally {
       vi.useRealTimers();
     }

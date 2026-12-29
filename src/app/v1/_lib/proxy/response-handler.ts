@@ -2292,6 +2292,7 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
       streamEndedNormally &&
       !clientAborted &&
       !protocolFailure &&
+      !protocolObservation?.observationIncomplete &&
       (!parseResponseDiagnostics || completionInspection.hasMarker)
     ) {
       session.confirmStreamEncoding?.();

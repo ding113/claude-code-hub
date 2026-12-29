@@ -11,26 +11,42 @@ import {
   varyOnAcceptEncoding,
 } from "./response-compression";
 
-// 解码记录只跟随实际被选中的响应。没有自定义 HTTP 服务器时也可能解码，但不保留原始帧。
-const decodedResponses = new WeakMap<Response, { original?: PreservedResponse }>();
-
-export function bindDecodedResponse(response: Response, original?: PreservedResponse) {
-  decodedResponses.set(response, { original });
+// 并发尝试可能共享父会话，编码信息必须跟随响应，直到选定胜者。
+interface ResponseEncoding {
+  decoded?: { original?: PreservedResponse };
+  confirmUploadEncoding?: () => void;
+  confirmStreamEncoding?: () => void;
 }
 
-export function transferOriginal(source: Response, wrapped: Response): Response {
-  const decoded = decodedResponses.get(source);
-  if (decoded) {
-    decodedResponses.delete(source);
-    decodedResponses.set(wrapped, decoded);
+const encodings = new WeakMap<Response, ResponseEncoding>();
+
+export function getResponseEncoding(response: Response) {
+  return encodings.get(response);
+}
+
+export function bindResponseEncoding(response: Response, state: ResponseEncoding) {
+  const existing = encodings.get(response);
+  if (existing) Object.assign(existing, state);
+  else encodings.set(response, state);
+}
+
+export function bindDecodedResponse(response: Response, original?: PreservedResponse) {
+  bindResponseEncoding(response, { decoded: { original } });
+}
+
+export function transferResponseEncoding(source: Response, wrapped: Response): Response {
+  const state = encodings.get(source);
+  if (state) {
+    encodings.delete(source);
+    encodings.set(wrapped, state);
   }
   return wrapped;
 }
 
 export function takeDecodedResponse(response: Response) {
-  const decoded = decodedResponses.get(response);
-  decodedResponses.delete(response);
-  return decoded;
+  const state = encodings.get(response);
+  encodings.delete(response);
+  return state?.decoded;
 }
 
 export function takeOriginal(response: Response) {

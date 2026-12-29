@@ -160,10 +160,6 @@ function shouldRetryWithNextTemplate(result: ProviderTestResult): boolean {
     return false;
   }
 
-  // 3xx 表示目标地址需要调整，更换请求模板不应再次发送密钥或正文。
-  if (result.httpStatusCode && result.httpStatusCode >= 300 && result.httpStatusCode < 400) {
-    return false;
-  }
   if (result.httpStatusCode && isRetryableHttpStatus(result.httpStatusCode)) {
     return true;
   }
@@ -286,7 +282,10 @@ async function runSingleAttempt(
           : await send(null);
         firstByteMs = Date.now() - attemptStartTime;
 
-        const responseBody = await response.text();
+        // 只认重定向状态，不读取可能迟滞或损坏的正文。后续预设仍从已配置的地址构造。
+        const redirected = response.status >= 300 && response.status < 400;
+        if (redirected) void response.body?.cancel().catch(() => {});
+        const responseBody = redirected ? "" : await response.text();
         const fallbackUrl = resolveVersionlessOpenAiFallbackUrl(
           config,
           requestUrl,
@@ -318,10 +317,9 @@ async function runSingleAttempt(
         }
 
         const validationInput = parsed.content ?? responseBody;
-        const httpResult =
-          response.status >= 300 && response.status < 400
-            ? ({ status: "red", subStatus: "invalid_request" } as const)
-            : classifyHttpStatus(response.status, latencyMs, slowThresholdMs);
+        const httpResult = redirected
+          ? ({ status: "red", subStatus: "invalid_request" } as const)
+          : classifyHttpStatus(response.status, latencyMs, slowThresholdMs);
         const contentResult = evaluateContentValidation(
           httpResult.status,
           httpResult.subStatus,
