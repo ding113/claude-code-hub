@@ -45,12 +45,18 @@ export function upstreamAcceptEncoding(method: string, headers: Headers) {
   for (const name of CONTENT_CODINGS) {
     if (preferences[name]) codings.push([name, upstreamWeight(name, preferences)]);
   }
-  // 能在下行压缩时，允许供应商返回明文，在交付时检查客户端的编码要求。
+  // 能在下行压缩时，明文只作上游最后的回退，避免供应商优先返回禁止转换的明文。
   // 直接运行 next dev 时只能委托 Next 压缩 gzip。
-  const forwardIdentityPreference = preferences.identity
-    ? explicitIdentity
-    : !preferences.gzip && !encodingTarget();
-  if (!preferences.coding || forwardIdentityPreference) {
+  if (!preferences.identity && preferences.coding && (preferences.gzip || encodingTarget())) {
+    // q 最小步长为 0.001。仅在最低档已被占用时按原偏好留出一档。
+    if (codings.some(([, q]) => q === 0.001)) {
+      const ranked = [...codings].sort((a, b) => b[1] - a[1]);
+      for (const [index, entry] of ranked.entries()) {
+        entry[1] = Math.max(entry[1], (ranked.length + 1 - index) / 1000);
+      }
+    }
+    codings.push(["identity", 0.001]);
+  } else if (!preferences.coding || !preferences.identity || explicitIdentity) {
     codings.push(["identity", preferences.identity]);
   }
   return codings

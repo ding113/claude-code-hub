@@ -69,6 +69,7 @@ describe("上游请求和响应独立协商", () => {
   const cases = [
     ["identity", "both", null],
     ["gzip", "both", "gzip"],
+    ["gzip, identity;q=0", "gzip-or-identity", "gzip"],
     ["gzip, deflate, br", "both", "gzip"],
     ["gzip, deflate, br", "br", "br"],
     ["br, identity;q=0", "br", "br"],
@@ -86,9 +87,15 @@ describe("上游请求和响应独立协商", () => {
       const server = createServer((req, res) => {
         req.resume();
         // 模拟上游在两者等权时选 gzip，只有明确表达偏好才选 zstd。
-        const { gzip, zstd, br } = encodingPreferences(req.headers["accept-encoding"] ?? null);
+        const { gzip, zstd, br, identity } = encodingPreferences(
+          req.headers["accept-encoding"] ?? null
+        );
         const preferZstd = support === "both" && zstd > gzip;
-        const allowGzip = (support === "both" || support === "gzip") && gzip > 0;
+        // 有些供应商同权时选择明文，禁止转码时下游可能拒收。
+        const allowGzip =
+          support === "gzip-or-identity"
+            ? gzip > identity
+            : (support === "both" || support === "gzip") && gzip > 0;
         const selected =
           support === "br" && br ? "br" : preferZstd ? "zstd" : allowGzip ? "gzip" : null;
         res.setHeader("Content-Type", "text/event-stream");

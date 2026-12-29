@@ -55,14 +55,19 @@ export function takeOriginal(response: Response) {
 
 const PREFIX_CHUNK_OVERHEAD = 64;
 
+interface PrefixChunk {
+  chunk: Buffer;
+  next?: PrefixChunk;
+}
+
 // Node 直连或经代理接收禁止转换的 SSE 或 JSON。响应检查需要先读取解压后的正文，
 // 其间保留有预算的原始前缀。提交以后由客户端的 pull 控制下一次读取。
 export class PreservedResponse {
   onClientProgress?: () => void;
   private lease = getMemoryGovernor().tryLease(0, "gate");
   private buffered = 0;
-  private prefix: (Buffer | undefined)[] = [];
-  private nextPrefix = 0;
+  private prefix?: PrefixChunk;
+  private prefixTail?: PrefixChunk;
   private pending?: () => void;
   private clientDeadline?: NodeJS.Timeout;
   private reader?: ReadableStreamDefaultReader<Uint8Array>;
@@ -79,7 +84,14 @@ export class PreservedResponse {
     pull: () => {
       if (!this.reader) return;
       this.onClientProgress?.();
-      if (this.sendPrefixChunk()) return;
+      // 下次 pull 说明队首已读走。逐块释放数据和节点，慢客户端只占用未读部分。
+      if (this.prefix?.next) {
+        this.buffered -= this.prefix.chunk.length + PREFIX_CHUNK_OVERHEAD;
+        this.prefix = this.prefix.next;
+        this.lease?.shrinkTo(this.buffered);
+        this.sendPrefixChunk(this.prefix.chunk);
+        return;
+      }
       // 队列清空才归还最后一块的额度。close() 本身不会丢弃仍未被读走的块。
       if (this.finished) this.controller.close();
       this.release();
@@ -101,14 +113,20 @@ export class PreservedResponse {
           return done(this.failure);
         }
       }
-      if (!this.reader || this.prefix.length) this.prefix.push(chunk);
-      else this.controller.enqueue(chunk);
-      if (this.reader && (this.prefix.length || (this.controller.desiredSize ?? 0) <= 0)) {
+      if (!this.reader || this.prefix) {
+        const node = { chunk };
+        if (this.prefixTail) this.prefixTail.next = node;
+        else this.prefix = node;
+        this.prefixTail = node;
+      } else {
+        this.controller.enqueue(chunk);
+      }
+      if (this.reader && (this.prefix || (this.controller.desiredSize ?? 0) <= 0)) {
         this.pausedAt = performance.now();
         this.timeout?.pauseResponseTimeout?.();
         this.onClientProgress?.();
         this.pending = () => done(null, chunk);
-        if (!this.prefix.length) this.watchClient();
+        if (!this.prefix) this.watchClient();
       } else {
         done(null, chunk);
       }
@@ -138,20 +156,9 @@ export class PreservedResponse {
   }
 
   // Web 队列只放一个块，让每次读取都触发 pull，按最后一次消费时间刷新停读期限。
-  private sendPrefixChunk() {
-    const chunk = this.prefix[this.nextPrefix];
-    if (!chunk) return false;
-    // 下一次 pull 才说明前一块已被读走。按下标清除引用，避免逐块移动整个数组。
-    if (this.nextPrefix > 0) {
-      const previous = this.nextPrefix - 1;
-      this.buffered -= this.prefix[previous]!.length + PREFIX_CHUNK_OVERHEAD;
-      this.prefix[previous] = undefined;
-      this.lease?.shrinkTo(this.buffered);
-    }
-    this.nextPrefix++;
+  private sendPrefixChunk(chunk: Buffer) {
     this.controller.enqueue(chunk);
     this.watchClient();
-    return true;
   }
 
   private watchClient() {
@@ -169,8 +176,8 @@ export class PreservedResponse {
   }
 
   private release() {
-    this.prefix.length = 0;
-    this.nextPrefix = 0;
+    this.prefix = undefined;
+    this.prefixTail = undefined;
     this.buffered = 0;
     if (this.clientDeadline) {
       clearTimeout(this.clientDeadline);
@@ -221,7 +228,7 @@ export class PreservedResponse {
     }
     varyOnAcceptEncoding(headers);
     this.reader = observed.body!.getReader();
-    this.sendPrefixChunk();
+    if (this.prefix) this.sendPrefixChunk(this.prefix.chunk);
     void this.drain(this.reader);
     return new Response(this.wire, { status: observed.status, headers });
   }
@@ -232,11 +239,7 @@ export class PreservedResponse {
         // 计费、回放和协议检查复用原响应处理器，客户端只收到压缩流。
       }
       this.finished = true;
-      if (
-        !this.canceled &&
-        this.nextPrefix === this.prefix.length &&
-        this.controller.desiredSize === 1
-      ) {
+      if (!this.canceled && !this.prefix?.next && this.controller.desiredSize === 1) {
         this.controller.close();
         this.release();
       }
